@@ -42,8 +42,32 @@ impl Op {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterJoin {
+    And,
+    Or,
+}
+
+impl FilterJoin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::And => "AND",
+            Self::Or => "OR",
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        *self = match self {
+            Self::And => Self::Or,
+            Self::Or => Self::And,
+        };
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Predicate {
+    /// Connects this predicate to its predecessor. The first always uses And.
+    pub join: FilterJoin,
     pub field: Option<usize>,
     pub op: Op,
     pub value: String,
@@ -52,6 +76,7 @@ pub struct Predicate {
 impl Predicate {
     pub fn new(field: Option<usize>, op: Op, value: impl Into<String>) -> Self {
         Self {
+            join: FilterJoin::And,
             field,
             op,
             value: if op.needs_value() {
@@ -129,26 +154,36 @@ impl Predicate {
 }
 
 impl Page {
+    // Match SQL precedence in both the local evaluator and generated queries.
+    pub fn filter_groups(&self) -> impl Iterator<Item = &[Predicate]> {
+        self.filters
+            .chunk_by(|_, next| next.join == FilterJoin::And)
+    }
+
     pub fn where_sql(&self, expressions: &[String], dialect: Option<Dialect>) -> Result<String> {
-        let mut terms = vec![];
-        for filter in &self.filters {
-            ensure!(
-                !filter.value.contains('\0'),
-                "A filter cannot contain a NUL byte"
-            );
-            let parts = expressions
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| filter.field.is_none_or(|f| f == *i))
-                .map(|(_, expr)| filter.sql(expr, dialect))
-                .collect::<Vec<_>>();
-            ensure!(!parts.is_empty(), "Filter field no longer exists");
-            terms.push(format!("({})", parts.join(" OR ")));
+        let mut groups = vec![];
+        for group in self.filter_groups() {
+            let mut terms = vec![];
+            for filter in group {
+                ensure!(
+                    !filter.value.contains('\0'),
+                    "A filter cannot contain a NUL byte"
+                );
+                let parts = expressions
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| filter.field.is_none_or(|f| f == *i))
+                    .map(|(_, expr)| filter.sql(expr, dialect))
+                    .collect::<Vec<_>>();
+                ensure!(!parts.is_empty(), "Filter field no longer exists");
+                terms.push(format!("({})", parts.join(" OR ")));
+            }
+            groups.push(terms.join(" AND "));
         }
-        Ok(if terms.is_empty() {
+        Ok(if groups.is_empty() {
             String::new()
         } else {
-            format!(" WHERE {}", terms.join(" AND "))
+            format!(" WHERE {}", groups.join(" OR "))
         })
     }
 
@@ -157,5 +192,38 @@ impl Page {
             .iter()
             .map(|(i, desc)| format!("{} {}", i + 1, if *desc { "DESC" } else { "ASC" }))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_sql_preserves_all_column_groups_and_literal_values() {
+        let mut second = Predicate::new(Some(0), Equals, "don't");
+        second.join = FilterJoin::Or;
+        let page = Page {
+            filters: vec![
+                Predicate::new(Some(1), Null, ""),
+                second,
+                Predicate::new(None, NotNull, ""),
+            ],
+            ..Default::default()
+        };
+        for (dialect, equality) in [
+            (Some(Dialect::Postgres), "CAST(a AS TEXT)='don''t'"),
+            (
+                Some(Dialect::MySql),
+                "CAST(CAST(a AS CHAR) AS BINARY)=CAST('don''t' AS BINARY)",
+            ),
+            (None, "CAST(a AS TEXT) COLLATE BINARY = 'don''t'"),
+        ] {
+            let sql = page.where_sql(&["a".into(), "b".into()], dialect).unwrap();
+            assert_eq!(
+                sql,
+                format!(" WHERE (b IS NULL) OR ({equality}) AND (a IS NOT NULL OR b IS NOT NULL)")
+            );
+        }
     }
 }

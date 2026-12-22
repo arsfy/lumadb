@@ -746,13 +746,21 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
         (Op::NotEmpty, 5, vec!["2", "4", "5"]),
         (Op::Equals, 2, vec!["4", "6"]),
     ] {
-        step(cx, SetOperator(op), 3);
+        step(cx, SetOperator(op), 0);
+        step(cx, ApplyFilter, 3);
         check(cx, total, &ids);
     }
-    step(cx, PinFilter, 0);
+    step(cx, PinFilter(crate::FilterJoin::And), 0);
     step(cx, FilterValue(1, "B".into()), 3);
     check(cx, 1, &["4"]);
-    step(cx, UnpinFilter(0), 3);
+    step(cx, ToggleFilterJoin(1), 0);
+    step(cx, ApplyFilter, 3);
+    check(cx, 4, &["4", "5", "6"]);
+    step(cx, ApplyFilter, 0);
+    step(cx, Page(1), 3);
+    check(cx, 4, &["7"]);
+    step(cx, UnpinFilter(0), 0);
+    step(cx, ApplyFilter, 3);
     check(cx, 3, &["4", "5", "7"]);
     step(cx, FilterValue(2, "O'H_%水".into()), 3);
     check(cx, 1, &["7"]);

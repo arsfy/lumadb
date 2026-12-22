@@ -471,17 +471,20 @@ impl Output {
         let mut chosen = source
             .iter()
             .filter(|row| {
-                page.filters.iter().all(|f| {
-                    (0..self.cols.len()).any(|j| {
-                        f.field.is_none_or(|i| i == j)
-                            && f.matches(
-                                row[j]
-                                    .as_ref()
-                                    .map(|_| self.display_value(row, j))
-                                    .as_deref(),
-                            )
+                page.filters.is_empty()
+                    || page.filter_groups().any(|group| {
+                        group.iter().all(|f| {
+                            (0..self.cols.len()).any(|j| {
+                                f.field.is_none_or(|i| i == j)
+                                    && f.matches(
+                                        row[j]
+                                            .as_ref()
+                                            .map(|_| self.display_value(row, j))
+                                            .as_deref(),
+                                    )
+                            })
+                        })
                     })
-                })
             })
             .collect::<Vec<_>>();
         // Stable sorts, least significant key first.

@@ -312,8 +312,8 @@ impl Workspace {
                 }
                 if s.tab().id != id || s.tab().stale || s.tab().structure {
                     s.load_active(cx);
-                } else if !command && s.tab().error.is_empty() {
-                    s.apply_filter(cx);
+                } else if !command {
+                    s.clear_closed_filter(cx);
                 }
             },
         );
@@ -369,10 +369,20 @@ impl Workspace {
             self.reload(cx);
         } else if self.tab().data.source.is_empty() && self.tab().table.is_some() {
             self.refresh(RunMode::Page, cx);
-        } else if self.tab().filter.is_some() && self.tab().error.is_empty() {
+        } else {
+            self.clear_closed_filter(cx);
+        }
+    }
+
+    // A filter can be closed while its previous request is still in flight.
+    // Never submit the contents of an open draft on completion or tab changes.
+    fn clear_closed_filter(&mut self, cx: &mut Cx) {
+        let tab = self.tab();
+        if tab.filter.is_none() && !tab.data.page.filters.is_empty() && tab.error.is_empty() {
             self.apply_filter(cx);
         }
     }
+
     pub(super) fn activate(&mut self, i: usize, cx: &mut Cx) {
         self.dismiss_completion();
         if self.tabs.is_empty() {
@@ -484,6 +494,9 @@ impl Workspace {
                     | Edit(..)
                     | Delete(_)
                     | Filter(_)
+                    | FilterValue(..)
+                    | FilterNull(_)
+                    | ApplyFilter
                     | Remove(_)
                     | SortMenu
                     | Columns
@@ -974,18 +987,19 @@ impl Workspace {
                 self.popup(w, items)
             }
             Filter(field) => self.open_filter(field, Op::Contains, String::new(), w, cx),
-            FilterValue(i, value) => self.open_filter(
-                Some(i),
-                if value.is_empty() {
+            FilterValue(i, value) => {
+                let op = if value.is_empty() {
                     Op::Empty
                 } else {
                     Op::Equals
-                },
-                value,
-                w,
-                cx,
-            ),
-            FilterNull(i) => self.open_filter(Some(i), Op::Null, String::new(), w, cx),
+                };
+                self.open_filter(Some(i), op, value, w, cx);
+                self.apply_filter(cx);
+            }
+            FilterNull(i) => {
+                self.open_filter(Some(i), Op::Null, String::new(), w, cx);
+                self.apply_filter(cx);
+            }
             OperatorMenu => self.popup(
                 w,
                 Op::ALL
@@ -1001,22 +1015,30 @@ impl Workspace {
                     } else {
                         self.focus.focus(w, cx);
                     }
-                    self.apply_filter(cx);
                 }
             }
-            PinFilter => {
+            PinFilter(join) => {
                 if let Some(f) = self.tab_mut().filter.as_mut()
                     && let Some(term) = f.draft(cx)
                 {
-                    if !f.pinned.contains(&term) {
-                        f.pinned.push(term);
-                    }
+                    f.pinned.push(term);
+                    f.join = join;
                     f.op = Op::Contains;
                     f.input.update(cx, |input, cx| {
                         input.set(String::new(), cx);
                         input.focus.focus(w, cx);
                     });
-                    self.apply_filter(cx);
+                }
+            }
+            ToggleFilterJoin(i) => {
+                if let Some(f) = self.tab_mut().filter.as_mut()
+                    && i > 0
+                {
+                    if let Some(term) = f.pinned.get_mut(i) {
+                        term.join.toggle();
+                    } else if i == f.pinned.len() {
+                        f.join.toggle();
+                    }
                 }
             }
             UnpinFilter(i) => {
@@ -1024,7 +1046,11 @@ impl Workspace {
                     && i < f.pinned.len()
                 {
                     f.pinned.remove(i);
-                    self.apply_filter(cx);
+                    if let Some(first) = f.pinned.first_mut() {
+                        first.join = FilterJoin::And;
+                    } else {
+                        f.join = FilterJoin::And;
+                    }
                 }
             }
             FilterMenu => {
@@ -1043,8 +1069,11 @@ impl Workspace {
                     if field.is_none() {
                         f.op = Op::Contains;
                     }
-                    f.input.read(cx).focus.clone().focus(w, cx);
-                    self.apply_filter(cx)
+                    if f.op.needs_value() {
+                        f.input.read(cx).focus.clone().focus(w, cx);
+                    } else {
+                        self.focus.focus(w, cx);
+                    }
                 }
             }
             ToggleSearch | ToggleFilter => {
@@ -1165,9 +1194,6 @@ impl Workspace {
             SelectResult(i) => {
                 self.focus.focus(w, cx);
                 self.tab_mut().choose_result(i);
-                if self.tab().error.is_empty() {
-                    self.apply_filter(cx);
-                }
             }
             Messages(v) => self.tab_mut().messages = v,
             Copy(v) => {
@@ -1302,12 +1328,14 @@ impl Workspace {
                 }
                 _ => return,
             }
-        } else if self
-            .tab()
-            .filter
-            .as_ref()
-            .is_some_and(|f| f.input.read(cx).focus.is_focused(w))
-            && matches!(k.key.as_str(), "enter" | "escape")
+        } else if self.tab().filter.as_ref().is_some_and(|f| {
+            f.input.read(cx).focus.is_focused(w)
+                || (!f.op.needs_value()
+                    && self.focus.is_focused(w)
+                    && !self.tab().structure
+                    && !self.tab().messages
+                    && f.changed(&self.tab().data.page.filters, cx))
+        }) && matches!(k.key.as_str(), "enter" | "escape")
         {
             if k.key == "escape" {
                 ClearFilter

@@ -92,13 +92,30 @@ pub struct GridFilter {
     pub op: Op,
     pub pinned: Vec<Predicate>,
     pub input: Input,
-    pending: Option<Task<()>>,
+    pub join: FilterJoin,
 }
 impl GridFilter {
+    fn has_term(&self, cx: &App) -> bool {
+        !self.op.needs_value() || !self.input.read(cx).value.is_empty()
+    }
+
     pub fn draft(&self, cx: &App) -> Option<Predicate> {
-        let value = self.input.read(cx).value.as_str();
-        (!self.op.needs_value() || !value.is_empty())
-            .then(|| Predicate::new(self.field, self.op, value))
+        self.has_term(cx).then(|| Predicate {
+            join: self.join,
+            ..Predicate::new(self.field, self.op, self.input.read(cx).value.as_str())
+        })
+    }
+
+    pub fn changed(&self, applied: &[Predicate], cx: &App) -> bool {
+        let Some(rest) = applied.strip_prefix(self.pinned.as_slice()) else {
+            return true;
+        };
+        if !self.has_term(cx) {
+            return !rest.is_empty();
+        }
+        !matches!(rest, [term] if term.join == self.join
+            && term.field == self.field && term.op == self.op
+            && (!self.op.needs_value() || term.value == self.input.read(cx).value))
     }
 }
 impl Workspace {
@@ -115,29 +132,8 @@ impl Workspace {
             return;
         }
         let input = Field::new(cx, &value, "Search for a value…", false);
-        let id = self.tab().id;
-        cx.observe(&input, move |s, input, cx| {
-            if let Some(filter) = s
-                .tabs
-                .iter_mut()
-                .find(|t| t.id == id)
-                .and_then(|t| t.filter.as_mut())
-                && filter.input == input
-            {
-                filter.pending = Some(cx.spawn(async move |view, cx| {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(160))
-                        .await;
-                    let _ = view.update(cx, |s, cx| {
-                        if s.tab().id == id {
-                            s.apply_filter(cx);
-                        }
-                    });
-                }));
-            }
-            cx.notify();
-        })
-        .detach();
+        // The input is a local draft. Only explicit actions may submit it.
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
         if op.needs_value() {
             input.update(cx, |f, cx| {
                 f.select_all();
@@ -146,20 +142,19 @@ impl Workspace {
         } else {
             self.focus.focus(w, cx);
         }
-        let pinned = self
+        let (pinned, join) = self
             .tab_mut()
             .filter
             .take()
-            .map(|f| f.pinned)
-            .unwrap_or_default();
+            .map(|f| (f.pinned, f.join))
+            .unwrap_or_else(|| (Vec::new(), FilterJoin::And));
         self.tab_mut().filter = Some(GridFilter {
             field,
             pinned,
             op,
             input,
-            pending: None,
+            join,
         });
-        self.apply_filter(cx)
     }
     pub(super) fn apply_filter(&mut self, cx: &mut Cx) {
         if self.busy.is_some() || self.edit.is_some() {
@@ -169,9 +164,7 @@ impl Workspace {
         let mut filters = vec![];
         if let Some(f) = &self.tab().filter {
             filters.clone_from(&f.pinned);
-            if let Some(current) = f.draft(cx)
-                && !filters.contains(&current)
-            {
+            if let Some(current) = f.draft(cx) {
                 filters.push(current);
             }
         }
@@ -1527,6 +1520,38 @@ impl Workspace {
         if let Some(f) = &tab.filter
             && !tab.messages
         {
+            let compact = width < 740.;
+            let has_term = f.has_term(cx);
+            let can_apply = self.busy.is_none() && f.changed(&out.page.filters, cx);
+            let connector = |index: usize, join: FilterJoin| {
+                btn(p, "", join.label(), ToggleFilterJoin(index), cx)
+                    .id(("filter-join", index))
+                    .debug_selector(|| format!("filter-join-{index}"))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.blue)
+                    .px(px(5.))
+                    .bg(p.head)
+                    .child(icon("chevrons-down-up", 11., p.dim))
+            };
+            let pin = |join: FilterJoin| {
+                btn(
+                    p,
+                    if compact { "" } else { "plus" },
+                    join.label(),
+                    if has_term { PinFilter(join) } else { Noop },
+                    cx,
+                )
+                .id(join.label())
+                .debug_selector(move || {
+                    if join == FilterJoin::And {
+                        "filter-pin".into()
+                    } else {
+                        "filter-or".into()
+                    }
+                })
+                .px(px(if compact { 4. } else { 7. }))
+            };
             if !f.pinned.is_empty() {
                 let mut chips = row()
                     .id("pinned-filters")
@@ -1537,6 +1562,9 @@ impl Workspace {
                     .px(px(14.))
                     .pt(px(4.));
                 for (i, term) in f.pinned.iter().enumerate() {
+                    if i > 0 {
+                        chips = chips.child(connector(i, term.join));
+                    }
                     let name = term
                         .field
                         .and_then(|j| out.cols.get(j))
@@ -1545,6 +1573,8 @@ impl Workspace {
                     chips = chips.child(hit(
                         row()
                             .flex_none()
+                            .id(("filter-chip", i))
+                            .debug_selector(|| format!("filter-chip-{i}"))
                             .rounded(px(5.))
                             .h(px(24.))
                             .px(px(8.))
@@ -1568,14 +1598,18 @@ impl Workspace {
                 row()
                     .h(px(38.))
                     .flex_none()
-                    .px(px(16.))
-                    .gap(px(8.))
+                    .px(px(if compact { 8. } else { 16. }))
+                    .gap(px(if compact { 4. } else { 8. }))
                     .border_b_1()
                     .border_color(p.grid)
-                    .child(icon("search", 14., p.dim))
+                    .when_else(
+                        f.pinned.is_empty(),
+                        |d| d.child(icon("search", 14., p.dim)),
+                        |d| d.child(connector(f.pinned.len(), f.join)),
+                    )
                     .child(
                         btn(p, "", label, FilterMenu, cx)
-                            .max_w(px(165.))
+                            .max_w(px(if compact { 105. } else { 165. }))
                             .overflow_hidden()
                             .bg(p.input)
                             .border_1()
@@ -1594,22 +1628,16 @@ impl Workspace {
                     })
                     .child(
                         gap()
+                            .debug_selector(|| "filter-input".into())
                             .h(px(28.))
                             .when(f.op.needs_value(), |d| d.child(f.input.clone())),
                     )
+                    .child(pin(FilterJoin::And))
+                    .child(pin(FilterJoin::Or))
                     .child(
-                        btn(
-                            p,
-                            "plus",
-                            if width > 580. { "AND" } else { "" },
-                            if f.draft(cx).is_some() {
-                                PinFilter
-                            } else {
-                                Noop
-                            },
-                            cx,
-                        )
-                        .debug_selector(|| "filter-pin".into()),
+                        primary("Apply", if can_apply { ApplyFilter } else { Noop }, cx)
+                            .debug_selector(|| "filter-apply".into())
+                            .when(!can_apply, |d| d.opacity(0.45).cursor_default()),
                     )
                     .child(btn(p, "x", "", ClearFilter, cx)),
             );

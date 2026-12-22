@@ -16,7 +16,7 @@ mod dialogs;
 mod explorer;
 mod filters;
 mod grid;
-use filters::{Op, Predicate};
+use filters::{FilterJoin, Op, Predicate};
 mod history;
 use history::Entry;
 mod input;
@@ -376,7 +376,8 @@ enum Action {
     FilterMenu,
     OperatorMenu,
     SetOperator(Op),
-    PinFilter,
+    PinFilter(FilterJoin),
+    ToggleFilterJoin(usize),
     UnpinFilter(usize),
     FilterNull(usize),
     FilterField(Option<usize>),

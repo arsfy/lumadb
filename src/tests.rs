@@ -1815,6 +1815,7 @@ fn local_filter_and_sort_never_replay_returning(cx: &mut TestAppContext) {
         assert_eq!(out.total, 0);
     });
     perform(&view, cx, SetOperator(crate::Op::Contains));
+    perform(&view, cx, ApplyFilter);
     cx.update(|_, cx| {
         let out = &view.read(cx).tab().data;
         assert_eq!(out.total, 1);
@@ -2243,6 +2244,8 @@ fn click_filters_and_shift_sort(cx: &mut TestAppContext) {
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 2));
     click_control(cx, "filter-op");
     click_control(cx, "menu-label-Contains");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 2));
+    click_control(cx, "filter-apply");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 3));
     click_control(cx, "filter-pin");
     right_click(cx, "cell-2-1");
@@ -2808,4 +2811,158 @@ fn horizontal_scrollbar_in_structure_and_history(cx: &mut TestAppContext) {
         assert_eq!(after.right(), rail.right());
         assert_eq!(after.top(), before.top());
     }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn filter_drafts_wait_for_submission_across_pauses_tabs_and_results(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let clock = cx.executor();
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(
+        &view,
+        cx,
+        Open(
+            "".into(),
+            "SELECT 10; SELECT 1 AS n UNION ALL SELECT 12 UNION ALL SELECT 123".into(),
+        ),
+    );
+    perform(&view, cx, RunAll);
+    let count = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.read(cx).session().unwrap().history.len())
+    };
+    let start = count(cx);
+    perform(&view, cx, Filter(Some(0)));
+    for key in ["1", "2", "3", "backspace"] {
+        cx.simulate_keystrokes(key);
+        clock.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(count(cx), start);
+    }
+    for action in [
+        SetOperator(crate::Op::Equals),
+        SelectResult(0),
+        SelectResult(1),
+        Switch(0),
+        Switch(3),
+    ] {
+        perform(&view, cx, action);
+        assert_eq!(count(cx), start);
+    }
+    cx.update(|_, cx| {
+        let tab = view.read(cx).tab();
+        assert!(tab.data.page.filters.is_empty());
+        assert_eq!(tab.filter.as_ref().unwrap().input.read(cx).value, "12");
+    });
+    click_control(cx, "filter-apply");
+    assert_eq!(count(cx), start + 1);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 1));
+    click_control(cx, "filter-input");
+    cx.simulate_keystrokes("enter enter");
+    cx.run_until_parked();
+    assert_eq!(count(cx), start + 1);
+    cx.simulate_keystrokes("ctrl-a 1");
+    clock.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(count(cx), start + 1);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(count(cx), start + 2);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "1"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn filter_or_and_precedence_matches_local_and_sql_results(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    cx.simulate_resize(gpui::size(px(800.), px(760.)));
+    for sql in [
+        "SELECT 1 AS n, NULL AS tag UNION ALL SELECT 2,'b' UNION ALL SELECT 2,'c' UNION ALL SELECT 3,'c'",
+        "CREATE TABLE mixed(n INTEGER, tag TEXT); INSERT INTO mixed VALUES (1,NULL),(2,'b'),(2,'c'),(3,'c') RETURNING n,tag",
+    ] {
+        perform(&view, cx, Open("".into(), sql.into()));
+        perform(&view, cx, RunAll);
+        perform(&view, cx, Filter(Some(0)));
+        cx.simulate_keystrokes("1");
+        cx.run_until_parked();
+        click_control(cx, "filter-or");
+        cx.simulate_keystrokes("2");
+        cx.run_until_parked();
+        click_control(cx, "filter-pin");
+        perform(&view, cx, FilterField(Some(1)));
+        cx.simulate_keystrokes("c");
+        cx.run_until_parked();
+        assert!(bounds(cx, "filter-input").size.width > px(50.));
+        cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 4));
+        click_control(cx, "filter-apply");
+        cx.update(|_, cx| {
+            let data = &view.read(cx).tab().data;
+            assert_eq!(data.total, 2, "{}", data.executed);
+            assert_eq!(data.rows[0][1], None);
+            assert_eq!(data.visible(1, 0), "2");
+            assert_eq!(data.visible(1, 1), "c");
+            assert_eq!(data.page.filters[1].join, crate::FilterJoin::Or);
+            assert_eq!(data.page.filters[2].join, crate::FilterJoin::And);
+        });
+        click_control(cx, "filter-join-1");
+        cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 2));
+        click_control(cx, "filter-apply");
+        cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 0));
+        click_control(cx, "filter-chip-0");
+        click_control(cx, "filter-join-1");
+        cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 0));
+        click_control(cx, "filter-apply");
+        cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 3));
+    }
+}
+
+#[gpui::test]
+fn filter_response_and_paging_never_submit_newer_text(cx: &mut TestAppContext) {
+    let clock = cx.executor();
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, Limit(10));
+    let start = cx.update(|w, cx| {
+        view.update(cx, |s, cx| {
+            let count = s.session().unwrap().history.len();
+            s.action(FilterValue(3, "paid".into()), w, cx);
+            assert!(s.busy.is_some());
+            s.tab()
+                .filter
+                .as_ref()
+                .unwrap()
+                .input
+                .update(cx, |field, cx| field.set("unsubmitted".into(), cx));
+            count
+        })
+    });
+    cx.run_until_parked();
+    clock.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    for index in 0..2 {
+        if index != 0 {
+            perform(&view, cx, Page(index));
+        }
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            let t = s.tab();
+            assert_eq!(s.session().unwrap().history.len(), start + index + 1);
+            assert_eq!(t.data.page.index, index);
+            assert_eq!(t.data.page.filters[0].value, "paid");
+            assert_eq!(
+                t.filter.as_ref().unwrap().input.read(cx).value,
+                "unsubmitted"
+            );
+        });
+    }
+    perform(&view, cx, ApplyFilter);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.session().unwrap().history.len(), start + 3);
+        assert_eq!(s.tab().data.page.index, 0);
+        assert_eq!(s.tab().data.total, 0);
+    });
 }
