@@ -151,6 +151,17 @@ use menu::{TargetMenu, context};
 // identifies a single button. Repeated buttons supply their item ID via .id().
 #[track_caller]
 pub(super) fn btn(p: Theme, name: &str, label: &str, a: Action, cx: &Cx) -> Stateful<Div> {
+    toggle_btn(p, name, label, a, false, cx)
+}
+#[track_caller]
+pub(super) fn toggle_btn(
+    p: Theme,
+    name: &str,
+    label: &str,
+    a: Action,
+    selected: bool,
+    cx: &Cx,
+) -> Stateful<Div> {
     let text = !label.is_empty();
     let inactive = matches!(a, Noop);
     let d = row()
@@ -167,7 +178,17 @@ pub(super) fn btn(p: Theme, name: &str, label: &str, a: Action, cx: &Cx) -> Stat
     if inactive {
         d.opacity(0.42)
     } else {
-        hit(d.hover(move |s| s.bg(p.hover)), a, cx)
+        let hover = if selected {
+            p.selected.blend(p.blue.opacity(0.14))
+        } else {
+            p.hover
+        };
+        hit(
+            d.when(selected, |d| d.bg(p.selected))
+                .hover(|s| s.bg(hover)),
+            a,
+            cx,
+        )
     }
 }
 #[track_caller]
@@ -535,10 +556,13 @@ impl Workspace {
                 cx,
             ));
         }
-        div()
-            .w_full()
-            .flex_none()
-            .child(strip.child(btn(p, "plus", "", NewQuery, cx)))
+        div().w_full().flex_none().child(
+            strip.child(
+                btn(p, "plus", "", NewQuery, cx)
+                    .mx(px(4.))
+                    .debug_selector(|| "new-query-tab".into()),
+            ),
+        )
     }
     fn querybar(&self, width: f32, cx: &Cx) -> Div {
         let p = self.theme;
@@ -1238,6 +1262,11 @@ impl Render for Workspace {
                             s.drag_design(e.position)
                         }
                         Drag::Rows => s.scroll_rows(e.position.y),
+                        Drag::Horizontal(scroll, grip) => {
+                            if !grid::drag_horizontal(scroll, e.position.x, *grip) {
+                                return;
+                            }
+                        }
                         Drag::Sidebar => s.settings.sidebar = x.clamp(200., 480.),
                         Drag::Split => s.editor_height = Some(f32::from(e.position.y) - editor_top),
                         Drag::Column(k, base, start) => {
@@ -1251,11 +1280,13 @@ impl Render for Workspace {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    if matches!(s.drag.take(), Some(Drag::Sidebar | Drag::Column(..))) {
+                cx.listener(|s, _, _, cx| match s.drag.take() {
+                    Some(Drag::Sidebar | Drag::Column(..)) => {
                         s.persist(cx);
                         cx.notify();
                     }
+                    Some(Drag::Horizontal(..)) => cx.notify(),
+                    _ => {}
                 }),
             )
             .when(self.sidebar, |d| d.child(self.sidebar(side, cx)))

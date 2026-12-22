@@ -260,6 +260,55 @@ fn invalid_edit_stays_visible_and_blocks_row_change(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn grid_tools_stay_separate_when_active(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    let tools = |cx: &mut VisualTestContext| {
+        ["filter-trigger", "sort-trigger", "columns-trigger"].map(|id| bounds(cx, id))
+    };
+    for width in [1280., 800.] {
+        cx.simulate_resize(gpui::size(px(width), px(760.)));
+        cx.run_until_parked();
+        let before = tools(cx);
+        perform(&view, cx, Hide(4));
+        perform(&view, cx, Sort(1));
+        perform(&view, cx, ToggleFilter);
+        let active = tools(cx);
+        assert_eq!(before, active);
+        let theme = cx.update(|_, cx| view.read(cx).theme);
+        for pair in active.windows(2) {
+            let space = pair[1].left() - pair[0].right();
+            assert!(space >= px(3.), "gap {space:?} at width {width}");
+            let between = point(pair[0].right() + space / 2., pair[0].center().y);
+            assert!(!painted_at(cx, between, theme.selected));
+        }
+        for button in active {
+            assert!(painted_at(cx, button.center(), theme.selected));
+        }
+        let sort = active[1].center();
+        cx.simulate_mouse_move(sort, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            painted_at(cx, sort, theme.selected.blend(theme.blue.opacity(0.14))),
+            "active Sort did not repaint at width {width}"
+        );
+        perform(&view, cx, ClearFilter);
+        perform(&view, cx, SortBy(None));
+        perform(&view, cx, ResetColumns);
+    }
+    perform(&view, cx, Switch(0));
+    perform(&view, cx, ToggleFilter);
+    let search = bounds(cx, "search-trigger");
+    let filter = bounds(cx, "filter-trigger");
+    assert!(filter.left() - search.right() >= px(3.));
+    let selected = cx.update(|_, cx| view.read(cx).theme.selected);
+    assert!(painted_at(cx, search.center(), selected));
+    assert!(painted_at(cx, filter.center(), selected));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn grid_tools_keep_menu_position_and_skip_hidden_fields(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
@@ -624,6 +673,42 @@ fn run_sql_from_keyboard(cx: &mut TestAppContext) {
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "42"));
     cx.simulate_keystrokes("ctrl-a backspace");
     cx.update(|_, cx| assert!(view.read(cx).tab().editor.read(cx).value.is_empty()));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn new_query_button_keeps_its_gap_after_scrolling_tabs(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    for (width, last) in [(1400., "tab-2"), (800., "tab-3")] {
+        cx.simulate_resize(gpui::size(px(width), px(760.)));
+        cx.run_until_parked();
+        let strip = cx.update(|_, cx| view.read(cx).tab_scroll.clone());
+        if width == 800. {
+            assert!(strip.max_offset().x > px(0.));
+            cx.simulate_event(gpui::ScrollEvent {
+                position: strip.bounds().center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(-1000.), px(0.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        }
+        let plus = bounds(cx, "new-query-tab");
+        assert_eq!(plus.left() - bounds(cx, last).right(), px(4.));
+        assert!(plus.right() <= strip.bounds().right());
+        cx.simulate_mouse_move(plus.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        let hover = cx.update(|_, cx| view.read(cx).theme.hover);
+        assert!(painted_at(cx, plus.center(), hover));
+        assert!(!painted_at(
+            cx,
+            point(plus.left() - px(2.), plus.center().y),
+            hover
+        ));
+        let count = cx.update(|_, cx| view.read(cx).tabs.len());
+        click_control(cx, "new-query-tab");
+        cx.update(|_, cx| assert_eq!(view.read(cx).tabs.len(), count + 1));
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -2618,5 +2703,109 @@ fn duplicate_preview_reuses_columns_across_redraws(cx: &mut TestAppContext) {
             assert!(sql.contains("orders_copy"));
             assert_eq!(sql.contains("INSERT INTO"), include_rows);
         });
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn horizontal_scrollbar_tracks_wheel_drag_and_resize(cx: &mut TestAppContext) {
+    use gpui::{MouseButton::Left, ScrollDelta, ScrollEvent};
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    cx.simulate_resize(gpui::size(px(800.), px(780.)));
+    cx.run_until_parked();
+    let mods = Modifiers::default();
+    for tab in [0, 1] {
+        perform(&view, cx, Switch(tab));
+        let rail = bounds(cx, "horizontal-scrollbar");
+        assert_eq!(bounds(cx, "grid-scrollbar").bottom(), rail.top());
+        let handle = cx.update(|_, cx| view.read(cx).tab().horizontal.clone());
+        assert_eq!(handle.bounds().size.width, rail.size.width);
+        let left = point(rail.left() + px(4.), rail.center().y);
+        let right = point(rail.right() - px(4.), rail.center().y);
+        let thumb = cx.update(|_, cx| view.read(cx).theme.dim.opacity(0.65));
+        assert!(painted_at(cx, left, thumb));
+        assert!(!painted_at(cx, right, thumb));
+        let position = bounds(cx, "cell-0-1").center();
+        cx.simulate_mouse_move(position, None, mods);
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(-70.), px(0.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(handle.offset().x < px(0.));
+        assert!(!painted_at(cx, left, thumb));
+        cx.simulate_click(left, mods);
+        cx.run_until_parked();
+        assert_eq!(handle.offset().x, px(0.));
+        cx.simulate_mouse_down(left, Left, mods);
+        cx.run_until_parked();
+        assert_eq!(handle.offset().x, px(0.));
+        cx.simulate_mouse_move(right, Some(Left), mods);
+        cx.simulate_mouse_up(right, Left, mods);
+        cx.run_until_parked();
+        assert_eq!(handle.offset().x, -handle.max_offset().x);
+        assert!(painted_at(cx, right, thumb));
+        assert_eq!(bounds(cx, "header-5").right(), rail.right());
+        let rows = cx.update(|_, cx| view.read(cx).tab().scroll.0.borrow().base_handle.clone());
+        assert_eq!(rows.offset().y, px(0.));
+        assert_eq!(bounds(cx, "cell-0-5").right(), rail.right());
+        cx.simulate_mouse_move(position, None, mods);
+        for dy in [-70., 70.] {
+            cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert_eq!(handle.offset().x, -handle.max_offset().x);
+            assert_eq!(rows.offset().y, px(dy.min(0.)));
+        }
+        cx.simulate_mouse_move(right, None, mods);
+        cx.simulate_event(ScrollEvent {
+            position: right,
+            delta: ScrollDelta::Pixels(point(px(0.), px(40.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(handle.offset().x, -handle.max_offset().x + px(40.));
+        assert_eq!(rows.offset().y, px(0.));
+    }
+    cx.simulate_resize(gpui::size(px(1600.), px(780.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("horizontal-scrollbar").is_none());
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().horizontal.offset().x, px(0.)));
+    cx.simulate_resize(gpui::size(px(1240.), px(780.)));
+    cx.run_until_parked();
+    perform(&view, cx, InspectRow);
+    assert_eq!(
+        bounds(cx, "horizontal-scrollbar").right(),
+        bounds(cx, "row-inspector").left()
+    );
+    perform(&view, cx, InspectRow);
+    assert!(cx.debug_bounds("horizontal-scrollbar").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn horizontal_scrollbar_in_structure_and_history(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    cx.simulate_resize(gpui::size(px(780.), px(720.)));
+    perform(&view, cx, Switch(1));
+    for (action, row) in [(Design(true), "design-row-0"), (History, "history-row-0")] {
+        perform(&view, cx, action);
+        let rail = bounds(cx, "horizontal-scrollbar");
+        let before = bounds(cx, row);
+        assert!(before.right() > rail.right());
+        cx.simulate_click(
+            point(rail.right() - px(1.), rail.center().y),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        let after = bounds(cx, row);
+        assert_eq!(after.right(), rail.right());
+        assert_eq!(after.top(), before.top());
     }
 }

@@ -296,6 +296,7 @@ enum Drag {
     Sidebar,
     Split,
     Rows,
+    Horizontal(ScrollHandle, Pixels),
     DesignerWidth(usize, f32, f32),
     DesignerRow(usize, f32),
     Dialog(Point<Pixels>),

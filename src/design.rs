@@ -1313,7 +1313,9 @@ impl Workspace {
                     hit(div().flex_1().w_full(), SchemaEdit(Select(None)), cx).cursor_default(),
                 );
             }
-            root = root.child(grid);
+            root = root
+                .child(grid)
+                .children(self.horizontal_scrollbar(&d.scroll, total, width, cx));
             if let Some(i) = d.selected
                 && editable
             {

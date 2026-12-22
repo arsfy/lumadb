@@ -4,8 +4,33 @@ const GUTTER: f32 = 46.;
 const PADDING: f32 = 12.;
 const HEADER_HEIGHT: f32 = 38.;
 
-fn thumb_height(track: f32, content: f32) -> Option<f32> {
+fn thumb_size(track: f32, content: f32) -> Option<f32> {
     (content > track && track > 16.).then(|| (track * track / content).max(16.))
+}
+
+// Read GPUI's actual range after layout so wheel, keyboard and pointer scrolling
+// share the same endpoints even when columns land on fractional pixels.
+fn horizontal_thumb(scroll: &ScrollHandle) -> Option<(Pixels, Pixels)> {
+    let track = scroll.bounds().size.width;
+    let max = scroll.max_offset().x;
+    let width = px(thumb_size(track.into(), (track + max).into())?);
+    let left = (track - width) * (-scroll.offset().x / max).clamp(0., 1.);
+    Some((left, width))
+}
+
+pub(super) fn drag_horizontal(scroll: &ScrollHandle, x: Pixels, grip: Pixels) -> bool {
+    let Some((_, width)) = horizontal_thumb(scroll) else {
+        return false;
+    };
+    let bounds = scroll.bounds();
+    let fraction = ((x - bounds.left() - grip) / (bounds.size.width - width)).clamp(0., 1.);
+    let next = -scroll.max_offset().x * fraction;
+    let offset = scroll.offset();
+    if next == offset.x {
+        return false;
+    }
+    scroll.set_offset(point(next, offset.y));
+    true
 }
 
 // Only the fixed-height grid flattens line breaks. Copy, inspect and edit
@@ -209,6 +234,26 @@ impl Workspace {
         let p = self.theme;
         let out = &t.data;
         let error = !t.error.is_empty();
+        let by_column = t.filter.as_ref().is_some_and(|f| f.field.is_some());
+        let group = || row().flex_none().gap(px(4.));
+        let actions = group()
+            .when(
+                t.table.is_some() || (!t.messages && !out.cols.is_empty()),
+                |r| {
+                    r.child(
+                        ui::toggle_btn(p, "search", "", ToggleSearch, t.filter.is_some(), cx)
+                            .debug_selector(|| "search-trigger".into()),
+                    )
+                    .when(t.table.is_none(), |r| {
+                        r.child(
+                            ui::toggle_btn(p, "list-filter", "", ToggleFilter, by_column, cx)
+                                .debug_selector(|| "filter-trigger".into()),
+                        )
+                    })
+                    .child(btn(p, "download", "", Export, cx))
+                },
+            )
+            .child(ui::toggle_btn(p, "scroll-text", "", Log, t.log, cx));
         let section = |name: &'static str, icon_name: &str, selected: bool, a: Action| {
             let c = if selected { p.blue } else { p.dim };
             hit(
@@ -241,29 +286,27 @@ impl Workspace {
             let open = self.menu.as_ref().map(|m| m.kind);
             let anchors = self.grid_menu_anchors.clone();
             let tool = |symbol: &'static str, name, action, active| {
-                btn(
+                ui::toggle_btn(
                     p,
                     symbol,
                     label(name),
                     if out.cols.is_empty() { Noop } else { action },
+                    active,
                     cx,
                 )
-                .id(symbol)
-                .when(active, |d| d.bg(p.selected))
+                // The icon-only layout moves the hit targets without a mouse leave.
+                .id((symbol, usize::from(compact)))
             };
             return self
                 .table_toolbar(width)
                 .child(self.view_switch(width, cx))
                 .child(vline(p))
-                .child(tool(
-                    "list-filter",
-                    "Filter",
-                    ToggleFilter,
-                    t.filter.as_ref().is_some_and(|f| f.field.is_some()),
-                ))
                 .child(
-                    row()
-                        .flex_none()
+                    group()
+                        .child(
+                            tool("list-filter", "Filter", ToggleFilter, by_column)
+                                .debug_selector(|| "filter-trigger".into()),
+                        )
                         .child(
                             tool(
                                 "arrow-down-wide-narrow",
@@ -283,7 +326,7 @@ impl Workspace {
                             .debug_selector(|| "columns-trigger".into()),
                         )
                         .on_children_prepainted(move |buttons, _, _| {
-                            if let [sort, columns] = buttons.as_slice() {
+                            if let [_, sort, columns] = buttons.as_slice() {
                                 anchors.set([sort.bottom_left(), columns.bottom_left()]);
                             }
                         }),
@@ -292,12 +335,7 @@ impl Workspace {
                 .child(self.transaction(compact, cx))
                 .child(btn(p, "square-terminal", label("View SQL"), ViewSql, cx))
                 .child(gap())
-                .child(
-                    btn(p, "search", "", ToggleSearch, cx)
-                        .when(t.filter.is_some(), |r| r.bg(p.selected)),
-                )
-                .child(btn(p, "download", "", Export, cx))
-                .child(btn(p, "scroll-text", "", Log, cx).when(t.log, |r| r.bg(p.selected)));
+                .child(actions);
         }
         let label = if self.busy.is_some() {
             "Running…".into()
@@ -345,20 +383,7 @@ impl Workspace {
                 },
             )
             .child(gap())
-            .when(!t.messages && !out.cols.is_empty(), |bar| {
-                bar.child(
-                    btn(p, "search", "", ToggleSearch, cx)
-                        .when(t.filter.is_some(), |r| r.bg(p.selected)),
-                )
-                .child(
-                    btn(p, "list-filter", "", ToggleFilter, cx)
-                        .when(t.filter.as_ref().is_some_and(|f| f.field.is_some()), |r| {
-                            r.bg(p.selected)
-                        }),
-                )
-                .child(btn(p, "download", "", Export, cx))
-            })
-            .child(btn(p, "scroll-text", "", Log, cx).when(t.log, |r| r.bg(p.selected)))
+            .child(actions)
             .child(vline(p))
             .child(btn(
                 p,
@@ -574,13 +599,93 @@ impl Workspace {
                 if right { Page(count - 1) } else { Noop },
             ))
     }
+    pub(super) fn horizontal_scrollbar(
+        &self,
+        scroll: &ScrollHandle,
+        content: f32,
+        viewport: f32,
+        cx: &Cx,
+    ) -> Option<Stateful<Div>> {
+        if content.round() <= viewport.round() {
+            return None;
+        }
+        let p = self.theme;
+        let dragging = matches!(self.drag, Some(Drag::Horizontal(..)));
+        let handle = scroll.clone();
+        let wheel = scroll.clone();
+        let paint = scroll.clone();
+        Some(
+            div()
+                .id("horizontal-scrollbar")
+                .debug_selector(|| "horizontal-scrollbar".into())
+                .w_full()
+                .h(px(10.))
+                .flex_none()
+                .bg(p.head)
+                .hover(|s| s.bg(p.hover))
+                .on_scroll(cx.listener(move |_, e: &ScrollEvent, w, cx| {
+                    let delta = e.delta.pixel_delta(w.line_height());
+                    let dx = if delta.x == px(0.) { delta.y } else { delta.x };
+                    let offset = wheel.offset();
+                    let next = (offset.x + dx).clamp(-wheel.max_offset().x, px(0.));
+                    if next != offset.x {
+                        wheel.set_offset(point(next, offset.y));
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let Some((left, width)) = horizontal_thumb(&handle) else {
+                            return;
+                        };
+                        let x = e.position.x - handle.bounds().left() - left;
+                        // Preserve the grip point on the thumb. Track clicks center it.
+                        let grip = if x >= px(0.) && x <= width {
+                            x
+                        } else {
+                            let center = width / 2.;
+                            drag_horizontal(&handle, e.position.x, center);
+                            center
+                        };
+                        s.drag = Some(Drag::Horizontal(handle.clone(), grip));
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |b, _, w, _| {
+                            let Some((left, width)) = horizontal_thumb(&paint) else {
+                                return;
+                            };
+                            let color = if dragging { p.dim } else { p.dim.opacity(0.65) };
+                            w.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(b.left() + left, b.top() + px(2.)),
+                                        size(width, px(6.)),
+                                    ),
+                                    color,
+                                )
+                                .corner_radii(px(3.)),
+                            );
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
+    }
+
     pub(super) fn scroll_rows(&self, y: Pixels) {
         let tab = self.tab();
         let scroll = &tab.scroll.0.borrow().base_handle;
         let bounds = scroll.bounds();
         let track = f32::from(bounds.size.height);
         let content = self.grid_row_count() as f32 * self.settings.row_height();
-        let Some(thumb) = thumb_height(track, content) else {
+        let Some(thumb) = thumb_size(track, content) else {
             return;
         };
         // A viewport can end partway through a row. Keep the offset in pixels.
@@ -820,7 +925,7 @@ impl Workspace {
             ));
         }
         let row_count = self.grid_row_count();
-        let grid = uniform_list(
+        let mut grid = uniform_list(
             ("rows", tab.id),
             row_count,
             cx.processor(move |s, range: std::ops::Range<usize>, w, cx| {
@@ -831,6 +936,8 @@ impl Workspace {
         .flex_1()
         .w_full()
         .min_h_0();
+        // Nested scroll views must not reinterpret the other axis's wheel delta.
+        grid.style().restrict_scroll_to_axis = Some(true);
         let scroll = tab.scroll.clone();
         let count = row_count as f32;
         let rh = self.settings.row_height();
@@ -855,7 +962,7 @@ impl Workspace {
                     move |b, _, w, _| {
                         let h = f32::from(b.size.height);
                         let full = rh * count;
-                        let Some(thumb) = thumb_height(h, full) else {
+                        let Some(thumb) = thumb_size(h, full) else {
                             return;
                         };
                         let offset = -f32::from(scroll.0.borrow().base_handle.offset().y);
@@ -874,7 +981,7 @@ impl Workspace {
                 )
                 .size_full(),
             );
-        div()
+        let viewport = div()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -884,6 +991,7 @@ impl Workspace {
                     .size_full()
                     .id(("data", tab.id))
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .track_scroll(&tab.horizontal)
                     .child(
                         col()
@@ -909,7 +1017,11 @@ impl Workspace {
                             }),
                     ),
             )
-            .child(rail)
+            .child(rail);
+        col()
+            .flex_1()
+            .child(viewport)
+            .children(self.horizontal_scrollbar(&tab.horizontal, total, width, cx))
     }
 
     fn record(

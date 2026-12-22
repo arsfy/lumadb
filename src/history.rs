@@ -270,6 +270,7 @@ impl Workspace {
         let mut rows = col()
             .flex_1()
             .id(("history-rows", tab.id))
+            .restrict_scroll_to_axis()
             .overflow_y_scroll();
         for (i, entry) in entries.iter().enumerate() {
             let selected = current.is_some_and(|e| e.id == entry.id);
@@ -359,14 +360,21 @@ impl Workspace {
                     }),
             );
         }
-        let mut root = col().flex_1().text_size(px(12.)).child(tools).child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .id(("history-table", tab.id))
-                .overflow_x_scroll()
-                .child(col().w(px(total)).h_full().child(header).child(rows)),
-        );
+        let mut root = col()
+            .flex_1()
+            .text_size(px(12.))
+            .child(tools)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .id(("history-table", tab.id))
+                    .track_scroll(&tab.horizontal)
+                    .restrict_scroll_to_axis()
+                    .overflow_x_scroll()
+                    .child(col().w(px(total)).h_full().child(header).child(rows)),
+            )
+            .children(self.horizontal_scrollbar(&tab.horizontal, total, width, cx));
         if let Some(entry) = current {
             let preview = if tab.preview_executed {
                 entry.statement()
