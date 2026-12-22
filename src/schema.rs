@@ -281,78 +281,76 @@ impl Model {
         keys.sort_by_key(|r| r.key);
         keys.into_iter().map(|r| r.val(Name)).collect()
     }
+    fn column_sql(c: &Record, single_key: bool) -> Result<String> {
+        let v = |k| c.val(k);
+        ensure!(
+            !v(Type).is_empty()
+                && v(Type)
+                    .chars()
+                    .all(|x| x.is_ascii_alphanumeric() || x == ' '),
+            "Choose a column type"
+        );
+        let mut s = format!("{} {}", ident(v(Name)), v(Type));
+        if !v(Length).is_empty() {
+            let len = v(Length).parse::<usize>().context("Enter a valid length")?;
+            ensure!(len > 0, "Length must be positive");
+            s.push_str(&format!("({len}"));
+            if !v(Decimals).is_empty() {
+                let scale = v(Decimals)
+                    .parse::<usize>()
+                    .context("Enter valid decimals")?;
+                ensure!(scale <= len, "Decimals exceed length");
+                s.push_str(&format!(",{scale}"));
+            }
+            s.push(')');
+        } else {
+            ensure!(v(Decimals).is_empty(), "Enter a length first");
+        }
+        if c.key != 0 && single_key {
+            s.push_str(" PRIMARY KEY");
+            if c.auto {
+                s.push_str(" AUTOINCREMENT");
+            }
+        }
+        if c.required && !(c.key > 0 && single_key && v(Type) == "INTEGER") {
+            s.push_str(" NOT NULL");
+        }
+        if v(Collation) != "BINARY" {
+            s.push_str(&format!(" COLLATE {}", v(Collation)));
+        }
+        if v(Generated) != "None" {
+            ensure!(!v(Expression).is_empty(), "Enter a generation expression");
+            s.push_str(&format!(
+                " GENERATED ALWAYS AS ({}) {}",
+                v(Expression),
+                v(Generated).to_uppercase()
+            ));
+        } else {
+            match v(Mode) {
+                "NULL" => s.push_str(" DEFAULT NULL"),
+                "Expression" => {
+                    ensure!(!v(DefaultValue).is_empty(), "Enter a default expression");
+                    s.push_str(&format!(" DEFAULT ({})", v(DefaultValue)));
+                }
+                "Value" => s.push_str(&format!(" DEFAULT {}", literal(v(DefaultValue)))),
+                _ if !v(DefaultValue).is_empty() => {
+                    s.push_str(&format!(" DEFAULT {}", literal(v(DefaultValue))))
+                }
+                _ => {}
+            }
+        }
+        if !v(Comment).is_empty() {
+            ensure!(!v(Comment).contains("*/"), "Invalid comment");
+            s.push_str(&format!(" /* @comment:{} */", v(Comment)));
+        }
+        Ok(s)
+    }
     fn table_sql(&self, table: &str) -> Result<String> {
         let keys = self.keys();
-        let mut defs = vec![];
-        let mut seen = HashSet::new();
-        for c in &self.rows[COL] {
-            let v = |k| c.val(k);
-            ensure!(
-                !v(Name).is_empty() && seen.insert(v(Name).to_lowercase()),
-                "Give each column a distinct name"
-            );
-            ensure!(
-                !v(Type).is_empty()
-                    && v(Type)
-                        .chars()
-                        .all(|x| x.is_ascii_alphanumeric() || x == ' '),
-                "Choose a column type"
-            );
-            let mut s = format!("{} {}", ident(v(Name)), v(Type));
-            if !v(Length).is_empty() {
-                let len = v(Length).parse::<usize>().context("Enter a valid length")?;
-                ensure!(len > 0, "Length must be positive");
-                s.push_str(&format!("({len}"));
-                if !v(Decimals).is_empty() {
-                    let scale = v(Decimals)
-                        .parse::<usize>()
-                        .context("Enter valid decimals")?;
-                    ensure!(scale <= len, "Decimals exceed length");
-                    s.push_str(&format!(",{scale}"));
-                }
-                s.push(')');
-            } else {
-                ensure!(v(Decimals).is_empty(), "Enter a length first");
-            }
-            if c.key != 0 && keys.len() == 1 {
-                s.push_str(" PRIMARY KEY");
-                if c.auto {
-                    s.push_str(" AUTOINCREMENT");
-                }
-            }
-            if c.required && !(c.key > 0 && keys.len() == 1 && v(Type) == "INTEGER") {
-                s.push_str(" NOT NULL");
-            }
-            if v(Collation) != "BINARY" {
-                s.push_str(&format!(" COLLATE {}", v(Collation)));
-            }
-            if v(Generated) != "None" {
-                ensure!(!v(Expression).is_empty(), "Enter a generation expression");
-                s.push_str(&format!(
-                    " GENERATED ALWAYS AS ({}) {}",
-                    v(Expression),
-                    v(Generated).to_uppercase()
-                ));
-            } else {
-                match v(Mode) {
-                    "NULL" => s.push_str(" DEFAULT NULL"),
-                    "Expression" => {
-                        ensure!(!v(DefaultValue).is_empty(), "Enter a default expression");
-                        s.push_str(&format!(" DEFAULT ({})", v(DefaultValue)));
-                    }
-                    "Value" => s.push_str(&format!(" DEFAULT {}", literal(v(DefaultValue)))),
-                    _ if !v(DefaultValue).is_empty() => {
-                        s.push_str(&format!(" DEFAULT {}", literal(v(DefaultValue))))
-                    }
-                    _ => {}
-                }
-            }
-            if !v(Comment).is_empty() {
-                ensure!(!v(Comment).contains("*/"), "Invalid comment");
-                s.push_str(&format!(" /* @comment:{} */", v(Comment)));
-            }
-            defs.push(s);
-        }
+        let mut defs = self.rows[COL]
+            .iter()
+            .map(|c| Self::column_sql(c, keys.len() == 1))
+            .collect::<Result<Vec<_>>>()?;
         if keys.len() > 1 {
             defs.push(format!("PRIMARY KEY ({})", quoted(&keys)));
         }
@@ -387,19 +385,149 @@ impl Model {
         ))
     }
 
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.name.is_empty(), "Enter a table name");
+        ensure!(
+            self.rows[COL].iter().any(|c| c.val(Generated) == "None"),
+            "Keep at least one ordinary column"
+        );
+        for (label, sections) in [
+            ("Column", &[COL][..]),
+            ("Index", &[IDX, UNIQUE][..]),
+            ("Trigger", &[TRIGGER][..]),
+            ("Foreign key", &[FK][..]),
+        ] {
+            let mut seen = HashSet::new();
+            for r in sections.iter().flat_map(|&i| &self.rows[i]) {
+                ensure!(
+                    !r.val(Name).is_empty() && seen.insert(r.val(Name).to_lowercase()),
+                    "{label} names must be nonempty and distinct"
+                );
+            }
+        }
+        for fk in &self.rows[FK] {
+            for k in [Columns, RefColumns] {
+                let list = names(fk.val(k));
+                let mut seen = HashSet::new();
+                for n in list {
+                    ensure!(
+                        seen.insert(n.to_lowercase()),
+                        "Choose distinct columns for {}",
+                        fk.val(Name)
+                    );
+                    if k == Columns || fk.val(References).eq_ignore_ascii_case(&self.name) {
+                        ensure!(
+                            self.rows[COL]
+                                .iter()
+                                .any(|c| c.val(Name).eq_ignore_ascii_case(n)),
+                            "Unknown column {n} in {}",
+                            fk.val(Name)
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn create_script(&self, base: &Self) -> Result<String> {
+        if self != base || base.ddl.is_empty() {
+            self.validate()?;
+        }
+        // Preserve native definitions for unchanged objects, including read-only
+        // tables whose constraints cannot be represented by the designer.
+        let mut script = if !base.ddl.is_empty()
+            && self.rows[COL] == base.rows[COL]
+            && self.rows[FK] == base.rows[FK]
+        {
+            vec![format!("{};", base.ddl.trim_end_matches(';'))]
+        } else {
+            ensure!(!self.name.is_empty(), "Enter a table name");
+            vec![self.table_sql(&ident(&self.name))?]
+        };
+        self.append_objects(base, true, &mut script)?;
+        Ok(script.join("\n\n"))
+    }
+    // SQLite rewrites dependent indexes, foreign keys and views on a column rename.
+    // Compare against those automatic changes before scheduling a table rebuild.
+    fn renames_only(&self, base: &Self) -> Option<Vec<String>> {
+        if base.name.is_empty() || self.rows[COL].len() != base.rows[COL].len() {
+            return None;
+        }
+        let mut renamed = base.clone();
+        let mut statements = vec![];
+        for (old, new) in renamed.rows[COL].iter_mut().zip(&self.rows[COL]) {
+            if old.val(Name) != new.val(Name) {
+                statements.push(format!(
+                    "ALTER TABLE {} RENAME COLUMN {} TO {};",
+                    ident(&self.name),
+                    ident(old.val(Name)),
+                    ident(new.val(Name))
+                ));
+                old.put(Name, new.val(Name));
+            }
+        }
+        if statements.is_empty() || renamed.rows[COL] != self.rows[COL] {
+            return None;
+        }
+        for i in [IDX, UNIQUE, FK] {
+            for item in &mut renamed.rows[i] {
+                for k in [Columns, RefColumns] {
+                    if k == RefColumns && (i != FK || item.val(References) != self.name) {
+                        continue;
+                    }
+                    let list = names(item.val(k))
+                        .into_iter()
+                        .map(|n| {
+                            self.rows[COL]
+                                .iter()
+                                .find(|c| c.original == n)
+                                .map_or(n, |c| c.val(Name))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    item.put(k, list);
+                }
+            }
+        }
+        (renamed == *self).then_some(statements)
+    }
     pub fn plan(&self, base: &Self) -> Result<Vec<String>> {
         ensure!(!self.name.is_empty(), "Enter a table name");
         ensure!(base.reason.is_empty(), "{}", base.reason);
+        self.validate()?;
+        if let Some(plan) = self.renames_only(base) {
+            return Ok(plan);
+        }
         let table = ident(&self.name);
         let creating = base.name.is_empty();
-        let rebuild =
-            !creating && (self.rows[COL] != base.rows[COL] || self.rows[FK] != base.rows[FK]);
+        let existing = base.rows[COL].len();
+        let append = !creating
+            && self.rows[FK] == base.rows[FK]
+            && self.rows[COL].len() > existing
+            && self.rows[COL].starts_with(&base.rows[COL])
+            && self.rows[COL][existing..].iter().all(|c| {
+                c.original.is_empty()
+                    && c.key == 0
+                    && !c.required
+                    && c.val(Generated) == "None"
+                    && c.val(Mode) != "Expression"
+            });
+        let rebuild = !creating
+            && !append
+            && (self.rows[COL] != base.rows[COL] || self.rows[FK] != base.rows[FK]);
         let mut sql = vec![];
         if creating {
             sql.push(self.table_sql(&table)?);
+        } else if append {
+            for column in &self.rows[COL][existing..] {
+                sql.push(format!(
+                    "ALTER TABLE {table} ADD COLUMN {};",
+                    Self::column_sql(column, false)?
+                ));
+            }
         } else if rebuild {
             let tmp = ident(&format!("__luma_new_{}", self.name));
-            sql.push(self.table_sql(&tmp)?);
+
             let keep: Vec<_> = self.rows[COL]
                 .iter()
                 .filter(|c| !c.original.is_empty() && c.val(Generated) == "None")
@@ -408,10 +536,43 @@ impl Model {
                 !keep.is_empty(),
                 "Keep at least one existing column to preserve rows"
             );
-            let old = quoted(&keep.iter().map(|c| c.original.as_str()).collect::<Vec<_>>());
-            let new = quoted(&keep.iter().map(|c| c.val(Name)).collect::<Vec<_>>());
+            // SQLite propagates a rename to dependent views and referencing tables.
+            for c in &keep {
+                if c.original != c.val(Name) {
+                    sql.push(format!(
+                        "ALTER TABLE {table} RENAME COLUMN {} TO {};",
+                        ident(&c.original),
+                        ident(c.val(Name))
+                    ));
+                }
+            }
+            sql.push(self.table_sql(&tmp)?);
+            let mut columns = keep.iter().map(|c| c.val(Name)).collect::<Vec<_>>();
+            let has_alias = |model: &Model| {
+                model.keys().len() == 1
+                    && model.rows[COL]
+                        .iter()
+                        .any(|c| c.key != 0 && c.val(Type) == "INTEGER" && c.val(Length).is_empty())
+            };
+            if !has_alias(self)
+                && !has_alias(base)
+                && let Some(alias) = ["rowid", "_rowid_", "oid"].into_iter().find(|a| {
+                    !base.rows[COL]
+                        .iter()
+                        .chain(&self.rows[COL])
+                        .any(|c| c.val(Name).eq_ignore_ascii_case(a))
+                })
+            {
+                columns.insert(0, alias);
+            }
+            let columns = quoted(&columns);
+            sql.push(format!(
+                "INSERT INTO {tmp} ({columns})\n    SELECT {columns} FROM {table};"
+            ));
+            if self.rows[COL].iter().any(|c| c.auto) && base.rows[COL].iter().any(|c| c.auto) {
+                sql.push(format!("UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = {}), 0)) WHERE name = {};",literal(&self.name),literal(&format!("__luma_new_{}",self.name))));
+            }
             sql.extend([
-                format!("INSERT INTO {tmp} ({new})\n    SELECT {old} FROM {table};"),
                 format!("DROP TABLE {table};"),
                 format!("ALTER TABLE {tmp} RENAME TO {table};"),
             ]);
@@ -430,10 +591,15 @@ impl Model {
                 }
             }
         }
+        self.append_objects(base, rebuild, &mut sql)?;
+        Ok(sql)
+    }
+    fn append_objects(&self, base: &Self, rebuild: bool, sql: &mut Vec<String>) -> Result<()> {
+        let table = ident(&self.name);
         for section in [IDX, UNIQUE, TRIGGER] {
             for item in &self.rows[section] {
                 if base.rows[section].contains(item) {
-                    if rebuild {
+                    if rebuild && !item.raw.is_empty() {
                         sql.push(format!("{};", item.raw.trim_end_matches(';')));
                     }
                     continue;
@@ -473,7 +639,7 @@ impl Model {
                 }
             }
         }
-        Ok(sql)
+        Ok(())
     }
     pub fn apply(&self, db: &mut Connection, base: &Self) -> Result<String> {
         if !base.name.is_empty() {
@@ -508,11 +674,27 @@ impl Model {
                 );
                 first.execute([])?;
             }
-            if rebuild {
+            if rebuild
+                || base.name.is_empty()
+                || [IDX, UNIQUE].iter().any(|&i| self.rows[i] != base.rows[i])
+            {
+                for fk in &self.rows[FK] {
+                    let columns = db::writable_columns(&tx, fk.val(References))?;
+                    ensure!(
+                        !columns.is_empty()
+                            && names(fk.val(RefColumns))
+                                .iter()
+                                .all(|n| columns.iter().any(|col| col.eq_ignore_ascii_case(n))),
+                        "Choose an existing table and columns for {}",
+                        fk.val(Name)
+                    );
+                }
                 ensure!(
                     !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
                     "Foreign key violation"
                 );
+            }
+            if rebuild {
                 for view in db::catalog(&tx)?.views {
                     tx.prepare(&format!("SELECT * FROM {} LIMIT 0", ident(&view)))?;
                 }
@@ -603,6 +785,32 @@ mod tests {
         assert!(Model::read(&db, "orders")? == saved);
         assert!(db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))?);
         assert!(!db.pragma_query_value(None, "legacy_alter_table", |r| r.get::<_, bool>(0))?);
+        Ok(())
+    }
+    #[test]
+    fn rebuild_preserves_rowid_and_sequence() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE events (label TEXT); INSERT INTO events(rowid,label) VALUES (87,'old');
+            CREATE TABLE objects (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);
+            INSERT INTO objects VALUES (95,'deleted'); DELETE FROM objects;",
+        )?;
+        for n in ["events", "objects"] {
+            let base = Model::read(&db, n)?;
+            let mut draft = base.clone();
+            draft.rows[COL].push(Record::new(COL, "memo"));
+            let plan = draft.plan(&base)?;
+            assert_eq!(plan.len(), 1);
+            assert!(plan[0].contains(" ADD COLUMN "));
+            draft.rows[COL].rotate_right(1);
+            assert!(draft.apply(&mut db, &base)?.contains("DROP TABLE"));
+        }
+        assert_eq!(
+            db.query_row("SELECT rowid FROM events", [], |r| r.get::<_, i64>(0))?,
+            87
+        );
+        db.execute("INSERT INTO objects (name) VALUES ('new')", [])?;
+        assert_eq!(db.last_insert_rowid(), 96);
         Ok(())
     }
     #[test]

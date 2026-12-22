@@ -507,16 +507,17 @@ impl Workspace {
                 (i, key, size)
             })
             .collect();
-        if cols
+        let flexible = cols
             .iter()
-            .all(|(_, k, _)| self.settings.widths.contains_key(k))
-        {
-            return cols;
-        }
-        let extra = (width - GUTTER - cols.iter().map(|c| c.2).sum::<f32>()).max(0.)
-            / cols.len().max(1) as f32;
-        for (_, _, size) in &mut cols {
-            *size += extra
+            .filter(|(_, k, _)| !self.settings.widths.contains_key(k))
+            .count();
+        let extra = ((width - GUTTER - cols.iter().map(|c| c.2).sum::<f32>())
+            / flexible.max(1) as f32)
+            .clamp(0., 32.);
+        for (_, key, size) in &mut cols {
+            if !self.settings.widths.contains_key(key) {
+                *size += extra;
+            }
         }
         cols
     }

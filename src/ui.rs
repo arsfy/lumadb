@@ -531,6 +531,7 @@ impl Workspace {
             .child(div().flex_1().truncate().child(name.to_owned()))
     }
     fn sidebar(&self, width: f32, cx: &Cx) -> Div {
+        use explorer::{Node, context};
         let p = self.theme;
         let filter = self.search.read(cx).value.to_lowercase();
         let search = !filter.is_empty();
@@ -552,10 +553,7 @@ impl Workspace {
                         Toggle(key),
                         cx,
                     ),
-                    vec![(
-                        "Remove Group…".into(),
-                        Remove(Removal::Group(group.to_string())),
-                    )],
+                    Node::Group(None, group.into()),
                     cx,
                 ));
                 if !open {
@@ -581,7 +579,8 @@ impl Workspace {
                         &profile.name,
                         self.logo(&profile.kind, 19., profile.online),
                         Some(open),
-                        self.selected_node == pk,
+                        self.selected_node == pk && !self.selection.active()
+                            || self.chosen(None, &profile.name) && self.selection.active(),
                     )
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(!profile.online, |d| d.text_color(p.dim))
@@ -591,6 +590,10 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                            let name = s.settings.profiles[idx].name.clone();
+                            if s.pick_node(None, &name, e, cx) {
+                                return;
+                            }
                             if s.settings.profiles[idx].online {
                                 s.action(Toggle(format!("p{idx}")), w, cx)
                             } else if e.click_count >= 2 {
@@ -601,30 +604,7 @@ impl Workspace {
                             }
                         }),
                     );
-                list = list.child(context(
-                    d,
-                    vec![
-                        (
-                            if profile.online {
-                                "Disconnect"
-                            } else {
-                                "Connect"
-                            }
-                            .into(),
-                            Connect(idx),
-                        ),
-                        ("Connection Info".into(), Info(idx)),
-                        ("Edit Connection".into(), Profile(idx)),
-                        ("Duplicate Connection".into(), Duplicate(idx)),
-                        ("New Database".into(), Database(idx)),
-                        ("New Connection".into(), NewConnection),
-                        (
-                            "Remove Connection…".into(),
-                            Remove(Removal::Connection(idx)),
-                        ),
-                    ],
-                    cx,
-                ));
+                list = list.child(context(d, Node::Connection(idx), cx));
                 if !open {
                     continue;
                 }
@@ -654,23 +634,7 @@ impl Workspace {
                                 s.action(Toggle(target.key()), w, cx)
                             }),
                         );
-                    list = list.child(context(
-                        folder,
-                        vec![
-                            ("Use Database".into(), Use(t.clone())),
-                            (
-                                "New Query".into(),
-                                TargetQuery(t.clone(), String::new(), String::new()),
-                            ),
-                            ("Dump SQL…".into(), Dump(t.clone(), None)),
-                            ("New Database".into(), Database(idx)),
-                            (
-                                "Delete Database…".into(),
-                                Remove(Removal::Database(t.clone())),
-                            ),
-                        ],
-                        cx,
-                    ));
+                    list = list.child(context(folder, Node::Database(t.clone()), cx));
                     if !opened {
                         continue;
                     }
@@ -718,72 +682,114 @@ impl Workspace {
                                     .text_color(p.dim)
                                     .child(names.len().to_string()),
                             );
-                        list = list.child(hit(d, Toggle(key), cx));
+                        list = list.child(context(
+                            hit(d, Toggle(key), cx),
+                            Node::Folder(t.clone(), category),
+                            cx,
+                        ));
                         if !show {
                             continue;
                         }
-                        for name in names {
-                            let ddl = session.schema.ddl.get(name).cloned().unwrap_or_default();
-                            let action = match category {
-                                "Queries" => TargetQuery(
-                                    t.clone(),
-                                    name.clone(),
-                                    self.settings.saved[&k][name].clone(),
-                                ),
-                                "Indexes" => Copy(ddl.clone()),
-                                _ => Table(t.clone(), name.clone(), false),
-                            };
-                            let selected = self.selected_node == format!("{k}{name}");
-                            let d = self
-                                .tree_node(
-                                    format!("{k}{category}:{name}"),
-                                    3,
-                                    name,
-                                    icon(sym, 15., color),
-                                    None,
-                                    selected,
-                                )
-                                .when(selected, |d| {
-                                    d.font_weight(FontWeight::MEDIUM).text_color(if p.dark {
-                                        rgb(0xd7eaff)
-                                    } else {
-                                        p.blue
-                                    })
-                                });
-                            let mut menu = vec![("Open".into(), action.clone())];
-                            if category == "Tables" || category == "Views" {
-                                menu.extend([
-                                    ("Design Table".into(), Table(t.clone(), name.clone(), true)),
-                                    (
-                                        "New Query".into(),
-                                        TargetQuery(t.clone(), String::new(), select(name)),
-                                    ),
-                                    ("Copy DDL".into(), Copy(ddl)),
-                                ]);
-                                if category == "Tables" {
-                                    menu.push(("Rename…".into(), Rename(t.clone(), name.clone())));
-                                    menu.push((
-                                        "Duplicate Table…".into(),
-                                        DuplicateTable(t.clone(), name.clone()),
-                                    ));
-                                    menu.push((
-                                        "Dump SQL…".into(),
-                                        Dump(t.clone(), Some(name.clone())),
-                                    ));
-                                    menu.push((
-                                        "Empty Table…".into(),
-                                        Remove(Removal::Empty(t.clone(), name.clone())),
-                                    ));
+                        let groups = if category == "Tables" {
+                            self.group_tables(&t, &filter)
+                        } else {
+                            vec![("", names)]
+                        };
+                        for (group, names) in groups {
+                            if !group.is_empty() {
+                                if search && names.is_empty() {
+                                    continue;
+                                }
+                                let key = explorer::group_key(Some(&t), group);
+                                let expanded = search || self.opened.contains(&key);
+                                let d = self
+                                    .tree_node(
+                                        key.clone(),
+                                        3,
+                                        group,
+                                        icon(
+                                            if expanded { "folder-open" } else { "folder" },
+                                            15.,
+                                            p.blue,
+                                        ),
+                                        Some(expanded),
+                                        false,
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.dim)
+                                            .child(names.len().to_string()),
+                                    );
+                                list = list.child(context(
+                                    hit(d, Toggle(key), cx),
+                                    Node::Group(Some(t.clone()), group.into()),
+                                    cx,
+                                ));
+                                if !expanded {
+                                    continue;
                                 }
                             }
-                            let removal = match category {
-                                "Queries" => Removal::Query(t.clone(), name.clone()),
-                                "Views" => Removal::View(t.clone(), name.clone()),
-                                "Indexes" => Removal::Index(t.clone(), name.clone()),
-                                _ => Removal::Table(t.clone(), name.clone()),
-                            };
-                            menu.push((format!("{}…", removal.title()), Remove(removal)));
-                            list = list.child(context(hit(d, action, cx), menu, cx));
+                            for name in names {
+                                let action = match category {
+                                    "Queries" => TargetQuery(
+                                        t.clone(),
+                                        name.clone(),
+                                        self.settings.saved[&k][name].clone(),
+                                    ),
+                                    "Indexes" => {
+                                        Explore(explorer::Cmd::Index(t.clone(), name.clone()))
+                                    }
+                                    _ => Table(t.clone(), name.clone(), false),
+                                };
+                                let selected = if self.selection.active() {
+                                    category == "Tables" && self.chosen(Some(&t), name)
+                                } else if category == "Queries" {
+                                    self.tab().target == t
+                                        && self.tab().saved_name.as_ref() == Some(name)
+                                } else {
+                                    self.selected_node == format!("{k}{name}")
+                                };
+                                let d = self
+                                    .tree_node(
+                                        format!("{k}{category}:{name}"),
+                                        if group.is_empty() { 3 } else { 4 },
+                                        name,
+                                        icon(sym, 15., color),
+                                        None,
+                                        selected,
+                                    )
+                                    .when(selected, |d| {
+                                        d.font_weight(FontWeight::MEDIUM).text_color(if p.dark {
+                                            rgb(0xd7eaff)
+                                        } else {
+                                            p.blue
+                                        })
+                                    });
+                                let target = t.clone();
+                                let n = name.clone();
+                                let d = d
+                                    .debug_selector(|| format!("node-{category}-{name}"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |s, e, w, cx| {
+                                            cx.stop_propagation();
+                                            if category == "Tables" {
+                                                if s.pick_node(Some(target.clone()), &n, e, cx) {
+                                                    return;
+                                                }
+                                            } else {
+                                                s.selection = Default::default();
+                                            }
+                                            s.action(action.clone(), w, cx);
+                                        }),
+                                    );
+                                list = list.child(context(
+                                    d,
+                                    Node::Object(t.clone(), category, name.clone()),
+                                    cx,
+                                ));
+                            }
                         }
                     }
                 }
@@ -825,7 +831,7 @@ impl Workspace {
                         |d| d.child(div().text_size(px(11.)).text_color(p.dim).child("⌘ K")),
                     ),
             )
-            .child(
+            .child(context(
                 row()
                     .h(px(33.))
                     .flex_none()
@@ -839,8 +845,10 @@ impl Workspace {
                     .child(btn(p, "folder-plus", "", Group, cx).id("new-group"))
                     .child(btn(p, "chevrons-down-up", "", Collapse, cx).id("collapse-tree"))
                     .child(btn(p, "plus", "", NewConnection, cx).id("add-connection")),
-            )
-            .child(list)
+                Node::Root,
+                cx,
+            ))
+            .child(context(list, Node::Root, cx))
             .child(
                 row()
                     .flex_none()

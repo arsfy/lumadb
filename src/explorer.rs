@@ -1,0 +1,962 @@
+use super::*;
+use anyhow::{Context as _, Result, ensure};
+use db::DumpMode;
+
+type Entries = Vec<(String, Action)>;
+#[derive(Clone)]
+pub enum Node {
+    Root,
+    Connection(usize),
+    Database(Target),
+    Folder(Target, &'static str),
+    Object(Target, &'static str, String),
+    Group(Option<Target>, String),
+}
+#[derive(Clone)]
+pub enum Cmd {
+    Design(Target),
+    Index(Target, String),
+    Info(Target),
+    ConnectIn(String),
+    Refresh(Vec<Target>),
+    Dump(Target, Option<Vec<String>>, DumpMode),
+    Json(Target, Option<Vec<String>>),
+    SaveSql(String, String),
+    Transfer(Target, Option<String>, bool),
+    Members(Option<Target>, Option<String>, Vec<String>, bool),
+    Check(Option<String>),
+    Move(Option<Target>, Vec<String>, String),
+    Open(Option<Target>, Vec<String>, bool),
+    Clear,
+}
+#[derive(Default)]
+pub struct Selection {
+    scope: Option<Target>,
+    names: Vec<String>,
+    multi: bool,
+}
+impl Selection {
+    pub fn active(&self) -> bool {
+        self.multi && !self.names.is_empty()
+    }
+}
+#[derive(Clone)]
+pub struct Members {
+    pub scope: Option<Target>,
+    pub original: Option<String>,
+    pub names: Vec<String>,
+    pub selected: Vec<String>,
+    pub select_only: bool,
+}
+
+pub fn context<E: InteractiveElement>(el: E, node: Node, cx: &Cx) -> E {
+    el.on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |s, _, w, cx| {
+            cx.stop_propagation();
+            s.open_node(node.clone(), w);
+            cx.notify();
+        }),
+    )
+}
+fn entry(label: &str, a: Action) -> (String, Action) {
+    (label.into(), a)
+}
+fn enabled(condition: bool, a: Action) -> Action {
+    if condition { a } else { Noop }
+}
+fn dump(t: &Target, names: Option<Vec<String>>) -> (String, Action) {
+    let modes = [
+        ("Structure and Data", DumpMode::Full),
+        ("Structure Only", DumpMode::Schema),
+        ("Data Only", DumpMode::Data),
+    ];
+    entry(
+        "Dump SQL",
+        enabled(
+            names.as_ref().is_none_or(|v| !v.is_empty()),
+            Submenu(
+                modes
+                    .into_iter()
+                    .map(|(label, mode)| {
+                        entry(label, Explore(Cmd::Dump(t.clone(), names.clone(), mode)))
+                    })
+                    .collect(),
+            ),
+        ),
+    )
+}
+pub fn menu_icon(label: &str, a: &Action) -> &'static str {
+    match a {
+        Remove(Removal::Group(_) | Removal::TableGroup(..)) => "folder-minus",
+        Remove(Removal::Empty(..) | Removal::Tables(_, _, true)) => "eraser",
+        Remove(_) => "trash",
+        Table(_, _, true) => "table-properties",
+        Table(..) | Explore(Cmd::Open(_, _, false)) => "table-2",
+        Copy(_) => "clipboard",
+        TargetQuery(..) | Explore(Cmd::Open(..)) => "square-terminal",
+        Info(_) | Explore(Cmd::Info(_)) => "info",
+        Profile(_) | Rename(..) => "pencil",
+        Duplicate(_) | DuplicateTable(..) => "layers",
+        NewConnection | Explore(Cmd::ConnectIn(_)) => "plug",
+        Connect(_) if label == "Disconnect" => "unplug",
+        Connect(_) => "plug",
+        Collapse => "chevrons-down-up",
+        Explore(Cmd::Clear) => "x",
+        Explore(Cmd::Index(..)) => "key-round",
+        Explore(Cmd::Design(_)) => "plus",
+        Explore(Cmd::Refresh(_)) => "refresh-cw",
+        Explore(Cmd::Transfer(_, _, true)) => "file-up",
+        Explore(Cmd::Transfer(_, _, false) | Cmd::SaveSql(..)) => "file-down",
+        Explore(Cmd::Json(..)) => "file-braces",
+        Explore(Cmd::Dump(..)) => "database-backup",
+        Explore(Cmd::Members(_, Some(_), _, _) | Cmd::Members(_, _, _, true)) => "list-checks",
+        Group | Explore(Cmd::Members(..)) => "folder-plus",
+        Toggle(_) | Explore(Cmd::Move(..)) => "folder-open",
+        Submenu(_) if label == "Copy" => "copy",
+        Submenu(_) if label == "Move to Group" => "folder-input",
+        Submenu(_) => "database-backup",
+        _ => "database",
+    }
+}
+fn file_stem(name: &str) -> String {
+    name.replace(['/', '\\', ':', '\0'], "_")
+}
+pub fn group_key(scope: Option<&Target>, name: &str) -> String {
+    scope.map_or_else(
+        || format!("group:{name}"),
+        |t| format!("{}table-group:{name}", t.key()),
+    )
+}
+
+impl Workspace {
+    pub(super) fn chosen(&self, scope: Option<&Target>, name: &str) -> bool {
+        self.selection.scope.as_ref() == scope && self.selection.names.iter().any(|n| n == name)
+    }
+    fn member_names(&self, scope: Option<&Target>) -> Vec<String> {
+        match scope {
+            Some(t) => self
+                .sessions
+                .get(t)
+                .map(|s| s.schema.tables.clone())
+                .unwrap_or_default(),
+            None => self
+                .settings
+                .profiles
+                .iter()
+                .map(|p| p.name.clone())
+                .collect(),
+        }
+    }
+    pub(super) fn pick_node(
+        &mut self,
+        scope: Option<Target>,
+        name: &str,
+        e: &MouseDownEvent,
+        cx: &mut Cx,
+    ) -> bool {
+        let multi = e.modifiers.platform || e.modifiers.control;
+        let range = e.modifiers.shift;
+        if self.selection.scope != scope || !(multi || range) {
+            self.selection = Selection {
+                scope: scope.clone(),
+                names: vec![],
+                multi: false,
+            };
+        }
+        self.selection.multi = multi || range;
+        if range && let Some(first) = self.selection.names.first() {
+            let order = self.visible_members(scope.as_ref(), cx);
+            if let (Some(a), Some(b)) = (
+                order.iter().position(|n| n == first),
+                order.iter().position(|n| n == name),
+            ) {
+                let mut names = order[a.min(b)..=a.max(b)].to_vec();
+                if a > b {
+                    names.reverse()
+                }
+                self.selection.names = names;
+                cx.notify();
+                return true;
+            }
+        }
+        if let Some(i) = self.selection.names.iter().position(|n| n == name) {
+            self.selection.names.remove(i);
+        } else {
+            self.selection.names.push(name.into());
+        }
+        cx.notify();
+        multi || range
+    }
+    fn visible_members(&self, t: Option<&Target>, cx: &Cx) -> Vec<String> {
+        let filter = self.search.read(cx).value.to_lowercase();
+        let mut list = vec![];
+        if let Some(t) = t {
+            for (group, names) in self.group_tables(t, &filter) {
+                if group.is_empty()
+                    || !filter.is_empty()
+                    || self.opened.contains(&group_key(Some(t), group))
+                {
+                    list.extend(names.into_iter().cloned());
+                }
+            }
+        } else {
+            for g in std::iter::once("").chain(self.settings.groups.iter().map(String::as_str)) {
+                if g.is_empty() || !filter.is_empty() || self.opened.contains(&group_key(None, g)) {
+                    list.extend(
+                        self.settings
+                            .profiles
+                            .iter()
+                            .filter(|p| {
+                                p.group == g
+                                    && (p.online || p.name.to_lowercase().contains(&filter))
+                            })
+                            .map(|p| p.name.clone()),
+                    );
+                }
+            }
+        }
+        list
+    }
+    pub(super) fn group_tables<'a>(
+        &'a self,
+        t: &Target,
+        filter: &str,
+    ) -> Vec<(&'a str, Vec<&'a String>)> {
+        let groups = self.settings.table_groups.get(&t.key());
+        let mut out = vec![("", vec![])];
+        let mut assigned = HashMap::new();
+        for (name, members) in groups.into_iter().flatten() {
+            for n in members {
+                assigned.insert(n, out.len());
+            }
+            out.push((name.as_str(), vec![]));
+        }
+        for n in &self.sessions[t].schema.tables {
+            if n.to_lowercase().contains(filter) {
+                out[assigned.get(n).copied().unwrap_or(0)].1.push(n);
+            }
+        }
+        out
+    }
+    fn move_menu(&self, scope: Option<Target>, names: Vec<String>) -> (String, Action) {
+        let groups = match &scope {
+            Some(t) => self
+                .settings
+                .table_groups
+                .get(&t.key())
+                .map(|g| g.keys().cloned().collect())
+                .unwrap_or_default(),
+            None => self.settings.groups.clone(),
+        };
+        let mut items = vec![entry(
+            "New Group…",
+            Explore(Cmd::Members(scope.clone(), None, names.clone(), false)),
+        )];
+        for name in groups {
+            items.push(entry(
+                &name,
+                Explore(Cmd::Move(scope.clone(), names.clone(), name.clone())),
+            ));
+        }
+        items.push(entry(
+            "Ungroup",
+            Explore(Cmd::Move(scope, names, String::new())),
+        ));
+        entry("Move to Group", Submenu(items))
+    }
+    fn batch_menu(
+        &self,
+        scope: Option<Target>,
+        names: Vec<String>,
+        group: Option<String>,
+    ) -> Entries {
+        let mut entries = vec![];
+        let active = !names.is_empty();
+        if let Some(g) = &group {
+            let k = group_key(scope.as_ref(), g);
+            if scope.is_none() {
+                entries.push(entry("New Connection…", Explore(Cmd::ConnectIn(g.clone()))));
+            }
+            entries.push(entry(
+                if self.opened.contains(&k) {
+                    "Collapse Group"
+                } else {
+                    "Expand Group"
+                },
+                Toggle(k),
+            ));
+        }
+        if scope.is_some() {
+            entries.push(entry(
+                "Open All Tables",
+                enabled(
+                    active,
+                    Explore(Cmd::Open(scope.clone(), names.clone(), false)),
+                ),
+            ));
+        }
+        entries.push(entry(
+            if scope.is_some() {
+                "Query Tables"
+            } else {
+                "Open Query Tabs"
+            },
+            enabled(
+                active,
+                Explore(Cmd::Open(scope.clone(), names.clone(), true)),
+            ),
+        ));
+        entries.push(entry("Copy Names", enabled(active, Copy(names.join("\n")))));
+        entries.push(if group.is_some() {
+            entry(
+                "Manage Group…",
+                Explore(Cmd::Members(
+                    scope.clone(),
+                    group.clone(),
+                    names.clone(),
+                    false,
+                )),
+            )
+        } else {
+            self.move_menu(scope.clone(), names.clone())
+        });
+        if let Some(t) = scope {
+            entries.push(entry(
+                "Export JSON",
+                enabled(active, Explore(Cmd::Json(t.clone(), Some(names.clone())))),
+            ));
+            entries.push(dump(&t, Some(names.clone())));
+            entries.push(entry("Refresh", Explore(Cmd::Refresh(vec![t.clone()]))));
+            if let Some(group) = &group {
+                entries.push(entry(
+                    "Remove Group…",
+                    Remove(Removal::TableGroup(t.clone(), group.clone())),
+                ));
+            }
+            entries.push(entry(
+                "Empty Tables…",
+                enabled(
+                    active,
+                    Remove(Removal::Tables(t.clone(), names.clone(), true)),
+                ),
+            ));
+            entries.push(entry(
+                "Delete Tables…",
+                enabled(active, Remove(Removal::Tables(t, names, false))),
+            ));
+        } else {
+            let targets = self
+                .sessions
+                .keys()
+                .filter(|t| names.contains(&self.settings.profiles[t.profile].name))
+                .cloned()
+                .collect();
+            entries.push(entry("Refresh", Explore(Cmd::Refresh(targets))));
+            if let Some(g) = &group {
+                entries.push(entry("Remove Group…", Remove(Removal::Group(g.clone()))));
+            }
+        }
+        if group.is_none() {
+            entries.push(entry("Clear Selection", Explore(Cmd::Clear)));
+        }
+        entries
+    }
+    pub(super) fn open_node(&mut self, node: Node, w: &Window) {
+        let (title, entries) = match node {
+            Node::Root => {
+                let mut v = vec![
+                    entry("New Connection…", NewConnection),
+                    entry("New Connection Group…", Group),
+                ];
+                if self.profile().online {
+                    v.push(entry(
+                        "New Table Group…",
+                        Explore(Cmd::Members(
+                            Some(self.tab().target.clone()),
+                            None,
+                            vec![],
+                            false,
+                        )),
+                    ));
+                }
+                v.push(entry("Collapse All", Collapse));
+                ("Connections".into(), v)
+            }
+            Node::Group(scope, g) => {
+                let names = if let Some(t) = &scope {
+                    self.group_tables(t, "")
+                        .into_iter()
+                        .find(|(n, _)| *n == g)
+                        .map(|(_, ns)| ns.into_iter().cloned().collect())
+                        .unwrap_or_default()
+                } else {
+                    self.settings
+                        .profiles
+                        .iter()
+                        .filter(|p| p.group == g)
+                        .map(|p| p.name.clone())
+                        .collect()
+                };
+                (g.clone(), self.batch_menu(scope, names, Some(g)))
+            }
+            Node::Connection(i) => {
+                let p = &self.settings.profiles[i];
+                if self.chosen(None, &p.name) && self.selection.names.len() > 1 {
+                    (
+                        format!("{} connections", self.selection.names.len()),
+                        self.batch_menu(None, self.selection.names.clone(), None),
+                    )
+                } else {
+                    let target = Target::new(i, &p.databases[0]);
+                    let mut items = vec![
+                        entry(
+                            if p.online {
+                                "Disconnect"
+                            } else {
+                                "Open Connection"
+                            },
+                            Connect(i),
+                        ),
+                        entry("Edit Connection…", Profile(i)),
+                        entry("Duplicate Connection…", Duplicate(i)),
+                        entry("Connection Info", Info(i)),
+                    ];
+                    if p.online {
+                        items.extend([
+                            entry(
+                                "New Query",
+                                TargetQuery(target.clone(), "".into(), "".into()),
+                            ),
+                            entry("New Database…", Database(i)),
+                            entry(
+                                "Dump Database",
+                                Submenu(
+                                    p.databases
+                                        .iter()
+                                        .map(|db| {
+                                            entry(
+                                                db,
+                                                Explore(Cmd::Dump(
+                                                    Target::new(i, db),
+                                                    None,
+                                                    DumpMode::Full,
+                                                )),
+                                            )
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ]);
+                    }
+                    items.push(entry("Copy Name", Copy(p.name.clone())));
+                    items.push(self.move_menu(None, vec![p.name.clone()]));
+                    items.push(entry(
+                        "Refresh",
+                        enabled(
+                            p.online,
+                            Explore(Cmd::Refresh(
+                                self.sessions
+                                    .keys()
+                                    .filter(|t| t.profile == i)
+                                    .cloned()
+                                    .collect(),
+                            )),
+                        ),
+                    ));
+                    items.push(entry(
+                        "Remove Connection…",
+                        enabled(
+                            self.settings.profiles.len() > 1,
+                            Remove(Removal::Connection(i)),
+                        ),
+                    ));
+                    (p.name.clone(), items)
+                }
+            }
+            Node::Database(t) => {
+                let can_delete = self.settings.profiles[t.profile].databases.len() > 1
+                    && !self.has_transaction(t.profile, Some(&t.db));
+                (
+                    t.db.clone(),
+                    vec![
+                        entry("Open Database", Use(t.clone())),
+                        entry("New Query", TargetQuery(t.clone(), "".into(), "".into())),
+                        entry("New Table…", Explore(Cmd::Design(t.clone()))),
+                        entry(
+                            "New Group…",
+                            Explore(Cmd::Members(Some(t.clone()), None, vec![], false)),
+                        ),
+                        entry("New Database…", Database(t.profile)),
+                        entry("Connection Info", Explore(Cmd::Info(t.clone()))),
+                        entry("Import…", Explore(Cmd::Transfer(t.clone(), None, true))),
+                        entry("Export JSON", Explore(Cmd::Json(t.clone(), None))),
+                        dump(&t, None),
+                        entry("Copy Name", Copy(t.db.clone())),
+                        entry("Refresh", Explore(Cmd::Refresh(vec![t.clone()]))),
+                        entry(
+                            "Delete Database…",
+                            enabled(can_delete, Remove(Removal::Database(t))),
+                        ),
+                    ],
+                )
+            }
+            Node::Folder(t, kind) => {
+                let k = format!("{}{kind}", t.key());
+                let mut items = vec![entry(
+                    if self.opened.contains(&k) {
+                        "Collapse"
+                    } else {
+                        "Expand"
+                    },
+                    Toggle(k),
+                )];
+                let tables = &self.sessions[&t].schema.tables;
+                let example = tables
+                    .first()
+                    .map_or_else(|| "table_name".into(), |n| ident(n));
+                match kind {
+                    "Tables" => items.extend([
+                        entry("New Table…", Explore(Cmd::Design(t.clone()))),
+                        entry(
+                            "Select Tables…",
+                            enabled(
+                                !tables.is_empty(),
+                                Explore(Cmd::Members(Some(t.clone()), None, vec![], true)),
+                            ),
+                        ),
+                        entry(
+                            "New Group…",
+                            Explore(Cmd::Members(Some(t.clone()), None, vec![], false)),
+                        ),
+                        entry("Import…", Explore(Cmd::Transfer(t.clone(), None, true))),
+                        entry(
+                            "Export JSON",
+                            enabled(!tables.is_empty(), Explore(Cmd::Json(t.clone(), None))),
+                        ),
+                        dump(&t, Some(tables.clone())),
+                    ]),
+                    "Views" => items.push(entry(
+                        "New View",
+                        TargetQuery(
+                            t.clone(),
+                            "".into(),
+                            format!("CREATE VIEW view_name AS\nSELECT * FROM {example};"),
+                        ),
+                    )),
+                    "Indexes" => items.push(entry(
+                        "New Index",
+                        TargetQuery(
+                            t.clone(),
+                            "".into(),
+                            format!("CREATE INDEX index_name ON {example} (column_name);"),
+                        ),
+                    )),
+                    _ => items.push(entry(
+                        "New Query",
+                        TargetQuery(t.clone(), "".into(), "".into()),
+                    )),
+                }
+                items.push(entry("Refresh", Explore(Cmd::Refresh(vec![t]))));
+                (kind.into(), items)
+            }
+            Node::Object(t, kind, name) => {
+                if kind == "Tables"
+                    && self.chosen(Some(&t), &name)
+                    && self.selection.names.len() > 1
+                {
+                    (
+                        format!("{} tables", self.selection.names.len()),
+                        self.batch_menu(Some(t), self.selection.names.clone(), None),
+                    )
+                } else {
+                    let items = self.object_entries(t, kind, &name);
+                    (name, items)
+                }
+            }
+        };
+        self.popup(w, entries);
+        if let Some(menu) = &mut self.menu {
+            menu.title = Some(title);
+        }
+    }
+    fn object_entries(&self, t: Target, kind: &str, n: &str) -> Entries {
+        let name = n.to_owned();
+        if kind == "Queries" {
+            let sql = self.settings.saved[&t.key()][n].clone();
+            return vec![
+                entry(
+                    "Open Query",
+                    TargetQuery(t.clone(), name.clone(), sql.clone()),
+                ),
+                entry(
+                    "Duplicate Query",
+                    TargetQuery(t.clone(), "".into(), sql.clone()),
+                ),
+                entry("Copy SQL", Copy(sql.clone())),
+                entry("Export SQL", Explore(Cmd::SaveSql(name.clone(), sql))),
+                entry("Delete Query…", Remove(Removal::Query(t, name))),
+            ];
+        }
+        let ddl = self.sessions[&t]
+            .schema
+            .ddl
+            .get(n)
+            .cloned()
+            .unwrap_or_default();
+        let mut copy = vec![
+            entry("Copy Name", Copy(name.clone())),
+            entry("Copy DDL", Copy(ddl.clone())),
+        ];
+        let mut v = vec![];
+        let table = kind == "Tables";
+        let index = kind == "Indexes";
+        if index {
+            v.push(entry(
+                "Open Index",
+                Explore(Cmd::Index(t.clone(), name.clone())),
+            ));
+        } else {
+            v.push(entry(
+                if table { "Open Table" } else { "Open View" },
+                Table(t.clone(), name.clone(), false),
+            ));
+            copy.push(entry("Copy SELECT", Copy(select(n))));
+        }
+        if table {
+            v.push(entry("Design Table…", Table(t.clone(), name.clone(), true)));
+        } else {
+            v.push(entry(
+                "View Definition",
+                TargetQuery(t.clone(), "".into(), ddl),
+            ));
+        }
+        if !index {
+            v.push(entry(
+                if table { "Query Table" } else { "Query View" },
+                TargetQuery(t.clone(), "".into(), select(n)),
+            ));
+        }
+        if table {
+            v.push(entry("New Table…", Explore(Cmd::Design(t.clone()))));
+        }
+        v.push(entry("Copy", Submenu(copy)));
+        if table {
+            v.extend([
+                entry("Rename…", Rename(t.clone(), name.clone())),
+                entry("Duplicate Table…", DuplicateTable(t.clone(), name.clone())),
+                self.move_menu(Some(t.clone()), vec![name.clone()]),
+                entry(
+                    "Import Data…",
+                    Explore(Cmd::Transfer(t.clone(), Some(name.clone()), true)),
+                ),
+            ]);
+        }
+        if !index {
+            v.push(entry(
+                "Export Data…",
+                Explore(Cmd::Transfer(t.clone(), Some(name.clone()), false)),
+            ));
+        }
+        if table {
+            v.push(dump(&t, Some(vec![name.clone()])));
+        }
+        v.push(entry("Refresh", Explore(Cmd::Refresh(vec![t.clone()]))));
+        if table {
+            v.push(entry(
+                "Empty Table…",
+                Remove(Removal::Empty(t.clone(), name.clone())),
+            ));
+        }
+        let removal = match kind {
+            "Views" => Removal::View(t, name),
+            "Indexes" => Removal::Index(t, name),
+            _ => Removal::Table(t, name),
+        };
+        v.push((format!("{}…", removal.title()), Remove(removal)));
+        v
+    }
+
+    pub(super) fn has_transaction(&self, profile: usize, db: Option<&str>) -> bool {
+        self.sessions
+            .iter()
+            .any(|(t, s)| t.profile == profile && db.is_none_or(|n| t.db == n) && s.transaction)
+    }
+    pub(super) fn explore(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Cx) -> Result<()> {
+        match cmd {
+            Cmd::Clear => {
+                self.selection = Selection::default();
+                self.selected_node.clear();
+            }
+            Cmd::Design(t) => {
+                self.ensure_db(&t)?;
+                self.design_in(t, w, cx);
+            }
+            Cmd::Info(t) => {
+                self.panel_action(Info(t.profile), w, cx);
+                if let Some(d) = &self.dialog {
+                    d.fields[0].1.update(cx, |f, cx| f.set(t.db, cx));
+                }
+            }
+            Cmd::Index(t, name) => {
+                ensure!(self.busy.is_none(), "Wait for the query to finish");
+                let sql = format!(
+                    "SELECT name AS column_name, CASE WHEN desc THEN 'DESC' ELSE 'ASC' END AS direction, coll AS collation\nFROM pragma_index_xinfo({}) WHERE key=1 ORDER BY seqno;",
+                    literal(&name)
+                );
+                self.query(t, name, sql, cx);
+                self.action(RunAll, w, cx);
+            }
+            Cmd::ConnectIn(g) => {
+                let mut d = Dialog::new(Form::Providers, "New Connection", "");
+                d.info = g;
+                self.show_dialog(d, w, cx);
+            }
+            Cmd::Refresh(targets) => {
+                ensure!(self.busy.is_none(), "Wait for the query to finish");
+                for t in &targets {
+                    self.ensure_db(t)?;
+                    let session = self.sessions.get_mut(t).unwrap();
+                    session.schema = db::catalog(session.db.as_ref().context("Database busy")?)?;
+                    self.invalidate(t, None, cx);
+                }
+                if targets.contains(&self.tab().target) && self.tab().stale {
+                    self.reload(cx);
+                }
+                self.toast("Refreshed", cx);
+            }
+            Cmd::Dump(t, names, mode) => {
+                self.ensure_db(&t)?;
+                let db = self.sessions[&t].db.as_ref().context("Database busy")?;
+                let sql = db::dump_tables(db, names.as_deref(), mode)?;
+                let stem = names
+                    .as_ref()
+                    .filter(|v| v.len() == 1)
+                    .map_or(&t.db, |v| &v[0]);
+                self.save_file(&format!("{}.sql", file_stem(stem)), sql.into_bytes(), cx);
+            }
+            Cmd::SaveSql(name, sql) => {
+                self.save_file(&format!("{}.sql", file_stem(&name)), sql.into_bytes(), cx)
+            }
+            Cmd::Json(t, names) => {
+                self.ensure_db(&t)?;
+                let s = &self.sessions[&t];
+                let db = s.db.as_ref().context("Database busy")?;
+                let names = names.as_ref().unwrap_or(&s.schema.tables);
+                ensure!(!names.is_empty(), "No tables to export");
+                let mut bytes = vec![b'{'];
+                for name in names {
+                    let out = db::all_rows(db, name)?;
+                    if bytes.len() > 1 {
+                        bytes.push(b',');
+                    }
+                    serde_json::to_writer(&mut bytes, name)?;
+                    bytes.push(b':');
+                    bytes.extend(out.export(true, &(0..out.cols.len()).collect::<Vec<_>>())?);
+                    ensure!(bytes.len() < 64 * 1024 * 1024, "Export exceeds 64 MB");
+                }
+                bytes.push(b'}');
+                self.save_file(&format!("{}.json", file_stem(&t.db)), bytes, cx);
+            }
+            Cmd::Transfer(t, name, importing) => {
+                self.ensure_db(&t)?;
+                let db = self.sessions[&t].db.as_ref().context("Database busy")?;
+                let mut d = self.transfer_dialog(importing, cx);
+                d.fields[1].1.update(cx, |f, cx| f.set("CSV".into(), cx));
+                let transfer = d.transfer.as_mut().unwrap();
+                if let Some(n) = &name {
+                    d.fields[0].1.update(cx, |f, cx| f.set(n.clone(), cx));
+                    if importing {
+                        d.title = "Import Data".into();
+                        d.button = "Append Rows".into();
+                        transfer.columns = db::writable_columns(db, n)?;
+                    } else {
+                        transfer.source = db::all_rows(db, n)?;
+                    }
+                }
+                transfer.scope = Some(t);
+                transfer.table = name;
+                self.show_dialog(d, w, cx);
+            }
+            Cmd::Open(scope, names, query) => {
+                if let Some(t) = scope {
+                    for name in names {
+                        if query {
+                            self.query(t.clone(), String::new(), select(&name), cx);
+                        } else {
+                            self.action(Table(t.clone(), name, false), w, cx);
+                        }
+                    }
+                } else {
+                    for (i, name) in self
+                        .settings
+                        .profiles
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| names.contains(&p.name))
+                        .map(|(i, p)| (i, p.databases[0].clone()))
+                        .collect::<Vec<_>>()
+                    {
+                        if !self.settings.profiles[i].online {
+                            self.action(Connect(i), w, cx);
+                        }
+                        self.query(Target::new(i, &name), String::new(), String::new(), cx);
+                    }
+                }
+            }
+            Cmd::Members(scope, original, mut selected, select_only) => {
+                if let Some(t) = &scope {
+                    self.ensure_db(t)?;
+                }
+                let names = self.member_names(scope.as_ref());
+                if select_only && self.selection.scope == scope {
+                    selected = self.selection.names.clone();
+                }
+                selected.retain(|n| names.contains(n));
+                let (title, button) = if select_only {
+                    ("Select Tables", "Select")
+                } else if original.is_some() {
+                    ("Manage Group", "Save Changes")
+                } else if scope.is_some() {
+                    ("New Table Group", "Create Group")
+                } else {
+                    ("New Connection Group", "Create Group")
+                };
+                let form = Members {
+                    scope,
+                    original: original.clone(),
+                    names,
+                    selected,
+                    select_only,
+                };
+                let mut d = Dialog::new(Form::Members(form), title, button);
+                if !select_only {
+                    d.field("Group name", original.as_deref().unwrap_or(""), cx);
+                }
+                self.show_dialog(d, w, cx);
+            }
+            Cmd::Check(n) => {
+                if let Some(Dialog {
+                    kind: Form::Members(m),
+                    ..
+                }) = &mut self.dialog
+                {
+                    if let Some(n) = n {
+                        if let Some(i) = m.selected.iter().position(|s| s == &n) {
+                            m.selected.remove(i);
+                        } else {
+                            m.selected.push(n);
+                        }
+                    } else if m.selected.len() == m.names.len() {
+                        m.selected.clear();
+                    } else {
+                        m.selected = m.names.clone();
+                    }
+                }
+            }
+            Cmd::Move(scope, names, g) => {
+                self.assign_members(scope.as_ref(), None, &names, &g);
+                self.selection = Selection::default();
+                self.persist(cx);
+            }
+        }
+        Ok(())
+    }
+    fn assign_members(
+        &mut self,
+        scope: Option<&Target>,
+        original: Option<&str>,
+        names: &[String],
+        name: &str,
+    ) {
+        if let Some(old) = original {
+            self.opened.remove(&group_key(scope, old));
+        }
+        if !name.is_empty() {
+            self.opened.insert(group_key(scope, name));
+        }
+        if let Some(t) = scope {
+            self.opened.extend([t.key(), format!("{}Tables", t.key())]);
+            let groups = self.settings.table_groups.entry(t.key()).or_default();
+            if let Some(old) = original {
+                groups.remove(old);
+            }
+            for ns in groups.values_mut() {
+                ns.retain(|n| !names.contains(n));
+            }
+            if !name.is_empty() {
+                groups
+                    .entry(name.into())
+                    .or_default()
+                    .extend_from_slice(names);
+            }
+        } else {
+            if let Some(old) = original {
+                self.settings.groups.retain(|g| g != old);
+            }
+            if !name.is_empty() && !self.settings.groups.iter().any(|g| g == name) {
+                self.settings.groups.push(name.into());
+            }
+            for p in &mut self.settings.profiles {
+                if names.contains(&p.name) {
+                    p.group = name.into();
+                } else if original == Some(&p.group) {
+                    p.group.clear();
+                }
+            }
+        }
+    }
+    pub(super) fn save_members(&mut self, m: &Members, name: &str, cx: &mut Cx) -> Result<()> {
+        if m.select_only {
+            ensure!(!m.selected.is_empty(), "Select at least one table");
+            if let Some(t) = &m.scope {
+                self.opened.insert(format!("{}Tables", t.key()));
+                if let Some(groups) = self.settings.table_groups.get(&t.key()) {
+                    for (g, ns) in groups {
+                        if ns.iter().any(|n| m.selected.contains(n)) {
+                            self.opened.insert(group_key(Some(t), g));
+                        }
+                    }
+                }
+            }
+            self.selection = Selection {
+                scope: m.scope.clone(),
+                names: m.selected.clone(),
+                multi: true,
+            };
+        } else {
+            ensure!(!name.is_empty(), "Enter a group name");
+            let conflict =
+                |n: &String| Some(n) != m.original.as_ref() && n.eq_ignore_ascii_case(name);
+            let exists = if let Some(t) = &m.scope {
+                self.settings
+                    .table_groups
+                    .get(&t.key())
+                    .is_some_and(|g| g.keys().any(conflict))
+            } else {
+                self.settings.groups.iter().any(conflict)
+            };
+            ensure!(!exists, "Group already exists");
+            self.assign_members(m.scope.as_ref(), m.original.as_deref(), &m.selected, name);
+            self.selection = Selection::default();
+            self.persist(cx);
+        }
+        Ok(())
+    }
+    pub(super) fn rename_member(&mut self, t: &Target, old: &str, name: &str, cx: &mut Cx) {
+        if old == name {
+            return;
+        }
+        if self.selection.scope.as_ref() == Some(t) {
+            self.selection = Selection::default();
+        }
+        if let Some(groups) = self.settings.table_groups.get_mut(&t.key()) {
+            for n in groups.values_mut().flatten() {
+                if n == old {
+                    *n = name.into();
+                }
+            }
+            self.persist(cx);
+        }
+    }
+}

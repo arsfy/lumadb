@@ -48,6 +48,7 @@ impl Workspace {
             selected_node: format!("{}orders", target.key()),
             editor_height: None,
             drag: None,
+            selection: Default::default(),
             menu: None,
             grid_menu_anchors: Default::default(),
             dialog: None,
@@ -310,6 +311,8 @@ impl Workspace {
         if !entries.is_empty() {
             self.menu = Some(Menu {
                 kind: MenuKind::Plain,
+                child: None,
+                title: None,
                 pos: w.mouse_position(),
                 entries,
                 index: 0,
@@ -359,7 +362,29 @@ impl Workspace {
                 self.focus.focus(w, cx);
                 self.tab_mut().selected = Some((r, c));
             }
-            TargetQuery(t, name, sql) => self.query(t, name, sql, cx),
+            Submenu(entries) => {
+                self.menu = previous_menu;
+                self.submenu(entries, w);
+            }
+            Explore(cmd) => {
+                if let Err(e) = self.explore(cmd, w, cx) {
+                    self.toast(e.to_string(), cx)
+                }
+            }
+            TargetQuery(t, name, sql) => {
+                if let Some(i) = self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.target == t && tab.saved_name.as_ref() == Some(&name))
+                {
+                    self.activate(i, cx);
+                } else {
+                    let saved = (!name.is_empty()).then(|| name.clone());
+                    self.query(t, name, sql, cx);
+                    self.tab_mut().saved_name = saved;
+                }
+                self.tab().editor.read(cx).focus.clone().focus(w, cx);
+            }
             ClearSearch => self.search.update(cx, |f, cx| f.set(String::new(), cx)),
             NewQuery => {
                 self.query(target, "".into(), "".into(), cx);
@@ -493,6 +518,9 @@ impl Workspace {
                     self.query(t, String::new(), String::new(), cx)
                 } else {
                     let tab = self.tab_mut();
+                    if tab.target != t {
+                        tab.saved_name = None;
+                    }
                     tab.target = t;
                     tab.log = false;
                     tab.log_expanded = false;
@@ -755,6 +783,17 @@ impl Workspace {
             .selected
             .filter(|_| self.focus.is_focused(w) && !self.tab().messages && !self.tab().structure);
         let action = if let Some(menu) = &mut self.menu {
+            if menu.child.is_some() && matches!(k.key.as_str(), "escape" | "left") {
+                menu.child = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            let menu = if let Some(child) = menu.child.as_deref_mut() {
+                child
+            } else {
+                menu
+            };
             let n = menu.entries.len();
             match k.key.as_str() {
                 "left" | "right" if menu.kind == MenuKind::Sort && menu.index < n - 1 => {
@@ -775,6 +814,9 @@ impl Workspace {
                 "down" => {
                     menu.index = (menu.index + 1) % n;
                     Noop
+                }
+                "right" if matches!(menu.entries[menu.index].1, Submenu(_)) => {
+                    menu.entries[menu.index].1.clone()
                 }
                 "enter" => menu.entries[menu.index].1.clone(),
                 _ => {

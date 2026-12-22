@@ -1,6 +1,7 @@
 mod db;
 mod design;
 mod dialogs;
+mod explorer;
 mod grid;
 mod history;
 use history::Entry;
@@ -96,6 +97,7 @@ struct Settings {
     profiles: Vec<Profile>,
     groups: Vec<String>,
     empty: HashSet<String>,
+    table_groups: HashMap<String, std::collections::BTreeMap<String, Vec<String>>>,
     saved: HashMap<String, std::collections::BTreeMap<String, String>>,
     dark: Option<bool>,
     dense: bool,
@@ -114,6 +116,7 @@ impl Default for Settings {
             ],
             groups: vec![],
             empty: HashSet::new(),
+            table_groups: Default::default(),
             saved: HashMap::new(),
             dark: None,
             dense: false,
@@ -172,6 +175,7 @@ struct Tab {
     id: usize,
     target: Target,
     title: String,
+    saved_name: Option<String>,
     table: Option<String>,
     editor: Input,
     history: bool,
@@ -206,6 +210,7 @@ impl Tab {
             id,
             target,
             title: title.into(),
+            saved_name: None,
             table,
             editor: Field::new(cx, sql, "Enter SQL and press ⌘ Enter to run", true),
             history: false,
@@ -241,6 +246,7 @@ struct Workspace {
     query_number: usize,
     sidebar: bool,
     opened: HashSet<String>,
+    selection: explorer::Selection,
     selected_node: String,
     editor_height: Option<f32>,
     drag: Option<Drag>,
@@ -342,7 +348,8 @@ enum Action {
     Columns,
     PageMenu,
     ViewSql,
-    Dump(Target, Option<String>),
+    Explore(explorer::Cmd),
+    Submenu(Vec<(String, Action)>),
     DuplicateTable(Target, String),
     Provider(usize),
     Submit,
@@ -361,6 +368,8 @@ enum MenuKind {
     Columns,
 }
 struct Menu {
+    child: Option<Box<Menu>>,
+    title: Option<String>,
     kind: MenuKind,
     pos: Point<Pixels>,
     entries: Vec<(String, Action)>,
@@ -382,11 +391,11 @@ struct Dialog {
 }
 #[derive(Clone)]
 enum Form {
+    Members(explorer::Members),
     CloseDraft(usize),
     Providers,
     Profile(Option<usize>, String),
     Database(usize),
-    Group,
     Prefs,
     Save,
     PageSize,

@@ -24,6 +24,7 @@ type Entry = Item<Input>;
 #[derive(Clone)]
 pub enum Cmd {
     Section(usize),
+    PreviewChanges(bool),
     Select(Option<usize>),
     Add,
     Remove,
@@ -48,6 +49,7 @@ pub struct Designer {
     name: Input,
     rows: [Vec<Entry>; 5],
     section: usize,
+    changes_only: bool,
     selected: Option<usize>,
     widths: HashMap<(usize, usize), f32>,
     error: String,
@@ -57,6 +59,67 @@ fn field(cx: &mut Cx, value: &str, hint: &str) -> Input {
     let f = Field::new(cx, value, hint, false);
     cx.observe(&f, |_, _, cx| cx.notify()).detach();
     f
+}
+// Track the field identity, including while the user clears a name and retypes it.
+fn watch_name(input: &Input, cx: &mut Cx) {
+    let mut previous = input.read(cx).value.trim().to_owned();
+    cx.observe(input, move |s, input, cx| {
+        let next = input.read(cx).value.trim().to_owned();
+        if next.is_empty() || next == previous {
+            return;
+        }
+        let Some(d) = s.tab().designer.as_ref() else {
+            return;
+        };
+        let table = d.name == input;
+        // A partial name may match another column while typing. Do not retarget its references.
+        if !table
+            && d.rows[COL]
+                .iter()
+                .any(|c| c.fields[&Name] != input && value(c, Name, cx).eq_ignore_ascii_case(&next))
+        {
+            return;
+        }
+        let old = std::mem::replace(&mut previous, next.clone());
+        if old.is_empty() || (!table && !d.rows[COL].iter().any(|c| c.fields[&Name] == input)) {
+            return;
+        }
+        for section in [IDX, UNIQUE, FK] {
+            for row in &d.rows[section] {
+                if table {
+                    if section == FK && value(row, References, cx) == old {
+                        set(row, References, &next, cx);
+                    }
+                    continue;
+                }
+                for key in [Columns, RefColumns] {
+                    if key == RefColumns
+                        && (section != FK
+                            || value(row, References, cx) != d.name.read(cx).value.trim())
+                    {
+                        continue;
+                    }
+                    let list = value(row, key, cx);
+                    if list.split(',').any(|n| n.trim() == old) {
+                        let updated = list
+                            .split(',')
+                            .map(|n| {
+                                if n.trim() == old {
+                                    next.as_str()
+                                } else {
+                                    n.trim()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        set(row, key, &updated, cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    })
+    .detach();
 }
 fn entry(r: &Record, cx: &mut Cx) -> Entry {
     r.map(|k, v| {
@@ -75,6 +138,9 @@ fn entry(r: &Record, cx: &mut Cx) -> Entry {
                 _ => "—",
             },
         );
+        if k == Name {
+            watch_name(&f, cx);
+        }
         if k == Body {
             f.update(cx, |f, _| f.multiline = true);
         }
@@ -89,11 +155,14 @@ fn set(e: &Entry, k: Prop, v: &str, cx: &mut App) {
 }
 impl Designer {
     fn new(base: Model, cx: &mut Cx) -> Self {
+        let name = field(cx, &base.name, "Table name");
+        watch_name(&name, cx);
         Self {
-            name: field(cx, &base.name, "Table name"),
+            name,
             rows: std::array::from_fn(|i| base.rows[i].iter().map(|r| entry(r, cx)).collect()),
             base,
             section: 0,
+            changes_only: false,
             selected: None,
             widths: Default::default(),
             error: String::new(),
@@ -110,6 +179,16 @@ impl Designer {
                     .collect()
             }),
             ..self.base.clone()
+        }
+    }
+    pub(super) fn preview_sql(&self, cx: &App) -> Result<String> {
+        let draft = self.snapshot(cx);
+        if !self.changes_only {
+            draft.create_script(&self.base)
+        } else if draft == self.base {
+            Ok(String::new())
+        } else {
+            Ok(draft.plan(&self.base)?.join("\n\n"))
         }
     }
     pub fn title(&self, cx: &App) -> String {
@@ -147,7 +226,7 @@ impl Designer {
             e.auto &= single && value(e, Type, cx) == "INTEGER";
         }
     }
-    fn choices(&self, k: Prop, s: &Workspace) -> Vec<String> {
+    fn choices(&self, k: Prop, s: &Workspace, cx: &App) -> Vec<String> {
         let items: &[_] = match k {
             Type => &[
                 "INTEGER",
@@ -175,10 +254,15 @@ impl Designer {
             Timing => &["BEFORE", "AFTER"],
             Event => &["INSERT", "UPDATE", "DELETE"],
             References => {
-                return s
+                let mut tables = s
                     .session()
                     .map(|sess| sess.schema.tables.clone())
                     .unwrap_or_default();
+                let name = self.name.read(cx).value.trim();
+                if !name.is_empty() && !tables.iter().any(|n| n == name) {
+                    tables.push(name.into());
+                }
+                return tables;
             }
             OnUpdate | OnDelete => &[
                 "NO ACTION",
@@ -193,7 +277,10 @@ impl Designer {
     }
 }
 impl Workspace {
-    fn first_column(&self, table: &str) -> Option<String> {
+    fn first_column(&self, d: &Designer, table: &str, cx: &App) -> Option<String> {
+        if table == d.name.read(cx).value.trim() {
+            return d.rows[COL].first().map(|f| value(f, Name, cx).to_owned());
+        }
         self.session()?
             .db
             .as_ref()?
@@ -205,7 +292,9 @@ impl Workspace {
             .ok()
     }
     pub(super) fn new_design(&mut self, w: &mut Window, cx: &mut Cx) {
-        let t = self.tab().target.clone();
+        self.design_in(self.tab().target.clone(), w, cx)
+    }
+    pub(super) fn design_in(&mut self, t: Target, w: &mut Window, cx: &mut Cx) {
         self.serial += 1;
         let mut tab = Tab::new(self.serial, t, "New Table", "", Some(String::new()), cx);
         let d = Designer::new(Model::blank(), cx);
@@ -264,11 +353,24 @@ impl Workspace {
         let start = Instant::now();
         let sql = m.apply(db, &d.base)?;
         session.schema = db::catalog(db)?;
+        let saved = if d.creating() {
+            None
+        } else {
+            Model::read(db, &m.name).ok()
+        };
         session.record_write(sql, start);
         self.invalidate(&target, Some(self.tab().id), cx);
         self.opened.insert(format!("{}Tables", target.key()));
+        self.rename_member(&target, &d.base.name, &m.name, cx);
         self.selected_node = format!("{}{}", target.key(), m.name);
         let tab = self.tab_mut();
+        if let Some(model) = saved {
+            let mut loaded = Designer::new(model, cx);
+            loaded.section = d.section;
+            loaded.changes_only = d.changes_only;
+            loaded.widths = d.widths.clone();
+            tab.designer = Some(loaded);
+        }
         tab.title = m.name.clone();
         tab.table = Some(m.name.clone());
         tab.structure = !d.creating();
@@ -295,6 +397,10 @@ impl Workspace {
         let writable = d.base.reason.is_empty() && self.busy.is_none();
         d.error.clear();
         match cmd {
+            PreviewChanges(changes) => {
+                d.changes_only = changes;
+                self.focus.focus(w, cx);
+            }
             Section(i) => {
                 d.section = i;
                 d.selected = None;
@@ -310,13 +416,16 @@ impl Workspace {
             Reset => d.widths.retain(|(s, _), _| *s != section),
             Reload if !d.dirty(cx) => return,
             Discard => {
+                let changes = d.changes_only;
                 d = Designer::new(d.base, cx);
+                d.changes_only = changes;
                 d.section = section;
                 self.focus.focus(w, cx);
             }
             Apply if writable && d.dirty(cx) => {
                 self.focus.focus(w, cx);
-                if !d.creating() && section != PREVIEW {
+                if !d.creating() && (section != PREVIEW || !d.changes_only) {
+                    d.changes_only = true;
                     d.section = PREVIEW;
                     d.selected = None;
                 } else {
@@ -349,7 +458,7 @@ impl Workspace {
                 };
                 let mut r = Record::new(section, &name);
                 if section == FK {
-                    let tables = d.choices(References, self);
+                    let tables = d.choices(References, self, cx);
                     let expected = format!("{}s", local.trim_end_matches("_id"));
                     let other = tables
                         .iter()
@@ -358,7 +467,10 @@ impl Workspace {
                         .map_or(table, String::as_str);
                     r.put(Columns, local);
                     r.put(References, other);
-                    r.put(RefColumns, self.first_column(other).unwrap_or_default());
+                    r.put(
+                        RefColumns,
+                        self.first_column(&d, other, cx).unwrap_or_default(),
+                    );
                 }
                 let e = entry(&r, cx);
                 e.fields[&Name].update(cx, |f, _| f.select_all());
@@ -407,7 +519,7 @@ impl Workspace {
             Choose(i, k) => {
                 d.selected = Some(i);
                 let items = d
-                    .choices(k, self)
+                    .choices(k, self, cx)
                     .into_iter()
                     .map(|v| (v.clone(), SchemaEdit(Set(i, k, v))))
                     .collect();
@@ -421,7 +533,7 @@ impl Workspace {
                         e,
                         RefColumns,
                         &vec![
-                            self.first_column(&v).unwrap_or_default();
+                            self.first_column(&d, &v, cx).unwrap_or_default();
                             value(e, Columns, cx).split(',').count()
                         ]
                         .join(", "),
@@ -444,7 +556,9 @@ impl Workspace {
             PairMenu(index, k) => {
                 if let Some(i) = d.selected {
                     let e = &d.rows[FK][i];
-                    let options: Vec<String> = if k == Columns {
+                    let options: Vec<String> = if k == Columns
+                        || value(e, References, cx) == d.name.read(cx).value.trim()
+                    {
                         d.rows[COL]
                             .iter()
                             .map(|r| value(r, Name, cx).to_owned())
@@ -484,7 +598,7 @@ impl Workspace {
                 if let Some(i) = d.selected {
                     let e = &d.rows[FK][i];
                     let reference = self
-                        .first_column(value(e, References, cx))
+                        .first_column(&d, value(e, References, cx), cx)
                         .unwrap_or_default();
                     for (k, default) in [
                         (Columns, value(&d.rows[COL][0], Name, cx).to_owned()),
@@ -612,19 +726,7 @@ impl Workspace {
         let compact = width < 800.;
         let act = |ok, cmd| if ok { SchemaEdit(cmd) } else { Noop };
         let sql = if preview {
-            if !dirty && !creating {
-                Ok(std::iter::once(format!("{};", m.ddl))
-                    .chain([IDX, UNIQUE, TRIGGER].into_iter().flat_map(|s| {
-                        m.rows[s]
-                            .iter()
-                            .filter(|r| !r.raw.is_empty())
-                            .map(|r| format!("{};", r.raw))
-                    }))
-                    .collect::<Vec<_>>()
-                    .join("\n\n"))
-            } else {
-                m.plan(&d.base).map(|s| s.join("\n\n"))
-            }
+            d.preview_sql(cx)
         } else {
             Ok(String::new())
         };
@@ -651,7 +753,10 @@ impl Workspace {
                 p,
                 "copy",
                 "Copy SQL",
-                sql.as_ref().map_or(Noop, |s| Copy(s.clone())),
+                sql.as_ref()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map_or(Noop, |s| Copy(s.clone())),
                 cx,
             ));
         } else {
@@ -730,9 +835,55 @@ impl Workspace {
         }
         root = root.child(tabs);
         if preview {
+            let mut toggle = row()
+                .p(px(2.))
+                .bg(p.hover)
+                .rounded(px(7.))
+                .gap(px(2.))
+                .flex_none();
+            for (changes, label) in [(false, "Full SQL"), (true, "Changes")] {
+                let active = d.changes_only == changes;
+                toggle = toggle.child(hit(
+                    row()
+                        .id(label)
+                        .debug_selector(|| format!("preview-{label}"))
+                        .justify_center()
+                        .w(px(96.))
+                        .h(px(26.))
+                        .rounded(px(5.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(12.))
+                        .text_color(if active { p.blue } else { p.dim })
+                        .when_else(
+                            active,
+                            |r| r.bg(p.bg).shadow_sm(),
+                            |r| r.hover(move |s| s.text_color(p.blue)),
+                        )
+                        .child(label),
+                    SchemaEdit(PreviewChanges(changes)),
+                    cx,
+                ));
+            }
+            root = root.child(
+                row()
+                    .px(px(16.))
+                    .h(px(48.))
+                    .flex_none()
+                    .gap(px(12.))
+                    .child(toggle)
+                    .child(div().truncate().text_color(p.dim).text_size(px(12.)).child(
+                        if d.changes_only && !dirty {
+                            ""
+                        } else if d.changes_only {
+                            "Pending changes"
+                        } else {
+                            "Complete definition"
+                        },
+                    )),
+            );
             let mut code = col()
                 .flex_1()
-                .id("sql-preview")
+                .id(("sql-preview", usize::from(d.changes_only)))
                 .overflow_y_scroll()
                 .overflow_x_scroll()
                 .p(px(20.))
@@ -743,13 +894,26 @@ impl Workspace {
                     .filter(|r| !m.rows[COL].iter().any(|c| c.original == r.original))
                     .map(|r| r.val(Name))
                     .collect::<Vec<_>>();
-                if !removed.is_empty() {
+                if d.changes_only && !removed.is_empty() {
                     code = code.child(div().text_color(rgb(0xef6852)).child(format!(
                         "Columns and their data will be removed: {}",
                         removed.join(", ")
                     )));
                 }
-                code = code.child(ui::sql_code(p, script, self.settings.font));
+                code = if script.is_empty() {
+                    code.child(
+                        row()
+                            .flex_1()
+                            .justify_center()
+                            .gap(px(8.))
+                            .debug_selector(|| "no-changes".into())
+                            .text_color(p.dim)
+                            .child(icon("circle-check", 16., p.dim))
+                            .child("No changes"),
+                    )
+                } else {
+                    code.child(ui::sql_code(p, script, self.settings.font))
+                };
             }
             root = root.child(code);
         } else {
@@ -759,7 +923,7 @@ impl Workspace {
                 .overflow_y_scroll()
                 .overflow_x_scroll()
                 .track_scroll(&d.scroll);
-            let available = width.max(800.);
+            let available = width.clamp(800., if section == COL { 1160. } else { 940. });
             let mut sizes = match section {
                 COL => vec![
                     available * 0.21,
@@ -1062,7 +1226,7 @@ impl Workspace {
         } else {
             format!("{count} columns · Primary key · {}", keys.join(", "))
         };
-        let review = !creating && !preview;
+        let review = !creating && (!preview || !d.changes_only);
         let enabled = dirty && editable && !m.name.is_empty() && sql.is_ok();
         let label = if creating {
             "Create Table"

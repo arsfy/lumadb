@@ -13,9 +13,19 @@ pub enum Cmd {
     Options(usize, Vec<String>),
     Set(usize, String),
     ChooseFile,
+    ChooseDatabaseFile,
     Include(Option<usize>),
 }
 use Cmd::*;
+fn collations(charset: &str) -> &'static [&'static str] {
+    match charset {
+        "utf8" => &["utf8_general_ci", "utf8_unicode_ci", "utf8_bin"],
+        "latin1" => &["latin1_swedish_ci", "latin1_bin"],
+        "ascii" => &["ascii_general_ci", "ascii_bin"],
+        "binary" => &["binary"],
+        _ => &["utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin"],
+    }
+}
 pub fn database_options(p: &Profile) -> Vec<(&'static str, &str)> {
     match p.kind.as_str() {
         "PostgreSQL" => vec![
@@ -27,13 +37,19 @@ pub fn database_options(p: &Profile) -> Vec<(&'static str, &str)> {
             ("Encoding", "UTF8"),
             ("Connection Limit", "-1"),
         ],
-        "MySQL" | "MariaDB" => vec![
-            ("Character Set", "utf8mb4"),
-            ("Collation", "utf8mb4_unicode_ci"),
-        ],
-        "SQLite" => vec![("Encoding", "UTF-8")],
-        "Redis" => vec![("Database index", "0")],
-        _ => vec![("Collection", "documents")],
+        "MySQL" | "MariaDB" => {
+            let charset = p
+                .options
+                .get("Character Set")
+                .map_or("utf8mb4", String::as_str);
+            vec![
+                ("Character Set", charset),
+                ("Collation", collations(charset)[0]),
+            ]
+        }
+        "SQLite" => vec![("Encoding", "UTF-8"), ("Page Size", "4096")],
+        "MongoDB" => vec![("Default Locale", "simple"), ("Read Preference", "Primary")],
+        _ => vec![],
     }
 }
 pub fn secondary(p: Theme, label: &str, a: Action, cx: &Cx) -> Div {
@@ -131,11 +147,16 @@ impl Dialog {
                 if self.fields[2].0 == "New group name" {
                     order.push(2);
                 }
-                if kind != "SQLite" {
-                    order.extend([3, 4, 5, 6]);
+                if kind == "SQLite" {
+                    order.extend([3, 1]);
+                    if self.advanced {
+                        order.push(5);
+                    }
+                    return order;
                 }
+                order.extend([3, 4, 5, 6]);
                 order.push(1);
-                if kind == "PostgreSQL" {
+                if matches!(kind.as_str(), "PostgreSQL" | "Redis" | "MongoDB") {
                     order.push(7);
                 }
                 if self.advanced && kind != "SQLite" {
@@ -157,6 +178,12 @@ impl Dialog {
                 .map(|(i, _)| i)
                 .collect(),
             Form::Export | Form::Import => match self.page {
+                0 | 1
+                    if matches!(self.kind, Form::Import)
+                        && self.transfer.as_ref().is_some_and(|t| t.table.is_some()) =>
+                {
+                    vec![]
+                }
                 0 => vec![0],
                 1 => (4..self.fields.len()).collect(),
                 _ => vec![],
@@ -290,14 +317,47 @@ impl Workspace {
                     v
                 };
                 d.fields[i].1.update(cx, |f, cx| f.set(v.clone(), cx));
-                if d.fields[i].0 == "Character Set" {
+                if matches!(d.kind, Form::Database(_)) && d.fields[i].0 == "Character Set" {
                     d.fields[2]
                         .1
-                        .update(cx, |f, cx| f.set(format!("{v}_unicode_ci"), cx));
+                        .update(cx, |f, cx| f.set(collations(&v)[0].into(), cx));
                 }
                 if let Some(t) = d.transfer.as_mut() {
-                    t.changed = true;
+                    if i >= 4 {
+                        t.skip.remove(&(i - 4));
+                        d.error.clear();
+                    } else {
+                        t.changed = true;
+                    }
                 }
+            }
+            ChooseDatabaseFile => {
+                let token = d.fields[3].1.clone();
+                let picker = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Choose database file".into()),
+                });
+                cx.spawn(async move |view, cx| {
+                    let Ok(Ok(Some(paths))) = picker.await else {
+                        return;
+                    };
+                    if let Some(name) = paths
+                        .first()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                    {
+                        let _ = view.update(cx, |s, cx| {
+                            if let Some(d) = &s.dialog
+                                && d.fields.get(3).is_some_and(|(_, f)| *f == token)
+                            {
+                                token.update(cx, |f, cx| f.set(name.to_owned(), cx));
+                            }
+                        });
+                    }
+                })
+                .detach();
             }
             ChooseFile => self.choose_file(cx),
             Include(i) => {
@@ -718,7 +778,7 @@ impl Workspace {
             let v = |i| d.val(i, cx);
             let file = kind == "SQLite";
             let endpoint = if file {
-                v(1).to_string()
+                v(3).to_string()
             } else {
                 format!("{}@{}:{}", v(5), v(3), v(4))
             };
@@ -794,7 +854,36 @@ impl Workspace {
             if file {
                 body = body
                     .child(section("Local database"))
-                    .child(d.input(1, p, cx));
+                    .child(row().gap(px(8.)).child(d.input(3, p, cx)).child(
+                        btn(p, "folder-open", "Browse", Panel(ChooseDatabaseFile), cx).mt(px(22.)),
+                    ))
+                    .child(pair().child(d.input(1, p, cx)).child(d.combo(
+                        4,
+                        &["Read / Write", "Read Only", "Create if Missing"],
+                        p,
+                        cx,
+                    )))
+                    .child(hit(
+                        row()
+                            .gap(px(8.))
+                            .text_color(p.blue)
+                            .child(icon("sliders-horizontal", 14., p.blue))
+                            .child("Advanced")
+                            .child(gap())
+                            .child(muted(p, format!("Timeout {}s", v(5))))
+                            .child(icon(
+                                if d.advanced {
+                                    "chevron-up"
+                                } else {
+                                    "chevron-down"
+                                },
+                                13.,
+                                p.blue,
+                            )),
+                        Panel(Advanced),
+                        cx,
+                    ))
+                    .when(d.advanced, |r| r.child(d.input(5, p, cx)));
             } else {
                 body = body
                     .child(section("Server and authentication"))
@@ -804,11 +893,13 @@ impl Workspace {
                             .child(d.input(4, p, cx)),
                     )
                     .child(pair().child(d.input(5, p, cx)).child(d.input(6, p, cx)))
-                    .child(
-                        pair()
-                            .child(d.input(1, p, cx))
-                            .when(kind == "PostgreSQL", |r| r.child(d.input(7, p, cx))),
-                    )
+                    .child(pair().child(d.input(1, p, cx)).child(
+                        if matches!(kind.as_str(), "MySQL" | "MariaDB") {
+                            d.combo(7, &["utf8mb4", "utf8", "latin1", "ascii", "binary"], p, cx)
+                        } else {
+                            d.input(7, p, cx)
+                        },
+                    ))
                     .child(hit(
                         row()
                             .gap(px(8.))
@@ -838,13 +929,17 @@ impl Workspace {
                         pair()
                             .child(d.combo(
                                 8,
-                                &[
-                                    "Disabled",
-                                    "Preferred",
-                                    "Required",
-                                    "Verify CA",
-                                    "Verify Full",
-                                ],
+                                if matches!(kind.as_str(), "Redis" | "MongoDB") {
+                                    &["Disabled", "Required", "Verify Full"]
+                                } else {
+                                    &[
+                                        "Disabled",
+                                        "Preferred",
+                                        "Required",
+                                        "Verify CA",
+                                        "Verify Full",
+                                    ]
+                                },
                                 p,
                                 cx,
                             ))
@@ -1033,7 +1128,12 @@ impl Workspace {
             };
             let db = d.val(0, cx);
             let connection = if profile.kind == "SQLite" {
-                vec![("File", db.into()), ("Engine", "SQLite · Local".into())]
+                vec![
+                    ("File", opt("Database file", db)),
+                    ("Access mode", opt("Access mode", "Read / Write")),
+                    ("Timeout", format!("{} s", opt("Timeout", "30"))),
+                    ("Engine", "SQLite · Local".into()),
+                ]
             } else {
                 vec![
                     ("Host", profile.host.clone()),
@@ -1048,6 +1148,18 @@ impl Workspace {
                 .into_iter()
                 .map(|(k, v)| (k, opt(&format!("{db}/{k}"), v)))
                 .collect::<Vec<_>>();
+            if profile.kind == "MongoDB" {
+                options.insert(
+                    0,
+                    (
+                        "Authentication database",
+                        opt("Authentication database", "admin"),
+                    ),
+                );
+            }
+            if profile.kind == "Redis" {
+                options.insert(0, ("Client name", opt("Client name", "")));
+            }
             if profile.kind == "PostgreSQL" {
                 options.insert(0, ("Schema", opt("Schema", "public")));
             }
@@ -1066,23 +1178,28 @@ impl Workspace {
                 )
                 .child(pairs(options));
         } else {
+            let mut templates = vec!["template1", "template0"];
+            templates.extend(profile.databases.iter().map(String::as_str));
             let field = |i: usize| {
                 let choices: &[&str] = match d.fields[i].0.as_str() {
-                    "Owner" => &[&profile.user, "postgres", "admin"],
-                    "Collation Order" | "Character Classification" => {
-                        &["C.UTF-8", "C", "en_US.UTF-8"]
-                    }
-                    "Template" => &["template1", "template0"],
-                    "Tablespace" => &["pg_default", "pg_global"],
-                    "Encoding" => &["UTF8", "UTF-8", "LATIN1"],
-                    "Character Set" => &["utf8mb4", "utf8", "latin1"],
-                    "Collation" => &[
-                        "utf8mb4_unicode_ci",
-                        "utf8mb4_general_ci",
-                        "utf8mb4_bin",
-                        "utf8_general_ci",
-                        "latin1_swedish_ci",
+                    "Owner" => &[&profile.user, "postgres", "app_admin", "reporting"],
+                    "Collation Order" | "Character Classification" => &[
+                        "C.UTF-8",
+                        "C",
+                        "en_US.UTF-8",
+                        "de_DE.UTF-8",
+                        "zh_CN.UTF-8",
+                        "ja_JP.UTF-8",
                     ],
+                    "Template" => &templates,
+                    "Tablespace" => &["pg_default", "app_data", "archive"],
+                    "Encoding" if profile.kind == "SQLite" => &["UTF-8", "UTF-16le", "UTF-16be"],
+                    "Encoding" => &["UTF8", "LATIN1", "SQL_ASCII"],
+                    "Page Size" => &["1024", "2048", "4096", "8192", "16384", "32768", "65536"],
+                    "Default Locale" => &["simple", "en", "zh", "fr", "ja"],
+                    "Read Preference" => &["Primary", "Secondary", "Nearest"],
+                    "Character Set" => &["utf8mb4", "utf8", "latin1", "ascii", "binary"],
+                    "Collation" => collations(d.val(1, cx)),
                     _ => &[],
                 };
                 if choices.is_empty() {
@@ -1130,9 +1247,58 @@ impl Workspace {
             )
         };
         match &d.kind {
+            Form::Members(m) => {
+                danger = false;
+                if !m.select_only {
+                    body = body.child(d.input(0, p, cx).flex_none());
+                }
+                let label = m.scope.as_ref().map_or("Connections", |t| t.db.as_str());
+                let check = |n: Option<String>, label: String, checked: bool| {
+                    hit(
+                        row()
+                            .h(px(32.))
+                            .flex_none()
+                            .gap(px(9.))
+                            .px(px(8.))
+                            .rounded(px(5.))
+                            .hover(move |s| s.bg(p.hover))
+                            .child(ui::checkbox(p, checked, false))
+                            .child(gap().truncate().child(label)),
+                        Explore(explorer::Cmd::Check(n)),
+                        cx,
+                    )
+                };
+                body = body.child(muted(
+                    p,
+                    format!(
+                        "{label}  ·  {} of {} selected",
+                        m.selected.len(),
+                        m.names.len()
+                    ),
+                ));
+                if !m.names.is_empty() {
+                    let all = m.selected.len() == m.names.len();
+                    let mut list = box_view(p).p(px(5.)).child(check(
+                        None,
+                        if all { "Clear all" } else { "Select all" }.into(),
+                        all,
+                    ));
+                    for n in &m.names {
+                        list =
+                            list.child(check(Some(n.clone()), n.clone(), m.selected.contains(n)));
+                    }
+                    body = body.child(list.flex_none());
+                }
+                if !m.select_only {
+                    body = body.child(muted(
+                        p,
+                        "Selected members move here from their previous groups.",
+                    ));
+                }
+            }
             Form::Remove(object) => {
                 let (context, message) = object.description(self);
-                danger = !matches!(object, Removal::Group(_));
+                danger = !matches!(object, Removal::Group(_) | Removal::TableGroup(..));
                 if !context.is_empty() {
                     body = body.child(muted(p, context));
                 }

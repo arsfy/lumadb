@@ -649,26 +649,34 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
     result
 }
 
-/// Emit tables before their contents, then indexes, views and triggers. Creating
-/// triggers last avoids firing them a second time during a restore.
-pub fn dump(db: &Connection, table: Option<&str>) -> Result<String> {
-    let mut schema=db.prepare("SELECT type,name,sql FROM sqlite_schema
-        WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' AND (?1 IS NULL OR tbl_name=?1)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DumpMode {
+    Full,
+    Schema,
+    Data,
+}
+/// Restore table contents before triggers so inserts do not fire them twice.
+pub fn dump_tables(db: &Connection, tables: Option<&[String]>, mode: DumpMode) -> Result<String> {
+    let mut schema=db.prepare("SELECT type,name,sql,tbl_name FROM sqlite_schema
+        WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'
         ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'view' THEN 2 ELSE 3 END, name")?;
-    let mut rows = schema.query([table])?;
+    let mut rows = schema.query([])?;
     let mut script = String::from("SAVEPOINT restore;\nPRAGMA defer_foreign_keys=ON;\n");
     while let Some(row) = rows.next()? {
         let kind: String = row.get(0)?;
         let name: String = row.get(1)?;
         let ddl: String = row.get(2)?;
-        script.push_str(&format!("{ddl};\n"));
-        if kind != "table" {
+        let owner: String = row.get(3)?;
+        if tables.is_some_and(|names| !names.contains(&owner)) {
             continue;
         }
-        let names = db
-            .prepare("SELECT name FROM pragma_table_xinfo(?) WHERE hidden=0")?
-            .query_map([&name], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if mode != DumpMode::Data {
+            script.push_str(&format!("{ddl};\n"));
+        }
+        if kind != "table" || mode == DumpMode::Schema {
+            continue;
+        }
+        let names = writable_columns(db, &name)?;
         let columns = names
             .iter()
             .map(|n| ident(n))
@@ -697,22 +705,53 @@ pub fn dump(db: &Connection, table: Option<&str>) -> Result<String> {
     Ok(script)
 }
 
+pub fn all_rows(db: &Connection, name: &str) -> Result<Output> {
+    execute(
+        db,
+        &select(name),
+        Page {
+            size: i64::MAX as usize,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+}
+pub fn writable_columns(db: &Connection, name: &str) -> Result<Vec<String>> {
+    Ok(db
+        .prepare("SELECT name FROM pragma_table_xinfo(?) WHERE hidden=0")?
+        .query_map([name], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
 pub fn csv_script(name: &str, bytes: &[u8]) -> Result<String> {
+    import_csv(name, bytes, None)
+}
+pub fn import_csv(name: &str, bytes: &[u8], append: Option<&[String]>) -> Result<String> {
     let mut csv = csv::Reader::from_reader(bytes);
     let header = csv.headers()?.iter().map(ident).collect::<Vec<_>>();
     if header.is_empty() {
         bail!("CSV header missing")
     }
-    let mut script = format!(
-        "CREATE TABLE {} ({} TEXT);\n",
-        ident(name),
-        header.join(" TEXT, ")
-    );
+    let mut script = if let Some(columns) = append {
+        for field in csv.headers()? {
+            ensure!(
+                columns.iter().any(|c| c.eq_ignore_ascii_case(field)),
+                "Unknown target column: {field}"
+            );
+        }
+        String::new()
+    } else {
+        format!(
+            "CREATE TABLE {} ({} TEXT);\n",
+            ident(name),
+            header.join(" TEXT, ")
+        )
+    };
     for row in csv.records() {
         let values = row?.iter().map(literal).collect::<Vec<_>>();
         script.push_str(&format!(
-            "INSERT INTO {} VALUES ({});\n",
+            "INSERT INTO {} ({}) VALUES ({});\n",
             ident(name),
+            header.join(", "),
             values.join(", ")
         ));
     }
@@ -809,12 +848,27 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn split_dump_restores_only_selected_tables() -> Result<()> {
+        let db = open(4, false)?;
+        let names = ["orders".into(), "customers".into()];
+        let schema = dump_tables(&db, Some(&names), DumpMode::Schema)?;
+        let data = dump_tables(&db, Some(&names), DumpMode::Data)?;
+        assert!(!schema.contains("INSERT INTO") && !data.contains("CREATE TABLE"));
+        let restored = Connection::open_in_memory()?;
+        restored.execute_batch(&schema)?;
+        assert_eq!(catalog(&restored)?.tables, ["customers", "orders"]);
+        assert_eq!(all_rows(&restored, "orders")?.total, 0);
+        restored.execute_batch(&data)?;
+        assert_eq!(all_rows(&restored, "orders")?.total, 4);
+        Ok(())
+    }
+    #[test]
     fn restore_and_transfer() -> Result<()> {
         let db = open(256, false)?;
         let script = csv_script("new list", b"title,note\nO'Neil,\"one, two\"\n")?;
         db.execute_batch(&script)?;
         let restored = open(0, false)?;
-        restored.execute_batch(&dump(&db, None)?)?;
+        restored.execute_batch(&dump_tables(&db, None, DumpMode::Full)?)?;
         assert_eq!(catalog(&restored)?.indexes.len(), 2);
         assert_eq!(
             run(&restored, &select("new list"), 0)?.visible(0, 0),

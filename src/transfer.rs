@@ -7,8 +7,11 @@ pub struct Transfer {
     pub skip: HashSet<usize>,
     pub changed: bool,
     file: String,
-    bytes: Vec<u8>,
-    source: Output,
+    pub(super) bytes: Vec<u8>,
+    pub(super) source: Output,
+    pub(super) scope: Option<Target>,
+    pub(super) table: Option<String>,
+    pub(super) columns: Vec<String>,
     preview: String,
 }
 const FIRST: usize = 4;
@@ -68,6 +71,9 @@ impl Transfer {
 impl Dialog {
     pub(super) fn transfer_bytes(&self, limit: usize, cx: &App) -> Result<Vec<u8>> {
         let t = self.transfer.as_ref().unwrap();
+        if self.val(1, cx) == "SQL" {
+            return Ok(t.preview.as_bytes().to_vec());
+        }
         let indices: Vec<_> = (0..t.source.cols.len())
             .filter(|i| !t.skip.contains(i))
             .collect();
@@ -127,14 +133,18 @@ impl Workspace {
             } else {
                 "File name"
             },
-            if importing {
-                ""
+            if importing { "" } else { &tab.title },
+            cx,
+        );
+        d.field(
+            "Format",
+            if !importing && tab.data.cols.is_empty() {
+                "SQL"
             } else {
-                tab.table.as_deref().unwrap_or("results")
+                "CSV"
             },
             cx,
         );
-        d.field("Format", "CSV", cx);
         d.field(
             "Delimiter",
             if importing { "Auto detect" } else { "Comma" },
@@ -152,18 +162,40 @@ impl Workspace {
         d
     }
     pub(super) fn choose_file(&mut self, cx: &mut Cx) {
+        let append = self
+            .dialog
+            .as_ref()
+            .and_then(|d| d.transfer.as_ref())
+            .is_some_and(|t| t.table.is_some());
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open CSV or SQL".into()),
+            prompt: Some(
+                if append {
+                    "Open CSV"
+                } else {
+                    "Open CSV or SQL"
+                }
+                .into(),
+            ),
         });
+        self.import_paths(async move { picker.await? }, cx);
+    }
+    fn import_paths(
+        &mut self,
+        picker: impl std::future::Future<Output = Result<Option<Vec<PathBuf>>>> + 'static,
+        cx: &mut Cx,
+    ) {
+        let token = self.dialog.as_ref().unwrap().fields[0].1.clone();
         cx.spawn(async move |view, cx| {
             let result: Result<_> = async {
-                let Some(paths) = picker.await?? else {
+                let Some(paths) = picker.await? else {
                     return Ok(None);
                 };
+                ensure!(paths.len() == 1, "Choose one file at a time");
                 let path = paths.first().context("Choose a file")?;
+                ensure!(path.is_file(), "Choose a regular CSV or SQL file");
                 ensure!(
                     path.metadata()?.len() <= 4 * 1024 * 1024,
                     "Import files up to 4 MB"
@@ -189,14 +221,23 @@ impl Workspace {
             let _ = view.update(cx, |s, cx| {
                 if let Some(d) = s.dialog.as_mut()
                     && matches!(d.kind, Form::Import)
+                    && d.page == 0
+                    && d.fields[0].1 == token
                 {
                     match result {
                         Ok(Some((stem, ext, bytes))) => {
                             let t = d.transfer.as_mut().unwrap();
+                            if t.table.is_some() && ext != "csv" {
+                                d.error = "Choose a CSV file to append rows".into();
+                                cx.notify();
+                                return;
+                            }
                             t.file = format!("{stem}.{ext}");
                             t.bytes = bytes;
                             t.changed = true;
-                            d.fields[0].1.update(cx, |f, cx| f.set(stem, cx));
+                            if t.table.is_none() {
+                                d.fields[0].1.update(cx, |f, cx| f.set(stem, cx));
+                            }
                             d.fields[1]
                                 .1
                                 .update(cx, |f, cx| f.set(ext.to_uppercase(), cx));
@@ -230,9 +271,20 @@ impl Workspace {
                     }
                 }
                 ensure!(!values[0].trim().is_empty(), "Enter a name");
+                if !importing && values[1] == "SQL" {
+                    t.preview = self.tab().editor.read(cx).value.clone();
+                    ensure!(
+                        !t.preview.trim().is_empty(),
+                        "Enter SQL in the editor before exporting"
+                    );
+                    d.page = 2;
+                    return Ok(());
+                }
                 if t.changed {
                     if importing {
                         t.parse(&values[2], d.option)?;
+                    } else if t.scope.is_some() {
+                        t.changed = false;
                     } else {
                         let tab = self.tab();
                         let out = &tab.data;
@@ -261,12 +313,37 @@ impl Workspace {
                         t.skip = tab.hidden.clone();
                         t.changed = false;
                     }
-                    let names = t
-                        .source
-                        .cols
-                        .iter()
-                        .map(|c| c.name.clone())
-                        .collect::<Vec<_>>();
+                    let mut used = HashSet::new();
+                    let mut names = vec![];
+                    for (i, col) in t.source.cols.iter().enumerate() {
+                        let mut name = col.name.trim().to_owned();
+                        if name.is_empty() {
+                            name = format!("column_{}", i + 1);
+                        }
+                        if importing && t.table.is_some() {
+                            name = t
+                                .columns
+                                .iter()
+                                .find(|n| {
+                                    n.eq_ignore_ascii_case(&name)
+                                        && !used.contains(&n.to_lowercase())
+                                })
+                                .cloned()
+                                .unwrap_or_default();
+                            if name.is_empty() {
+                                t.skip.insert(i);
+                            }
+                        } else {
+                            let original = name.clone();
+                            let mut n = 2;
+                            while used.contains(&name.to_lowercase()) {
+                                name = format!("{original}_{n}");
+                                n += 1;
+                            }
+                        }
+                        used.insert(name.to_lowercase());
+                        names.push(name);
+                    }
                     d.fields.truncate(FIRST);
                     for name in names {
                         d.field("Column", &name, cx);
@@ -275,7 +352,11 @@ impl Workspace {
                 d.page = 1;
             } else {
                 let preview = String::from_utf8(d.transfer_bytes(8, cx)?)?;
-                d.transfer.as_mut().unwrap().preview = preview;
+                let t = d.transfer.as_mut().unwrap();
+                if importing && let Some(table) = &t.table {
+                    db::import_csv(table, preview.as_bytes(), Some(&t.columns))?;
+                }
+                t.preview = preview;
                 d.page = 2;
             }
             Ok(())
@@ -285,32 +366,36 @@ impl Workspace {
         }
         self.dialog = Some(d);
     }
-    pub(super) fn submit_transfer(&mut self, d: &Dialog, cx: &mut Cx) -> Result<()> {
+    pub(super) fn submit_transfer(
+        &mut self,
+        d: &Dialog,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Result<()> {
+        let t = d.transfer.as_ref().unwrap();
+        let target = t.scope.clone().unwrap_or_else(|| self.tab().target.clone());
         let name = d.val(0, cx).trim().to_owned();
         if matches!(d.kind, Form::Import) {
             if d.val(1, cx) == "SQL" {
                 self.query(
-                    self.tab().target.clone(),
+                    target,
                     name,
                     d.transfer.as_ref().unwrap().preview.clone(),
                     cx,
                 );
                 self.toast("Review the SQL, then Run to apply", cx);
             } else {
-                let sql = db::csv_script(&name, &d.transfer_bytes(usize::MAX, cx)?)?;
-                self.apply_write(&sql, cx)?;
-                let target = self.tab().target.clone();
-                self.opened.insert(format!("{}Tables", target.key()));
-                self.serial += 1;
-                self.tabs.push(Tab::new(
-                    self.serial,
-                    target,
-                    &name,
-                    "",
-                    Some(name.clone()),
-                    cx,
-                ));
-                self.activate(self.tabs.len() - 1, cx);
+                let bytes = d.transfer_bytes(usize::MAX, cx)?;
+                let table = t.table.as_ref().unwrap_or(&name);
+                let sql = if t.table.is_some() {
+                    db::import_csv(table, &bytes, Some(&t.columns))?
+                } else {
+                    db::csv_script(table, &bytes)?
+                };
+                self.apply_write_at(target.clone(), &sql, cx)?;
+                self.opened
+                    .extend([target.key(), format!("{}Tables", target.key())]);
+                self.action(Table(target, table.clone(), false), w, cx);
             }
         } else {
             ensure!(
@@ -318,7 +403,16 @@ impl Workspace {
                 "Enter a file name without a path"
             );
             self.save_file(
-                &format!("{name}.{}", d.val(1, cx).to_lowercase()),
+                &format!(
+                    "{}.{}",
+                    name.rsplit_once('.')
+                        .filter(|(_, ext)| matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "csv" | "sql" | "json"
+                        ))
+                        .map_or(name.as_str(), |(stem, _)| stem),
+                    d.val(1, cx).to_lowercase()
+                ),
                 d.transfer_bytes(usize::MAX, cx)?,
                 cx,
             );
@@ -330,6 +424,7 @@ impl Workspace {
         let t = d.transfer.as_ref().unwrap();
         let importing = matches!(d.kind, Form::Import);
         let sql = d.val(1, cx) == "SQL";
+        let target = t.scope.as_ref().unwrap_or(&self.tab().target);
         let n = t.source.cols.len();
         let count = n.saturating_sub(t.skip.len());
         let mut content = col()
@@ -340,12 +435,16 @@ impl Workspace {
             .child(
                 steps(
                     p,
-                    if importing {
+                    if sql && importing {
+                        &["Source", "Preview"]
+                    } else if sql {
+                        &["Destination", "Preview"]
+                    } else if importing {
                         &["Source", "Mapping", "Preview"]
                     } else {
                         &["Destination", "Columns", "Preview"]
                     },
-                    d.page,
+                    if sql { d.page.min(1) } else { d.page },
                     false,
                 )
                 .pb(px(13.))
@@ -359,9 +458,9 @@ impl Workspace {
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(self.profile().name.clone()),
+                            .child(self.settings.profiles[target.profile].name.clone()),
                     )
-                    .child(muted(p, format!("/   {}", self.tab().target.db)))
+                    .child(muted(p, format!("/   {}", target.db)))
                     .child(gap())
                     .when(d.page != 0, |r| {
                         r.child(muted(
@@ -402,6 +501,12 @@ impl Workspace {
                 let empty = t.file.is_empty();
                 content = content.child(hit(
                     box_view(p)
+                        .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
+                            s.import_paths(
+                                std::future::ready(Ok(Some(paths.paths().to_vec()))),
+                                cx,
+                            );
+                        }))
                         .h(px(122.))
                         .items_center()
                         .justify_center()
@@ -413,7 +518,12 @@ impl Workspace {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(14.))
                                 .child(if empty {
-                                    "Choose a CSV or SQL file".to_owned()
+                                    if t.table.is_some() {
+                                        "Drop a CSV file here"
+                                    } else {
+                                        "Drop a CSV or SQL file here"
+                                    }
+                                    .to_owned()
                                 } else {
                                     t.file.clone()
                                 }),
@@ -434,16 +544,48 @@ impl Workspace {
                 ));
                 if !sql {
                     content = content
-                        .child(row().gap(px(16.)).child(d.input(0, p, cx)).child(delim))
+                        .child(
+                            row()
+                                .gap(px(16.))
+                                .when_else(
+                                    t.table.is_some(),
+                                    |r| {
+                                        r.child(
+                                            gap()
+                                                .truncate()
+                                                .child(format!("Append to {}", d.val(0, cx))),
+                                        )
+                                    },
+                                    |r| r.child(d.input(0, p, cx)),
+                                )
+                                .child(delim),
+                        )
                         .child(check.flex_none().h(px(30.)))
-                        .child(muted(p, "CSV imports create a table with text columns."));
+                        .child(muted(
+                            p,
+                            if t.table.is_some() {
+                                "Map CSV fields to existing columns before appending."
+                            } else {
+                                "CSV imports create a table with text columns."
+                            },
+                        ));
                 }
             } else {
-                let out = &self.tab().data;
+                let out = if t.scope.is_some() {
+                    &t.source
+                } else {
+                    &self.tab().data
+                };
                 content =
                     content.child(row().gap(px(16.)).child(d.input(0, p, cx)).child(d.combo(
                         1,
-                        &["CSV", "JSON"],
+                        if t.scope.is_some() || self.tab().table.is_some() || self.tab().history {
+                            &["CSV", "JSON"]
+                        } else if out.cols.is_empty() {
+                            &["SQL"]
+                        } else {
+                            &["CSV", "JSON", "SQL"]
+                        },
                         p,
                         cx,
                     )));
@@ -451,31 +593,37 @@ impl Workspace {
                     content =
                         content.child(row().gap(px(16.)).child(delim).child(check.mt(px(20.))));
                 }
-                content = content
-                    .child(
-                        d.combo(
-                            3,
-                            &[
-                                &format!("Current page ({})", out.rows.len()),
-                                &format!("All matching rows ({})", out.total),
-                            ],
+                if sql {
+                    content = content.child(muted(p, "Export the current SQL editor contents."));
+                } else {
+                    content = content
+                        .when(t.scope.is_none(), |r| {
+                            r.child(
+                                d.combo(
+                                    3,
+                                    &[
+                                        &format!("Current page ({})", out.rows.len()),
+                                        &format!("All matching rows ({})", out.total),
+                                    ],
+                                    p,
+                                    cx,
+                                )
+                                .flex_none(),
+                            )
+                        })
+                        .child(muted(
                             p,
-                            cx,
-                        )
-                        .flex_none(),
-                    )
-                    .child(muted(
-                        p,
-                        format!(
-                            "{} rows · {} source columns",
-                            if d.val(3, cx).starts_with("All") {
-                                out.total
-                            } else {
-                                out.rows.len()
-                            },
-                            out.cols.len()
-                        ),
-                    ));
+                            format!(
+                                "{} rows · {} source columns",
+                                if d.val(3, cx).starts_with("All") {
+                                    out.total
+                                } else {
+                                    out.rows.len()
+                                },
+                                out.cols.len()
+                            ),
+                        ));
+                }
             }
         } else if d.page == 1 {
             content = content.child(
@@ -528,7 +676,34 @@ impl Workspace {
                         ))
                         .child(div().w(px(160.)).truncate().child(c.name.clone()))
                         .child(div().w(px(193.)).truncate().child(sample))
-                        .child(field_box(p, &d.fields[FIRST + i].1)),
+                        .when_else(
+                            importing && t.table.is_some(),
+                            |r| {
+                                r.child(hit(
+                                    row()
+                                        .flex_1()
+                                        .h(px(29.))
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .px(px(8.))
+                                        .child(
+                                            gap().truncate().child(
+                                                if d.val(FIRST + i, cx).is_empty() {
+                                                    "Choose column"
+                                                } else {
+                                                    d.val(FIRST + i, cx)
+                                                }
+                                                .to_owned(),
+                                            ),
+                                        )
+                                        .child(icon("chevron-down", 13., p.dim)),
+                                    Panel(Options(FIRST + i, t.columns.clone())),
+                                    cx,
+                                ))
+                            },
+                            |r| r.child(field_box(p, &d.fields[FIRST + i].1)),
+                        ),
                 );
             }
             grid = grid.child(list);
@@ -537,12 +712,25 @@ impl Workspace {
             content = content.child(muted(
                 p,
                 if sql {
-                    "SQL script · Review before running".into()
+                    if importing {
+                        "SQL script · Review before running"
+                    } else {
+                        "SQL script · Editor contents"
+                    }
+                    .into()
                 } else {
                     format!(
                         "{}{} rows · {count} columns · First 8 shown",
                         if importing {
-                            format!("Create {} · ", d.val(0, cx))
+                            format!(
+                                "{} {} · ",
+                                if t.table.is_some() {
+                                    "Append to"
+                                } else {
+                                    "Create"
+                                },
+                                d.val(0, cx)
+                            )
                         } else {
                             String::new()
                         },
@@ -614,8 +802,8 @@ impl Workspace {
                     .child(primary(
                         if d.page < 2 {
                             "Next  →"
-                        } else if sql {
-                            "Open SQL"
+                        } else if sql && importing {
+                            "Open in Query"
                         } else {
                             &d.button
                         },

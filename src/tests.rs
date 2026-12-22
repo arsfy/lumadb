@@ -948,3 +948,381 @@ fn click_outside_edit_saves_before_navigation(cx: &mut TestAppContext) {
         assert_eq!(s.tab().data.visible(0, 1), "9");
     });
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_context_submenus_and_multiselect(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    let right_click = |cx: &mut VisualTestContext, key| {
+        let p = bounds(cx, key).center();
+        cx.simulate_mouse_down(p, gpui::MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(p, gpui::MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+    };
+    right_click(cx, "node-Tables-orders");
+    let copy = bounds(cx, "menu-Copy");
+    cx.simulate_mouse_move(copy.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(bounds(cx, "menu-Copy DDL").left() > copy.center().x);
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("menu-Copy DDL").is_none());
+    let dump = bounds(cx, "menu-Dump SQL");
+    cx.simulate_mouse_move(dump.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    bounds(cx, "menu-Structure Only");
+    bounds(cx, "menu-Data Only");
+    cx.simulate_keystrokes("escape escape");
+    cx.run_until_parked();
+    for key in ["node-Tables-orders", "node-Tables-customers"] {
+        let p = bounds(cx, key).center();
+        cx.simulate_click(
+            p,
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+        );
+        cx.run_until_parked();
+    }
+    right_click(cx, "node-Tables-customers");
+    let p = bounds(cx, "menu-Delete Tables…").center();
+    cx.simulate_click(p, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let crate::Form::Remove(object) = &s.dialog.as_ref().unwrap().kind else {
+            panic!()
+        };
+        let (_, sql) = object.sql().unwrap();
+        assert_eq!(sql, "DROP TABLE \"orders\";\nDROP TABLE \"customers\";");
+        assert!(
+            s.sessions[&s.tab().target]
+                .schema
+                .tables
+                .contains(&"orders".into())
+        );
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn preview_switch_and_rename_indexed_column(cx: &mut TestAppContext) {
+    use crate::{design::Cmd::*, schema::Prop::Name};
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, Design(true));
+    perform(&view, cx, SchemaEdit(Section(5)));
+    let preview = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .tab()
+                .designer
+                .as_ref()
+                .unwrap()
+                .preview_sql(cx)
+                .unwrap()
+        })
+    };
+    let click = |cx: &mut VisualTestContext, k| {
+        let p = bounds(cx, k).center();
+        cx.simulate_click(p, Modifiers::default());
+        cx.run_until_parked();
+    };
+    let full = preview(cx);
+    assert!(full.contains("CREATE TABLE") && full.contains("CREATE INDEX"));
+    click(cx, "preview-Changes");
+    assert!(preview(cx).is_empty());
+    bounds(cx, "no-changes");
+    perform(&view, cx, SchemaEdit(Section(0)));
+    perform(&view, cx, SchemaEdit(Set(1, Name, "buyer_id".into())));
+    perform(&view, cx, SchemaEdit(Section(5)));
+    assert_eq!(
+        preview(cx),
+        "ALTER TABLE \"orders\" RENAME COLUMN \"customer_id\" TO \"buyer_id\";"
+    );
+    click(cx, "preview-Full SQL");
+    let full = preview(cx);
+    assert!(!full.contains("customer_id") && !full.contains("__luma_new"));
+    let clone = rusqlite::Connection::open_in_memory().unwrap();
+    clone.execute_batch(&full).unwrap();
+    assert_eq!(crate::db::catalog(&clone).unwrap().indexes.len(), 2);
+    click(cx, "preview-Changes");
+    perform(&view, cx, SchemaEdit(Apply));
+    assert!(preview(cx).is_empty());
+    cx.update(|_, cx| {
+        let tab = view.read(cx).tab();
+        assert_eq!(tab.data.total, 2256);
+        assert_eq!(tab.data.cols[1].name, "buyer_id");
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sparse_columns_do_not_stretch(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    for i in [1, 2, 4, 5] {
+        perform(&view, cx, Hide(i));
+    }
+    let id = bounds(cx, "header-0");
+    let status = bounds(cx, "header-3");
+    assert!(id.size.width <= px(138.) && status.size.width <= px(180.));
+    assert_eq!(status.right(), bounds(cx, "cell-0-3").right());
+}
+
+#[gpui::test]
+fn explorer_scopes_groups_indexes_and_exports(cx: &mut TestAppContext) {
+    use crate::explorer::Cmd::*;
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    let other = Target::new(0, "staging");
+    perform(
+        &view,
+        cx,
+        Explore(Members(
+            Some(other.clone()),
+            None,
+            vec!["orders".into()],
+            false,
+        )),
+    );
+    cx.simulate_keystrokes("s a l e s");
+    perform(&view, cx, Explore(Check(Some("customers".into()))));
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(
+            s.settings.table_groups[&other.key()]["sales"],
+            ["orders", "customers"]
+        );
+        assert_ne!(s.tab().target, other);
+    });
+    perform(
+        &view,
+        cx,
+        Explore(Transfer(other.clone(), Some("orders".into()), false)),
+    );
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let d = s.dialog.as_ref().unwrap();
+        assert_eq!(d.transfer.as_ref().unwrap().source.rows.len(), 2256);
+        let bytes = d.transfer_bytes(10, cx).unwrap();
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .starts_with("id,customer_id")
+        );
+    });
+    perform(&view, cx, Cancel);
+    perform(
+        &view,
+        cx,
+        Explore(Index(other.clone(), "idx_customer".into())),
+    );
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().target, other);
+        assert_eq!(
+            s.tab().data.visible(0, 0),
+            "customer_id",
+            "{}",
+            s.tab().error
+        );
+    });
+    perform(
+        &view,
+        cx,
+        Remove(crate::Removal::TableGroup(other.clone(), "sales".into())),
+    );
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.settings.table_groups[&other.key()].is_empty());
+        assert!(
+            s.sessions[&other]
+                .schema
+                .tables
+                .contains(&"customers".into())
+        );
+    });
+}
+
+#[gpui::test]
+fn scoped_append_mapping_and_batch_rollback(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    let t = Target::new(0, "staging");
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.apply_write_at(
+                t.clone(),
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, qty INT DEFAULT 5);",
+                cx,
+            )
+            .unwrap();
+        })
+    });
+    perform(
+        &view,
+        cx,
+        Explore(crate::explorer::Cmd::Transfer(
+            t.clone(),
+            Some("items".into()),
+            true,
+        )),
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |s, _| {
+            s.dialog.as_mut().unwrap().transfer.as_mut().unwrap().bytes =
+                b"name,id\nO'Brien,3\n".to_vec();
+        })
+    });
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let d = view.read(cx).dialog.as_ref().unwrap();
+        assert!(d.transfer.as_ref().unwrap().skip.contains(&0));
+        assert_eq!(d.val(5, cx), "id");
+    });
+    perform(
+        &view,
+        cx,
+        Panel(crate::dialogs::Cmd::Set(4, "unknown".into())),
+    );
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        assert!(
+            view.read(cx)
+                .dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .contains("Unknown target column")
+        )
+    });
+    perform(
+        &view,
+        cx,
+        Panel(crate::dialogs::Cmd::Set(4, "label".into())),
+    );
+    perform(&view, cx, Submit);
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().target, t);
+        assert_eq!(s.tab().data.visible(0, 1), "O'Brien");
+        assert_eq!(s.tab().data.visible(0, 2), "5");
+        assert!(
+            !s.sessions[&Target::new(0, "shop_db")]
+                .schema
+                .tables
+                .contains(&"items".into())
+        );
+    });
+    perform(
+        &view,
+        cx,
+        Remove(crate::Removal::Tables(
+            t.clone(),
+            vec!["items".into(), "missing".into()],
+            true,
+        )),
+    );
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(!s.dialog.as_ref().unwrap().error.is_empty());
+        let db = s.sessions[&t].db.as_ref().unwrap();
+        assert_eq!(crate::db::all_rows(db, "items").unwrap().total, 1);
+    });
+}
+
+#[gpui::test]
+fn saved_query_conflict_and_open_draft(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    let target = Target::new(0, "shop_db");
+    perform(&view, cx, Save);
+    perform(&view, cx, Submit);
+    perform(
+        &view,
+        cx,
+        TargetQuery(target.clone(), String::new(), "SELECT 8".into()),
+    );
+    perform(&view, cx, Save);
+    perform(
+        &view,
+        cx,
+        Panel(crate::dialogs::Cmd::Set(0, "Query 1".into())),
+    );
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        assert!(
+            view.read(cx)
+                .dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .contains("Save again")
+        )
+    });
+    perform(&view, cx, Submit);
+    perform(&view, cx, Switch(0));
+    perform(
+        &view,
+        cx,
+        TargetQuery(target, "Query 1".into(), "SELECT 2".into()),
+    );
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tabs.len(), 4);
+        assert_eq!(s.tab().editor.read(cx).value, "SELECT 8");
+    });
+}
+
+#[gpui::test]
+fn export_script_and_database_options(cx: &mut TestAppContext) {
+    use crate::dialogs::Cmd::Set;
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    perform(&view, cx, Export);
+    perform(&view, cx, Panel(Set(1, "SQL".into())));
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let d = s.dialog.as_ref().unwrap();
+        assert_eq!(d.page, 2);
+        assert_eq!(
+            d.transfer_bytes(usize::MAX, cx).unwrap(),
+            s.tab().editor.read(cx).value.as_bytes()
+        );
+    });
+    perform(&view, cx, Cancel);
+    perform(&view, cx, Database(0));
+    perform(&view, cx, Panel(Set(1, "latin1".into())));
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).dialog.as_ref().unwrap().val(2, cx),
+            "latin1_swedish_ci"
+        )
+    });
+    perform(&view, cx, Cancel);
+    perform(&view, cx, Database(1));
+    perform(&view, cx, Panel(Set(0, "newdb".into())));
+    perform(&view, cx, Panel(Set(7, "-2".into())));
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        assert!(
+            view.read(cx)
+                .dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .contains("nonnegative")
+        )
+    });
+}

@@ -48,17 +48,19 @@ fn profile_dialog(existing: Option<usize>, p: Profile, cx: &mut App) -> Dialog {
         },
     );
     d.field("Connection name", &p.name, cx);
-    d.field(
-        if p.kind == "SQLite" {
-            "File name"
-        } else {
-            "Database"
-        },
-        &p.databases[0],
-        cx,
-    );
+    d.field("Database", &p.databases[0], cx);
     d.field("Connection group", &p.group, cx);
-    if p.kind != "SQLite" {
+    let opt = |k: &str, fallback: &str| {
+        p.options
+            .get(k)
+            .cloned()
+            .unwrap_or_else(|| fallback.to_owned())
+    };
+    if p.kind == "SQLite" {
+        d.field("Database file", &opt("Database file", &p.databases[0]), cx);
+        d.field("Access mode", &opt("Access mode", "Read / Write"), cx);
+        d.field("Timeout", &opt("Timeout", "30"), cx);
+    } else {
         d.field("Host", &p.host, cx);
         d.field("Port", &p.port, cx);
         d.field("Username", &p.user, cx);
@@ -68,8 +70,20 @@ fn profile_dialog(existing: Option<usize>, p: Profile, cx: &mut App) -> Dialog {
             f.masked = true;
         });
         for (label, default) in [
-            ("Schema", "public"),
-            ("SSL mode", "Preferred"),
+            match p.kind.as_str() {
+                "PostgreSQL" => ("Schema", "public"),
+                "Redis" => ("Client name", ""),
+                "MongoDB" => ("Authentication database", "admin"),
+                _ => ("Character Set", "utf8mb4"),
+            },
+            (
+                "SSL mode",
+                if matches!(p.kind.as_str(), "Redis" | "MongoDB") {
+                    "Disabled"
+                } else {
+                    "Preferred"
+                },
+            ),
             ("Timeout", "30"),
         ] {
             d.field(
@@ -84,22 +98,44 @@ fn profile_dialog(existing: Option<usize>, p: Profile, cx: &mut App) -> Dialog {
     d.option = p.online;
     d
 }
-fn check_profile(vals: &[String]) -> Result<()> {
-    ensure!(
-        !vals[0].trim().is_empty() && !vals[1].trim().is_empty(),
-        "Enter a name and database"
-    );
-    if vals.len() > 3 {
-        ensure!(!vals[3].trim().is_empty(), "Enter a host");
+fn check_profile(kind: &str, vals: &[String]) -> Result<()> {
+    ensure!(!vals[0].trim().is_empty(), "Enter a connection name");
+    let file = kind == "SQLite";
+    if file {
         ensure!(
-            vals[9].parse::<u16>().is_ok_and(|v| v > 0),
-            "Enter a positive connection timeout"
+            !vals[3].trim().is_empty(),
+            "Enter a file name or choose a file"
+        );
+    } else {
+        let host = vals[3].trim();
+        ensure!(
+            !host.is_empty()
+                && !host.contains(['/', '@', '?', '#'])
+                && !host.contains(char::is_whitespace)
+                && host.matches(':').count() != 1,
+            "Enter a host name or IP address without a URL scheme or port"
         );
         ensure!(
-            vals[4].parse::<u16>().is_ok_and(|n| n > 0),
+            vals[4].bytes().all(|c| c.is_ascii_digit())
+                && vals[4].parse::<u16>().is_ok_and(|n| n > 0),
             "Port must be between 1 and 65535"
         );
+        if !matches!(kind, "Redis" | "MongoDB") {
+            ensure!(!vals[5].trim().is_empty(), "Enter a username");
+        }
+        if kind == "Redis" {
+            ensure!(
+                !vals[1].is_empty() && vals[1].bytes().all(|b| b.is_ascii_digit()),
+                "Use a non-negative database index"
+            );
+        }
     }
+    ensure!(
+        vals[if file { 5 } else { 9 }]
+            .parse::<u16>()
+            .is_ok_and(|v| (1..=600).contains(&v)),
+        "Enter a timeout of 1 to 600 seconds"
+    );
     Ok(())
 }
 
@@ -108,20 +144,6 @@ impl Workspace {
         let tab = self.tab();
         let out = &tab.data;
         let dialog = match a {
-            Dump(target, name) => {
-                let result = self.ensure_db(&target).and_then(|_| {
-                    let db = self.sessions[&target]
-                        .db
-                        .as_ref()
-                        .context("Database busy")?;
-                    db::dump(db, name.as_deref())
-                });
-                match result {
-                    Ok(script) => self.save_file("dump.sql", script.into_bytes(), cx),
-                    Err(e) => self.toast(e.to_string(), cx),
-                }
-                return;
-            }
             Cancel => {
                 self.dialog = None;
                 self.focus.focus(w, cx);
@@ -149,7 +171,10 @@ impl Workspace {
             }
             Check => {
                 if let Some(d) = self.dialog.as_mut() {
-                    match check_profile(&d.values(cx)) {
+                    let Form::Profile(_, kind) = &d.kind else {
+                        return;
+                    };
+                    match check_profile(kind, &d.values(cx)) {
                         Ok(()) => {
                             d.error.clear();
                             d.info = "Settings valid  ·  Demo only, no network request".into()
@@ -171,8 +196,23 @@ impl Workspace {
             Preferences => Dialog::new(Form::Prefs, "Preferences", "Done"),
             NewConnection => Dialog::new(Form::Providers, "New Connection", ""),
             Provider(i) => {
-                let mut p = Profile::new(i, PROVIDERS[i].0, &["demo"]);
+                let mut p = Profile::new(
+                    i,
+                    PROVIDERS[i].0,
+                    &[if PROVIDERS[i].0 == "Redis" {
+                        "0"
+                    } else {
+                        "demo"
+                    }],
+                );
                 p.online = true;
+                if let Some(d) = self
+                    .dialog
+                    .as_ref()
+                    .filter(|d| matches!(d.kind, Form::Providers))
+                {
+                    p.group = d.info.clone();
+                }
                 profile_dialog(None, p, cx)
             }
             Profile(i) | Duplicate(i) => {
@@ -193,7 +233,15 @@ impl Workspace {
             Database(i) => {
                 let p = &self.settings.profiles[i];
                 let mut d = Dialog::new(Form::Database(i), "New Database", "Create Database");
-                d.field("Database Name", "", cx);
+                d.field(
+                    if p.kind == "Redis" {
+                        "Database index"
+                    } else {
+                        "Database Name"
+                    },
+                    "",
+                    cx,
+                );
                 d.fields[0]
                     .1
                     .update(cx, |f, _| f.hint = "Enter database name".into());
@@ -203,9 +251,12 @@ impl Workspace {
                 d
             }
             Group => {
-                let mut d = Dialog::new(Form::Group, "New Group", "Create Group");
-                d.field("Group name", "", cx);
-                d
+                if let Err(e) =
+                    self.explore(explorer::Cmd::Members(None, None, vec![], false), w, cx)
+                {
+                    self.toast(e.to_string(), cx);
+                }
+                return;
             }
             Save => {
                 if tab.table.is_some() || tab.history {
@@ -254,7 +305,12 @@ impl Workspace {
                 }
             },
             Export | Import => {
-                if matches!(a, Export) && out.cols.is_empty() {
+                if matches!(a, Export)
+                    && out.cols.is_empty()
+                    && (tab.table.is_some()
+                        || tab.history
+                        || tab.editor.read(cx).value.trim().is_empty())
+                {
                     self.toast("Run a query before exporting", cx);
                     return;
                 }
@@ -262,7 +318,14 @@ impl Workspace {
             }
             _ => return,
         };
-        if let Some((_, field)) = dialog.fields.first() {
+        self.show_dialog(dialog, w, cx)
+    }
+    pub(super) fn show_dialog(&mut self, dialog: Dialog, w: &mut Window, cx: &mut Cx) {
+        if let Some((_, field)) = dialog
+            .tab_order()
+            .first()
+            .and_then(|&i| dialog.fields.get(i))
+        {
             if matches!(
                 dialog.kind,
                 Form::Rename(..) | Form::DuplicateTable(..) | Form::Save | Form::Profile(..)
@@ -274,7 +337,16 @@ impl Workspace {
             self.focus.focus(w, cx)
         }
         for (_, f) in &dialog.fields {
-            cx.observe(f, |_, _, cx| cx.notify()).detach();
+            cx.observe(f, |s, field, cx| {
+                if let Some(d) = s.dialog.as_mut()
+                    && matches!(d.kind, Form::Save)
+                    && d.fields[0].1 == field
+                {
+                    d.error.clear();
+                }
+                cx.notify()
+            })
+            .detach();
         }
         self.dialog = Some(dialog)
     }
@@ -282,15 +354,13 @@ impl Workspace {
         let vals = d.values(cx);
         let name = vals.first().map_or("", |v| v.trim());
         let target = self.tab().target.clone();
-        if matches!(
-            d.kind,
-            Form::Save | Form::Database(_) | Form::Group | Form::Rename(..)
-        ) {
+        if matches!(d.kind, Form::Save | Form::Database(_) | Form::Rename(..)) {
             ensure!(!name.is_empty(), "Enter a name")
         }
         match &d.kind {
+            Form::Members(form) => self.save_members(form, name, cx)?,
             Form::Providers => bail!("Choose an engine"),
-            Form::Export | Form::Import => self.submit_transfer(d, cx)?,
+            Form::Export | Form::Import => self.submit_transfer(d, w, cx)?,
             Form::DuplicateTable(t, old) => {
                 ensure!(!name.is_empty(), "Enter a table name");
                 let sql = self.duplicate_sql(t, old, name, d.option)?;
@@ -304,7 +374,7 @@ impl Workspace {
             }
             Form::Info(_) | Form::Prefs => {}
             Form::Profile(index, kind) => {
-                check_profile(&vals)?;
+                check_profile(kind, &vals)?;
                 let i = index.unwrap_or(self.settings.profiles.len());
                 ensure!(
                     !self
@@ -312,10 +382,21 @@ impl Workspace {
                         .profiles
                         .iter()
                         .enumerate()
-                        .any(|(k, p)| k != i && p.name == name),
+                        .any(|(k, p)| k != i && p.name.eq_ignore_ascii_case(name)),
                     "Name already in use"
                 );
-                let db = vals[1].trim().to_string();
+                let db = if !vals[1].trim().is_empty() {
+                    vals[1].trim().to_string()
+                } else if kind == "SQLite" {
+                    vals[3]
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or("main")
+                        .to_owned()
+                } else {
+                    "shop_db".into()
+                };
                 let group = vals[2].trim().to_string();
                 if d.fields[2].0 == "New group name" {
                     ensure!(!group.is_empty(), "Enter a group name");
@@ -352,14 +433,26 @@ impl Workspace {
                         let mut opts = index
                             .map(|i| self.settings.profiles[i].options.clone())
                             .unwrap_or_default();
-                        for (k, f) in d.fields.iter().skip(7) {
+                        for (k, f) in d.fields.iter().skip(if kind == "SQLite" { 3 } else { 7 }) {
                             opts.insert(k.clone(), f.read(cx).value.clone());
                         }
                         opts
                     },
-                    host: vals.get(3).cloned().unwrap_or_default(),
-                    port: vals.get(4).cloned().unwrap_or_default(),
-                    user: vals.get(5).cloned().unwrap_or_default(),
+                    host: if kind == "SQLite" {
+                        String::new()
+                    } else {
+                        vals[3].trim().into()
+                    },
+                    port: if kind == "SQLite" {
+                        String::new()
+                    } else {
+                        vals[4].clone()
+                    },
+                    user: if kind == "SQLite" {
+                        String::new()
+                    } else {
+                        vals[5].trim().into()
+                    },
                 };
                 if index.is_some() {
                     self.settings.profiles[i] = p
@@ -377,17 +470,24 @@ impl Workspace {
                 }
                 self.persist(cx)
             }
-            Form::Group => {
-                ensure!(
-                    !self.settings.groups.iter().any(|g| g == name),
-                    "Group already exists"
-                );
-                self.settings.groups.push(name.into());
-                self.opened.insert(format!("group:{name}"));
-                self.persist(cx)
-            }
             Form::Database(i) => {
                 let p = &mut self.settings.profiles[*i];
+                if p.kind == "Redis" {
+                    ensure!(
+                        name.bytes().all(|b| b.is_ascii_digit()),
+                        "Use a numeric database index"
+                    );
+                }
+                if let Some(i) = d
+                    .fields
+                    .iter()
+                    .position(|(label, _)| label == "Connection Limit")
+                {
+                    ensure!(
+                        d.val(i, cx).trim().parse::<i32>().is_ok_and(|v| v >= -1),
+                        "Use -1 for unlimited connections or enter a nonnegative integer"
+                    );
+                }
                 ensure!(
                     !p.databases.iter().any(|n| n == name),
                     "Database already exists"
@@ -403,6 +503,20 @@ impl Workspace {
                 self.persist(cx);
             }
             Form::Save => {
+                let conflict = self
+                    .settings
+                    .saved
+                    .get(&target.key())
+                    .is_some_and(|s| s.contains_key(name))
+                    && self.tab().saved_name.as_deref() != Some(name);
+                let warning = format!("“{name}” already exists. Save again to replace it.");
+                ensure!(!conflict || d.error == warning, "{warning}");
+                for tab in &mut self.tabs {
+                    if tab.target == target && tab.saved_name.as_deref() == Some(name) {
+                        tab.saved_name = None;
+                    }
+                }
+                self.tab_mut().saved_name = Some(name.into());
                 let sql = self.tab().editor.read(cx).value.clone();
                 self.settings
                     .saved
@@ -481,13 +595,19 @@ impl Workspace {
                 tab.data.source = select(name);
             }
         }
+        self.rename_member(t, old, name, cx);
         self.selected_node = format!("{}{name}", t.key());
         self.toast("Table renamed", cx);
         Ok(())
     }
     pub(super) fn apply_write(&mut self, sql: &str, cx: &mut Cx) -> Result<()> {
-        let target = self.tab().target.clone();
-        ensure!(self.profile().online, "Connect first");
+        self.apply_write_at(self.tab().target.clone(), sql, cx)
+    }
+    pub(super) fn apply_write_at(&mut self, target: Target, sql: &str, cx: &mut Cx) -> Result<()> {
+        ensure!(
+            self.settings.profiles[target.profile].online,
+            "Connect first"
+        );
         ensure!(self.busy.is_none(), "Wait for the query to finish");
         self.ensure_db(&target)?;
         let session = self.sessions.get_mut(&target).unwrap();
@@ -504,12 +624,65 @@ impl Workspace {
     }
 
     pub(super) fn menu_view(&self, width: f32, height: f32, cx: &Cx) -> Div {
-        let p = self.theme;
         let menu = self.menu.as_ref().unwrap();
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    s.menu = None;
+                    cx.notify()
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|s, _, _, cx| {
+                    s.menu = None;
+                    cx.notify()
+                }),
+            )
+            .child(self.menu_panel(menu, false, width, height, cx))
+            .when_some(menu.child.as_deref(), |d, m| {
+                d.child(self.menu_panel(m, true, width, height, cx))
+            })
+    }
+    pub(super) fn submenu(&mut self, entries: Vec<(String, Action)>, w: &Window) {
+        if let Some(menu) = &mut self.menu {
+            let width = f32::from(w.viewport_size().width);
+            let height = f32::from(w.viewport_size().height);
+            let left = f32::from(menu.pos.x).min(width - 242.);
+            let top = (f32::from(menu.pos.y) + 4.)
+                .min(height - (menu.entries.len() as f32 * 31. + 46.).min(height - 20.) - 8.);
+            let x = if left + 460. > width {
+                left - 228.
+            } else {
+                left + 228.
+            };
+            menu.child = Some(Box::new(Menu {
+                kind: MenuKind::Plain,
+                pos: point(px(x), px(top + 27. + 31. * menu.index as f32)),
+                entries,
+                index: 0,
+                title: None,
+                child: None,
+            }));
+        }
+    }
+    fn menu_panel(
+        &self,
+        menu: &Menu,
+        child: bool,
+        width: f32,
+        height: f32,
+        cx: &Cx,
+    ) -> impl IntoElement + use<> {
+        let p = self.theme;
         let heading = match menu.kind {
             MenuKind::Sort => Some("Sort by"),
             MenuKind::Columns => Some("Visible columns"),
-            MenuKind::Plain => None,
+            MenuKind::Plain => menu.title.as_deref(),
         };
         let count = if menu.kind == MenuKind::Sort {
             menu.entries.len() / 2 + 1
@@ -533,8 +706,12 @@ impl Workspace {
             .shadow_lg()
             .rounded(px(9.))
             .p(px(5.))
+            .id(if child {
+                "context-submenu"
+            } else {
+                "context-menu"
+            })
             .occlude()
-            .id("context-menu")
             .overflow_y_scroll();
         if let Some(title) = heading {
             content = content.child(
@@ -545,7 +722,8 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(11.5))
                     .text_color(p.dim)
-                    .child(title),
+                    .truncate()
+                    .child(title.to_owned()),
             );
         }
         let tab = self.tab();
@@ -591,7 +769,8 @@ impl Workspace {
                 .gap(px(8.))
                 .rounded(px(5.))
                 .when(i == menu.index, |d| d.bg(p.hover));
-            let mut disabled = matches!(a, SortBy(None)) && tab.data.page.sort.is_none();
+            let mut disabled =
+                matches!(a, Noop) || matches!(a, SortBy(None)) && tab.data.page.sort.is_none();
             if menu.kind == MenuKind::Columns
                 && let Hide(column) = a
             {
@@ -605,7 +784,52 @@ impl Workspace {
                         if visible { p.blue } else { p.dim },
                     ));
             }
-            item = item.child(gap().truncate().child(label.clone()));
+            if menu.title.is_some() || child {
+                item = item.child(icon(
+                    explorer::menu_icon(label, a),
+                    15.,
+                    if matches!(a, Remove(_)) {
+                        rgb(0xf06464)
+                    } else {
+                        p.dim
+                    },
+                ));
+            }
+            item = item
+                .when(menu.title.is_some() || child, |d| {
+                    d.debug_selector(|| format!("menu-{label}"))
+                })
+                .child(gap().truncate().child(label.clone()));
+            if matches!(a, Submenu(_)) {
+                item = item.child(icon("chevron-right", 14., p.dim));
+            }
+            if menu.title.is_some() || child {
+                item = item
+                    .when(matches!(a, Remove(_)), |d| d.text_color(rgb(0xf06464)))
+                    .on_mouse_move(cx.listener(move |s, _, w, cx| {
+                        let Some(root) = &mut s.menu else { return };
+                        if child {
+                            if let Some(m) = root.child.as_deref_mut()
+                                && m.index != i
+                            {
+                                m.index = i;
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        if root.index == i
+                            && root.child.is_some() == matches!(root.entries[i].1, Submenu(_))
+                        {
+                            return;
+                        }
+                        root.index = i;
+                        root.child = None;
+                        if let Submenu(entries) = root.entries[i].1.clone() {
+                            s.submenu(entries, w);
+                        }
+                        cx.notify();
+                    }));
+            }
             content = content.child(if disabled {
                 item.opacity(0.45)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -613,25 +837,7 @@ impl Workspace {
                 hit(item.hover(move |s| s.bg(p.selected)), a.clone(), cx)
             });
         }
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    s.menu = None;
-                    cx.notify()
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|s, _, _, cx| {
-                    s.menu = None;
-                    cx.notify()
-                }),
-            )
-            .child(content)
+        content
     }
     pub(super) fn save_file(&mut self, name: &str, bytes: Vec<u8>, cx: &mut Cx) {
         let folder = std::env::var_os("HOME")
