@@ -112,6 +112,7 @@ fn symbol(label: &str, a: &Action) -> Option<&'static str> {
         Remove(Removal::Empty(..) | Removal::Tables(_, _, true)) => Some("eraser"),
         Remove(_) => Some("trash"),
         Delete(_) => Some("trash"),
+        Related(..) => Some("link-horizontal"),
         Table(_, _, true) => Some("table-properties"),
         Table(..) | Explore(explorer::Cmd::Open(_, _, false)) => Some("table-2"),
         Profile(_) | Rename(..) => Some("pencil"),
@@ -150,9 +151,11 @@ fn symbol(label: &str, a: &Action) -> Option<&'static str> {
             "Close Tab" => "x",
             "Copy SQL" | "Copy Value" => "copy",
             "Sort Ascending" => "arrow-up",
+            "Add to Sort" => "arrow-down",
             "Filter by Column" | "Filter by Value" => "list-filter",
             "Hide Column" => "columns-3",
             "Refresh" => "refresh-cw",
+            "Inspect Row" => "table-properties",
             "Edit Row" => "square-pen",
             "Add Row" => "plus",
             "New Database…" | "Open Database" => "database",
@@ -166,6 +169,7 @@ pub fn shortcut(label: &str) -> Option<&'static str> {
         "Save Query…" => Some("⌘ S"),
         "Select All" => Some("⌘ A"),
         "Copy Value" => Some("⌘ C"),
+        "Go to Row…" => Some("⌘ G"),
         "Close Tab" => Some("⌘ W"),
         _ => None,
     }
@@ -208,8 +212,16 @@ impl Workspace {
                     entry("Sort Ascending", enabled(idle, SortBy(Some((i, false))))),
                     entry("Sort Descending", enabled(idle, SortBy(Some((i, true))))),
                     entry(
+                        if out.page.sort.iter().any(|(j, _)| *j == i) {
+                            "Cycle Sort Direction"
+                        } else {
+                            "Add to Sort"
+                        },
+                        enabled(idle, ExtendSort(i)),
+                    ),
+                    entry(
                         "Clear Sort",
-                        enabled(idle && out.page.sort.is_some(), SortBy(None)),
+                        enabled(idle && !out.page.sort.is_empty(), SortBy(None)),
                     ),
                 ],
                 vec![
@@ -333,6 +345,15 @@ impl Workspace {
                 let name = &out.cols[i].name;
                 let mut groups = vec![
                     vec![
+                        entry(
+                            if tab.inspect {
+                                "Close Inspector"
+                            } else {
+                                "Inspect Row"
+                            },
+                            InspectRow,
+                        ),
+                        entry("Go to Row…", enabled(idle, GoToRow)),
                         entry("Edit Row", enabled(editable, Inline(r, i))),
                         entry(
                             "Add Row",
@@ -361,12 +382,45 @@ impl Workspace {
                     vec![
                         entry(
                             "Filter by Value",
-                            enabled(idle, FilterValue(i, out.visible(r, i))),
+                            enabled(
+                                idle,
+                                if row[i].is_none() {
+                                    FilterNull(i)
+                                } else {
+                                    FilterValue(i, out.visible(r, i))
+                                },
+                            ),
                         ),
                         entry("Column Options", Submenu(column_groups(i))),
                         entry("Export Results…", enabled(idle, Export)),
                     ],
                 ];
+                if let Some(name) = &tab.table {
+                    let links = self
+                        .session()
+                        .and_then(|s| s.schema.references.get(name))
+                        .or_else(|| out.model.as_ref().map(|m| &m.references));
+                    if let Some(links) = links {
+                        let mut related = Vec::new();
+                        for link in links {
+                            if let Some(sql) = link.lookup(out, r, i) {
+                                let fields = link
+                                    .columns
+                                    .iter()
+                                    .map(|(_, parent)| parent.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                related.push((
+                                    format!("Open {} ({fields})", link.table),
+                                    enabled(idle, Related(link.table.clone(), sql)),
+                                ));
+                            }
+                        }
+                        if !related.is_empty() {
+                            groups.insert(1, related);
+                        }
+                    }
+                }
                 if editable && tab.table.is_some() {
                     groups.push(vec![entry("Delete Row…", Delete(r))]);
                 }
@@ -391,7 +445,8 @@ impl Workspace {
         let target = self.tab().target.clone();
         self.tabs.retain(|t| !ids.contains(&t.id));
         if self.tabs.is_empty() {
-            self.query(target, String::new(), String::new(), cx);
+            self.idle.target = target;
+            self.activate(0, cx);
         } else {
             let i = self
                 .tabs

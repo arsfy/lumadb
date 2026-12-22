@@ -8,12 +8,13 @@ pub enum Cmd {
     FontMenu,
     Density,
     Advanced,
-    Password,
+    Password(usize),
     GroupInput,
     Options(usize, Vec<String>),
     Set(usize, String),
     ChooseFile,
     ChooseDatabaseFile,
+    ChooseIdentity,
     Include(Option<usize>),
 }
 use Cmd::*;
@@ -152,6 +153,9 @@ impl Dialog {
                     }
                     return order;
                 }
+                if self.page == 1 {
+                    return vec![11, 12, 13, 14, 15];
+                }
                 order.extend([3, 4, 5, 6]);
                 order.push(1);
                 if kind == "PostgreSQL" {
@@ -211,7 +215,7 @@ impl Dialog {
     }
     pub fn input(&self, i: usize, p: Theme, cx: &Cx) -> Div {
         let f = &self.fields[i].1;
-        let password = matches!(self.kind, Form::Profile(..)) && i == 6;
+        let password = matches!(self.kind, Form::Profile(..)) && matches!(i, 6 | 15);
         let box_element = row()
             .h(px(32.))
             .px(px(9.))
@@ -235,7 +239,7 @@ impl Dialog {
                     p,
                     if f.read(cx).masked { "eye" } else { "eye-off" },
                     "",
-                    Panel(Password),
+                    Panel(Password(i)),
                     cx,
                 ))
             });
@@ -304,7 +308,7 @@ impl Workspace {
                     }
                 });
             }
-            Password => d.fields[6].1.update(cx, |f, cx| {
+            Password(i) => d.fields[i].1.update(cx, |f, cx| {
                 f.masked = !f.masked;
                 cx.notify();
             }),
@@ -335,13 +339,22 @@ impl Workspace {
                     }
                 }
             }
-            ChooseDatabaseFile => {
-                let token = d.fields[3].1.clone();
+            ChooseDatabaseFile | ChooseIdentity => {
+                let identity = matches!(cmd, ChooseIdentity);
+                let index = if identity { 14 } else { 3 };
+                let token = d.fields[index].1.clone();
                 let picker = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
                     directories: false,
                     multiple: false,
-                    prompt: Some("Choose database file".into()),
+                    prompt: Some(
+                        if identity {
+                            "Choose SSH private key"
+                        } else {
+                            "Choose database file"
+                        }
+                        .into(),
+                    ),
                 });
                 cx.spawn(async move |view, cx| {
                     let Ok(Ok(Some(paths))) = picker.await else {
@@ -350,7 +363,7 @@ impl Workspace {
                     if let Some(name) = paths.first().and_then(|p| p.to_str()) {
                         let _ = view.update(cx, |s, cx| {
                             if let Some(d) = &s.dialog
-                                && d.fields.get(3).is_some_and(|(_, f)| *f == token)
+                                && d.fields.get(index).is_some_and(|(_, f)| *f == token)
                             {
                                 token.update(cx, |f, cx| f.set(name.to_owned(), cx));
                             }
@@ -848,7 +861,56 @@ impl Workspace {
                             .mt(px(22.)),
                         )
                 }));
-            if file {
+            if !file {
+                let tab = |index, label| {
+                    btn(p, "", label, Panel(Category(index)), cx)
+                        .when(d.page == index, |b| b.bg(p.selected).text_color(p.blue))
+                };
+                body = body.child(
+                    row()
+                        .gap(px(4.))
+                        .child(tab(0, "General"))
+                        .child(tab(1, "SSH Tunnel"))
+                        .when(v(10) == "On", |r| r.child(dot(p.green, 7.))),
+                );
+            }
+            if !file && d.page == 1 {
+                let toggle = |i: usize, label: &'static str| {
+                    let on = v(i) == "On";
+                    hit(
+                        row()
+                            .gap(px(8.))
+                            .child(ui::checkbox(p, on, false))
+                            .child(label),
+                        Panel(Set(i, if on { "Off" } else { "On" }.into())),
+                        cx,
+                    )
+                };
+                let key_file = row()
+                    .gap(px(8.))
+                    .child(d.input(14, p, cx))
+                    .child(btn(p, "folder-open", "Browse", Panel(ChooseIdentity), cx).mt(px(22.)));
+                let host_hint = "By default the host key must be in ~/.ssh/known_hosts. Changed keys are rejected.";
+                body = body
+                    .child(toggle(10, "Use SSH tunnel"))
+                    .child(muted(
+                        p,
+                        "The database host on General is resolved from the SSH server.",
+                    ))
+                    .child(
+                        pair()
+                            .child(d.input(11, p, cx).flex_grow(3.))
+                            .child(d.input(12, p, cx)),
+                    )
+                    .child(
+                        pair()
+                            .child(d.input(13, p, cx))
+                            .child(d.input(15, p, cx).flex_grow(1.7)),
+                    )
+                    .child(key_file)
+                    .child(toggle(16, "Trust and remember previously unknown hosts"))
+                    .child(muted(p, host_hint));
+            } else if file {
                 body = body
                     .child(section("Local database"))
                     .child(row().gap(px(8.)).child(d.input(3, p, cx)).child(
@@ -1132,7 +1194,7 @@ impl Workspace {
                 || profile.kind.clone(),
                 |(_, s)| format!("{} {}", profile.kind, s.version),
             );
-            let connection = if profile.kind == "SQLite" {
+            let mut connection = if profile.kind == "SQLite" {
                 vec![
                     ("File", opt("Database file", db)),
                     ("Access mode", opt("Access mode", "Read / Write")),
@@ -1149,6 +1211,15 @@ impl Workspace {
                     ("Engine", engine),
                 ]
             };
+            if profile.ssh.enabled {
+                connection.extend([
+                    (
+                        "SSH host",
+                        format!("{}:{}", profile.ssh.host, profile.ssh.port),
+                    ),
+                    ("SSH user", profile.ssh.user.clone()),
+                ]);
+            }
             let options = active.map_or_else(
                 || vec![("Status", "Not connected".into())],
                 |(_, s)| s.details.clone(),

@@ -16,6 +16,7 @@ use std::{
 };
 mod design;
 pub use design::preview;
+pub(crate) use design::temporal;
 mod rows;
 pub use rows::delete_sql;
 
@@ -52,6 +53,7 @@ impl Options {
 pub struct Server {
     pub dialect: Dialect,
     options: Options,
+    _tunnel: Option<tunnel::Tunnel>,
     conn: Mutex<Wire>,
     pub version: String,
     pub databases: Vec<String>,
@@ -60,6 +62,8 @@ pub struct Server {
     database: String,
     backend: u32,
     transaction: AtomicBool,
+    #[cfg(test)]
+    pub(crate) requests: std::sync::atomic::AtomicUsize,
     timeout: Duration,
 }
 #[derive(Default)]
@@ -67,7 +71,6 @@ struct Data {
     cols: Vec<Column>,
     rows: Vec<Row>,
     affected: u64,
-    pg_types: Vec<u32>,
 }
 impl Data {
     fn first(&self) -> Result<&str> {
@@ -109,6 +112,34 @@ fn display_bytes(raw: &[u8]) -> String {
         ),
     }
 }
+fn result_column(name: &str, ty: &str, pg_oid: u32) -> Column {
+    // Use the same SQL spelling as format_type for built-in expression results.
+    let ty = if (1..16384).contains(&pg_oid) {
+        let (base, suffix) = ty.strip_suffix("[]").map_or((ty, ""), |s| (s, "[]"));
+        let sql = match base {
+            "BOOL" => "BOOLEAN",
+            "INT2" => "SMALLINT",
+            "INT4" => "INTEGER",
+            "INT8" => "BIGINT",
+            "FLOAT4" => "REAL",
+            "FLOAT8" => "DOUBLE PRECISION",
+            "BPCHAR" => "CHAR",
+            _ => base,
+        };
+        format!("{sql}{suffix}")
+    } else {
+        ty.into()
+    };
+    Column {
+        name: name.into(),
+        ty,
+        pg_oid,
+        ..Default::default()
+    }
+}
+fn pg_oid(c: &sqlx::postgres::PgColumn) -> u32 {
+    c.type_info().oid().map_or(0, |id| id.0)
+}
 impl Wire {
     // Both text protocols return the server representation, including exact decimals,
     // user-defined types and timestamps. Never round-trip these through f64.
@@ -132,12 +163,11 @@ impl Wire {
                             if next {
                                 data = Data::default();
                                 for c in row.columns() {
-                                    data.cols.push(Column {
-                                        name: c.name().into(),
-                                        ty: c.type_info().name().to_owned(),
-                                        ..Default::default()
-                                    });
-                                    data.pg_types.push(($oid)(c));
+                                    data.cols.push(result_column(
+                                        c.name(),
+                                        c.type_info().name(),
+                                        ($oid)(c),
+                                    ));
                                 }
                                 next = false;
                             }
@@ -170,32 +200,25 @@ impl Wire {
                 read!(c, mysql_bytes, |_: &sqlx::mysql::MySqlColumn| 0);
             }
             Self::Pg(c) => {
-                read!(c, pg_bytes, |col: &sqlx::postgres::PgColumn| col
-                    .type_info()
-                    .oid()
-                    .map_or(0, |id| id.0));
+                read!(c, pg_bytes, pg_oid);
             }
         }
         Ok(data)
     }
     async fn describe(&mut self, sql: &str) -> Result<Vec<Column>> {
         macro_rules! describe {
-            ($c:expr) => {
+            ($c:expr, $oid:expr) => {
                 $c.describe(sql)
                     .await?
                     .columns()
                     .iter()
-                    .map(|c| Column {
-                        name: c.name().into(),
-                        ty: c.type_info().name().into(),
-                        ..Default::default()
-                    })
+                    .map(|c| result_column(c.name(), c.type_info().name(), ($oid)(c)))
                     .collect()
             };
         }
         Ok(match self {
-            Self::Pg(c) => describe!(c),
-            Self::My(c) => describe!(c),
+            Self::Pg(c) => describe!(c, pg_oid),
+            Self::My(c) => describe!(c, |_: &sqlx::mysql::MySqlColumn| 0),
         })
     }
 }
@@ -205,6 +228,7 @@ impl Server {
         let timeout = Duration::from_secs(p.timeout());
         let port = p.port.parse::<u16>()?;
         let ssl = p.opt("SSL mode", "Preferred");
+        let tunnel = tunnel::Tunnel::start(p, port)?;
         let (dialect, options, namespace) = match p.kind.as_str() {
             "PostgreSQL" => {
                 let mode = match ssl {
@@ -222,6 +246,11 @@ impl Server {
                     .password(&p.password)
                     .database(&t.db)
                     .ssl_mode(mode);
+                let options = if let Some(tunnel) = &tunnel {
+                    options.socket(tunnel.directory())
+                } else {
+                    options
+                };
                 (Postgres, Options::Pg(options), t.schema_name(p).to_string())
             }
             "MySQL" => {
@@ -241,6 +270,11 @@ impl Server {
                     .database(&t.db)
                     .charset(p.opt("Character Set", "utf8mb4"))
                     .ssl_mode(mode);
+                let options = if let Some(tunnel) = &tunnel {
+                    options.socket(&tunnel.socket)
+                } else {
+                    options
+                };
                 (MySql, Options::My(options), t.db.clone())
             }
             _ => bail!("Unsupported database driver"),
@@ -287,6 +321,7 @@ impl Server {
         Ok(Self {
             dialect,
             options,
+            _tunnel: tunnel,
             conn: Mutex::new(conn),
             version,
             backend,
@@ -295,6 +330,8 @@ impl Server {
             namespace,
             database: t.db.clone(),
             transaction: false.into(),
+            #[cfg(test)]
+            requests: Default::default(),
             timeout,
         })
     }
@@ -335,6 +372,8 @@ impl Server {
         self.run(sql, &AtomicBool::new(false))
     }
     fn run(&self, sql: &str, cancel: &AtomicBool) -> Result<Data> {
+        #[cfg(test)]
+        self.requests.fetch_add(1, Ordering::Relaxed);
         ensure!(!cancel.load(Ordering::Relaxed), "Query cancelled");
         let mut c = self
             .conn
@@ -374,6 +413,8 @@ impl Server {
         })
     }
     fn describe(&self, sql: &str) -> Result<Vec<Column>> {
+        #[cfg(test)]
+        self.requests.fetch_add(1, Ordering::Relaxed);
         let mut c = self
             .conn
             .lock()
@@ -432,7 +473,7 @@ impl Server {
                 "SELECT" | "SHOW" | "EXPLAIN" | "DESCRIBE"
             )
     }
-    fn verify_context(&self) -> Result<()> {
+    pub(crate) fn verify_context(&self) -> Result<()> {
         let valid = match self.dialect {
             MySql => {
                 let d = self.raw("SELECT DATABASE(),@@session.sql_mode")?;
@@ -513,5 +554,61 @@ impl Server {
         self.verify_context()?;
         self.raw(sql)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod result_tests {
+    use super::{Output, Page, result_column};
+    #[test]
+    fn pg_expression_types_and_values_preserve_wire_data() {
+        let out = Output {
+            cols: vec![
+                result_column("flag", "BOOL", 16),
+                result_column("text", "TEXT", 25),
+                result_column("array", "INT4[]", 1007),
+                result_column("amount", "NUMERIC", 1700),
+            ],
+            rows: vec![
+                vec![
+                    Some("t".into()),
+                    Some("f".into()),
+                    Some("{1,2}".into()),
+                    Some("98765432109876.3210".into()),
+                ],
+                vec![Some("f".into()), None, None, None],
+            ],
+            ..Default::default()
+        };
+        assert_eq!(out.cols[0].ty, "BOOLEAN");
+        assert_eq!(out.cols[2].ty, "INTEGER[]");
+        assert_eq!(out.visible(0, 0), "true");
+        assert_eq!(out.visible(1, 0), "false");
+        assert_eq!(out.visible(0, 1), "f");
+        assert_eq!(out.visible(1, 1), "NULL");
+        assert_eq!(out.visible(0, 3), "98765432109876.3210");
+        assert_eq!(out.rows[0][0].as_deref(), Some("t"));
+        assert_eq!(result_column("custom", "INT8", 17001).ty, "INT8");
+    }
+
+    #[test]
+    fn local_pg_bigint_pages_sort_without_rounding() {
+        let mut out = Output {
+            cols: vec![result_column("n", "INT8", 20)],
+            rows: ["9007199254740993", "9007199254740992", "9"]
+                .map(|n| vec![Some(n.into())])
+                .into(),
+            ..Default::default()
+        };
+        let page = Page {
+            size: 2,
+            sort: vec![(0, false)],
+            ..Default::default()
+        };
+        out.refine(page.clone());
+        assert_eq!(out.visible(0, 0), "9");
+        assert_eq!(out.visible(1, 0), "9007199254740992");
+        out.refine(Page { index: 1, ..page });
+        assert_eq!(out.visible(0, 0), "9007199254740993");
     }
 }

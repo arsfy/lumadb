@@ -159,7 +159,7 @@ impl Workspace {
                     }
                 }
                 if self.tabs.is_empty() {
-                    self.query(target.clone(), String::new(), String::new(), cx);
+                    self.idle.target = target.clone();
                 }
             }
         }
@@ -168,7 +168,7 @@ impl Workspace {
             .tabs
             .iter()
             .position(|t| t.id == current)
-            .unwrap_or_else(|| self.active.min(self.tabs.len() - 1));
+            .unwrap_or_else(|| self.active.min(self.tabs.len().saturating_sub(1)));
         self.activate(i, cx);
         if object.sql().is_none() {
             self.persist(cx);
@@ -283,9 +283,7 @@ impl Workspace {
         ]);
         self.selected_node.clear();
 
-        if self.tabs.is_empty() {
-            self.query(fallback, String::new(), String::new(), cx);
-        }
+        self.idle.target = remap(self.idle.target.clone()).unwrap_or(fallback);
         Ok(())
     }
 }

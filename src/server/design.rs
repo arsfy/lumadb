@@ -52,19 +52,25 @@ impl Server {
         };
         for r in self.raw(&sql)?.rows {
             let index = if self.dialect == MySql {
-                format!("{}.{}", field(&r, 0), field(&r, 1))
+                let label = format!("{}.{}", field(&r, 0), field(&r, 1));
+                s.mysql_indexes
+                    .insert(label.clone(), (field(&r, 0).into(), field(&r, 1).into()));
+                label
             } else {
                 field(&r, 1).into()
             };
             s.ddl.insert(index.clone(), field(&r, 2).into());
             s.indexes.push(index);
         }
+        if s.views.is_empty() {
+            return Ok(s);
+        }
         for r in self.raw(&format!("SELECT table_name,view_definition FROM information_schema.views WHERE table_schema={schema}"))?.rows{
             s.ddl.insert(field(&r,0).into(),format!("CREATE VIEW {} AS {};",ident(field(&r,0)),field(&r,1).trim_end_matches(';')));
         }
         Ok(s)
     }
-    pub fn model(&self, name: &str) -> Result<Model> {
+    pub(super) fn column_model(&self, name: &str) -> Result<Model> {
         let pg = self.dialect == Postgres;
         let schema = literal(&self.namespace);
         let table = literal(name);
@@ -76,7 +82,14 @@ impl Server {
         let query = if pg {
             format!("SELECT a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull::int,
                     pg_get_expr(d.adbin,d.adrelid),a.attidentity,a.attgenerated,col_description(c.oid,a.attnum),
-                    a.atttypid,coalesce(array_position(k.conkey,a.attnum),0),k.conname,t.typtype
+                    a.atttypid,coalesce(array_position(k.conkey,a.attnum),0),k.conname,t.typtype,
+                    (t.typnamespace='pg_catalog'::regnamespace)::int,
+                    CASE WHEN t.typtype='e' THEN
+                      (SELECT json_agg(enumlabel ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid=t.oid)
+                    END,
+                    CASE WHEN pg_get_expr(d.adbin,d.adrelid) LIKE 'nextval(%' THEN
+                      pg_get_serial_sequence(format('%I.%I', n.nspname, c.relname), a.attname) IS NOT NULL
+                    END
                     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
                     JOIN pg_type t ON t.oid=a.atttypid
                     LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
@@ -90,28 +103,17 @@ impl Server {
         for r in self.raw(&query)?.rows {
             let mut col = Record::new(COL, field(&r, 0));
             col.original = field(&r, 0).into();
-            let mut ty = field(&r, 1).to_string();
-            if pg && field(&r, 10) == "e" {
-                let oid = field(&r, 7).parse::<u32>()?;
-                col.members = self
-                    .raw(&format!(
-                        "SELECT enumlabel FROM pg_enum WHERE enumtypid={oid} ORDER BY enumsortorder"
-                    ))?
-                    .names();
-            } else if !pg && field(&r, 10) == "enum" {
-                col.members = enum_members(&ty);
-            } else if !ty.contains(['"', '\'']) && (!pg || field(&r, 10) == "b") {
-                if let Some((name, args)) = ty.strip_suffix(')').and_then(|s| s.split_once('('))
-                    && args.chars().all(|c| c.is_ascii_digit() || c == ',')
-                {
-                    let (len, scale) = args.split_once(',').unwrap_or((args, ""));
-                    col.put(Length, len);
-                    col.put(Decimals, scale);
-                    ty = name.into();
-                }
-                ty = ty.to_ascii_uppercase();
-            }
+            let ty = field(&r, 1);
             col.put(Type, ty);
+            if pg && field(&r, 10) == "e" {
+                if let Some(labels) = r[12].as_deref() {
+                    col.members = serde_json::from_str(labels)?;
+                }
+            } else if !pg && field(&r, 10) == "enum" {
+                col.members = enum_members(ty);
+            } else if !pg || (field(&r, 10) == "b" && field(&r, 11) == "1") {
+                read_builtin(&mut col, ty, pg);
+            }
             col.key = field(&r, 8).parse()?;
             col.required = field(&r, 2) == "1";
             model.primary_name = field(&r, 9).into();
@@ -126,18 +128,8 @@ impl Server {
                 extra.contains("auto_increment")
             };
             col.raw = extra.to_owned();
-            if pg && field(&r, 3).starts_with("nextval(") {
-                let path = literal(&format!("{}.{}", ident(&self.namespace), ident(name)));
-                if self
-                    .raw(&format!(
-                        "SELECT pg_get_serial_sequence({path},{}) IS NOT NULL",
-                        literal(field(&r, 0))
-                    ))?
-                    .first()?
-                    == "t"
-                {
-                    col.raw = "serial".into();
-                }
+            if pg && field(&r, 13) == "t" {
+                col.raw = "serial".into();
             }
             if !field(&r, 5).is_empty() {
                 col.put(
@@ -163,6 +155,13 @@ impl Server {
             model.rows[COL].push(col);
         }
         ensure!(!model.rows[COL].is_empty(), "Missing table {name}");
+        Ok(model)
+    }
+    pub fn model(&self, name: &str) -> Result<Model> {
+        let mut model = self.column_model(name)?;
+        let pg = self.dialect == Postgres;
+        let schema = literal(&self.namespace);
+        let table = literal(name);
         let indexes = if pg {
             format!("SELECT i.relname,x.indisunique::int,string_agg(pg_get_indexdef(i.oid,s.i,true),', ' ORDER BY s.i),pg_get_indexdef(i.oid),coalesce(k.conname,'')
              FROM pg_index x JOIN pg_class c ON c.oid=x.indrelid JOIN pg_namespace n ON c.relnamespace=n.oid JOIN pg_class i ON i.oid=x.indexrelid
@@ -182,20 +181,30 @@ impl Server {
             model.rows[section].push(item);
         }
         let fk = if pg {
-            format!("SELECT k.conname,a.attname,r.relname,b.attname,k.confupdtype,k.confdeltype
-          FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_class r ON r.oid=k.confrelid
+            format!("SELECT k.conname,a.attname,r.relname,b.attname,k.confupdtype,k.confdeltype,rn.nspname
+          FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_class r ON r.oid=k.confrelid JOIN pg_namespace rn ON rn.oid=r.relnamespace
           CROSS JOIN LATERAL generate_subscripts(k.conkey,1) pos
           JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.conkey[pos]
           JOIN pg_attribute b ON b.attrelid=r.oid AND b.attnum=k.confkey[pos]
           WHERE n.nspname={schema} AND c.relname={table} AND k.contype='f' ORDER BY k.conname,pos")
         } else {
-            format!("SELECT k.constraint_name,k.column_name,k.referenced_table_name,k.referenced_column_name,r.update_rule,r.delete_rule
+            format!("SELECT k.constraint_name,k.column_name,k.referenced_table_name,k.referenced_column_name,r.update_rule,r.delete_rule,k.referenced_table_schema
           FROM information_schema.key_column_usage k JOIN information_schema.referential_constraints r ON r.constraint_schema=k.table_schema AND r.table_name=k.table_name AND r.constraint_name=k.constraint_name
           WHERE k.table_schema={schema} AND k.table_name={table} ORDER BY k.constraint_name,k.ordinal_position")
         };
         let mut relations = BTreeMap::new();
+        let mut references = BTreeMap::new();
         for r in self.raw(&fk)?.rows {
             let key = field(&r, 0);
+            references
+                .entry(key.to_owned())
+                .or_insert_with(|| db::Reference {
+                    namespace: field(&r, 6).into(),
+                    table: field(&r, 2).into(),
+                    columns: vec![],
+                })
+                .columns
+                .push((field(&r, 1).into(), field(&r, 3).into()));
             let item = relations
                 .entry(key.to_owned())
                 .or_insert_with(|| Record::new(FK, key));
@@ -223,6 +232,7 @@ impl Server {
             }
         }
         model.rows[FK] = relations.into_values().collect();
+        model.references = references.into_values().collect();
         let triggers = self.raw(&format!(
             "SELECT trigger_name, action_timing, event_manipulation, action_statement
              FROM information_schema.triggers
@@ -415,8 +425,86 @@ fn reset_sequences(table: &str, m: &Model) -> String {
     }
     sql
 }
+// format_type places the precision before the zone qualifier. Convert SQL
+// aliases before separating modifiers, leaving quoted and custom names intact.
+fn read_builtin(col: &mut Record, decl: &str, pg: bool) {
+    if decl.contains(['"', '\'']) {
+        return;
+    }
+    let (base, zoned) = if pg && decl.starts_with("time") {
+        if let Some(base) = decl.strip_suffix(" with time zone") {
+            (base, true)
+        } else {
+            (
+                decl.strip_suffix(" without time zone").unwrap_or(decl),
+                false,
+            )
+        }
+    } else {
+        (decl, false)
+    };
+    let (name, args) = base
+        .strip_suffix(')')
+        .and_then(|s| s.split_once('('))
+        .filter(|(_, a)| a.split(',').all(|v| v.parse::<i32>().is_ok()))
+        .unwrap_or((base, ""));
+    let ty = match (pg, name, zoned) {
+        (true, "character varying", _) => "VARCHAR".into(),
+        (true, "character", _) => "CHAR".into(),
+        (true, "bit varying", _) => "VARBIT".into(),
+        (true, "time", true) => "TIMETZ".into(),
+        (true, "timestamp", true) => "TIMESTAMPTZ".into(),
+        _ => name.to_ascii_uppercase(),
+    };
+    if temporal(&ty) {
+        col.put(Decimals, args);
+    } else if !args.is_empty() {
+        let (length, scale) = args.split_once(',').unwrap_or((args, ""));
+        col.put(Length, length);
+        col.put(Decimals, scale);
+    }
+    col.put(Type, ty);
+}
+pub(crate) fn temporal(ty: &str) -> bool {
+    matches!(
+        ty,
+        "TIME" | "TIMESTAMP" | "TIMETZ" | "TIMESTAMPTZ" | "DATETIME" | "INTERVAL"
+    )
+}
+fn validate_modifiers(c: &Record, pg: bool) -> Result<()> {
+    let (ty, len, scale) = (c.val(Type), c.val(Length), c.val(Decimals));
+    ensure!(
+        len.is_empty() || len.parse::<u32>().is_ok_and(|n| n > 0),
+        "Length must be a positive integer"
+    );
+    if temporal(ty) {
+        ensure!(
+            len.is_empty() && (scale.is_empty() || scale.parse::<u8>().is_ok_and(|n| n <= 6)),
+            "Fractional seconds precision must be between 0 and 6"
+        );
+    } else if !scale.is_empty() {
+        ensure!(
+            !len.is_empty(),
+            "Enter the precision in Length before setting Decimals"
+        );
+        if pg && matches!(ty, "NUMERIC" | "DECIMAL") {
+            ensure!(
+                scale
+                    .parse::<i32>()
+                    .is_ok_and(|n| (-1000..=1000).contains(&n)),
+                "Invalid numeric scale"
+            );
+        } else {
+            ensure!(scale.parse::<u32>().is_ok(), "Invalid scale");
+        }
+    }
+    Ok(())
+}
 pub(super) fn type_sql(c: &Record) -> String {
     let mut ty = c.val(Type).to_owned();
+    if temporal(&ty) && !c.val(Decimals).is_empty() {
+        return format!("{ty}({})", c.val(Decimals));
+    }
     if !c.val(Length).is_empty() {
         ty.push('(');
         ty.push_str(c.val(Length));
@@ -433,12 +521,6 @@ fn column(c: &Record, pg: bool) -> Result<String> {
         !c.val(Name).is_empty() && !c.val(Type).is_empty(),
         "Enter a column name and type"
     );
-    for k in [Length, Decimals] {
-        ensure!(
-            c.val(k).is_empty() || c.val(k).parse::<u32>().is_ok(),
-            "Invalid length or scale"
-        );
-    }
     let mut sql = format!("{} {}", ident(c.val(Name)), type_sql(c));
     if !pg && !matches!(c.val(Collation), "" | "BINARY") {
         sql += &format!(" COLLATE {}", ident(c.val(Collation)));
@@ -511,6 +593,9 @@ pub fn preview(m: &Model, base: &Model, changes: bool) -> Result<String> {
         !m.name.is_empty() && !m.rows[COL].is_empty(),
         "Enter a table name and add columns"
     );
+    for c in &m.rows[COL] {
+        validate_modifiers(c, pg)?;
+    }
     let table = ident(&m.name);
     let mut sql = vec![];
     let mut alter = vec![];
@@ -726,4 +811,88 @@ pub fn preview(m: &Model, base: &Model, changes: bool) -> Result<String> {
         .map(|s| format!("{s};"))
         .collect::<Vec<_>>()
         .join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        COL, Model, Postgres, Record, preview, read_builtin, type_sql, validate_modifiers,
+    };
+    use crate::schema::Prop::{Decimals, Length, Type};
+
+    #[test]
+    fn pg_catalog_types_round_trip() {
+        for (decl, ty, len, decimals, sql) in [
+            (
+                "character varying(512)",
+                "VARCHAR",
+                "512",
+                "",
+                "VARCHAR(512)",
+            ),
+            ("character varying", "VARCHAR", "", "", "VARCHAR"),
+            ("character(12)", "CHAR", "12", "", "CHAR(12)"),
+            ("numeric(3,1)", "NUMERIC", "3", "1", "NUMERIC(3,1)"),
+            ("numeric(5,-2)", "NUMERIC", "5", "-2", "NUMERIC(5,-2)"),
+            (
+                "timestamp(0) with time zone",
+                "TIMESTAMPTZ",
+                "",
+                "0",
+                "TIMESTAMPTZ(0)",
+            ),
+            (
+                "timestamp(3) with time zone",
+                "TIMESTAMPTZ",
+                "",
+                "3",
+                "TIMESTAMPTZ(3)",
+            ),
+            (
+                "timestamp with time zone",
+                "TIMESTAMPTZ",
+                "",
+                "",
+                "TIMESTAMPTZ",
+            ),
+            (
+                "timestamp(6) without time zone",
+                "TIMESTAMP",
+                "",
+                "6",
+                "TIMESTAMP(6)",
+            ),
+            ("time(2) with time zone", "TIMETZ", "", "2", "TIMETZ(2)"),
+            ("time without time zone", "TIME", "", "", "TIME"),
+            (
+                "double precision",
+                "DOUBLE PRECISION",
+                "",
+                "",
+                "DOUBLE PRECISION",
+            ),
+        ] {
+            let mut c = Record::new(COL, "field");
+            read_builtin(&mut c, decl, true);
+            assert_eq!(
+                (c.val(Type), c.val(Length), c.val(Decimals)),
+                (ty, len, decimals)
+            );
+            assert_eq!(type_sql(&c), sql);
+            validate_modifiers(&c, true).unwrap();
+        }
+    }
+    #[test]
+    fn pg_rejects_invalid_modifiers_in_create_and_alter() {
+        let mut m = Model::blank();
+        m.name = "typed".into();
+        m.dialect = Some(Postgres);
+        m.rows[COL][1].put(Type, "TIMESTAMPTZ");
+        let mut draft = m.clone();
+        for value in ["7", "-1", "1.2", "2,1"] {
+            draft.rows[COL][1].put(Decimals, value);
+            assert!(preview(&draft, &m, false).is_err());
+            assert!(preview(&draft, &m, true).is_err());
+        }
+    }
 }

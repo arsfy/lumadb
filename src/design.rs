@@ -255,6 +255,11 @@ impl Designer {
                 "DATE",
                 "TIMESTAMP",
                 "TIMESTAMPTZ",
+                "TIME",
+                "TIMETZ",
+                "INTERVAL",
+                "BIT",
+                "VARBIT",
                 "BIGINT",
                 "SMALLINT",
                 "DOUBLE PRECISION",
@@ -274,6 +279,7 @@ impl Designer {
                 "BOOLEAN",
                 "DATE",
                 "DATETIME",
+                "TIME",
                 "TIMESTAMP",
                 "BIGINT",
                 "SMALLINT",
@@ -375,13 +381,32 @@ impl Workspace {
         let Some(table) = self.tab().table.clone() else {
             return;
         };
-        let Some(db) = self.session().and_then(|s| s.db.as_ref()) else {
+        if let Some(model) = self.tab().data.model.as_deref().filter(|m| m.name == table) {
+            self.tab_mut().designer = Some(Designer::new(model.clone(), cx));
             return;
-        };
-        match db.model(&table) {
-            Ok(m) => self.tab_mut().designer = Some(Designer::new(m, cx)),
-            Err(e) => self.tab_mut().error = e.to_string(),
         }
+        let id = self.tab().id;
+        let target = self.tab().target.clone();
+        self.tab_mut().error.clear();
+        self.read_session(
+            target.clone(),
+            cx,
+            move |db| db.model(&table),
+            move |s, result, cx| {
+                if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == id && t.target == target) {
+                    match result {
+                        Ok(model) => {
+                            tab.data.model = Some(Arc::new(model.clone()));
+                            tab.designer = Some(Designer::new(model, cx));
+                        }
+                        Err(e) => tab.error = e.to_string(),
+                    }
+                }
+                if s.tab().id != id || !s.tab().structure {
+                    s.load_active(cx);
+                }
+            },
+        );
     }
     pub(super) fn drag_design(&mut self, pos: Point<Pixels>) {
         let Some(d) = self.tabs[self.active].designer.as_mut() else {
@@ -478,7 +503,12 @@ impl Workspace {
                 }
             }
             Reset => d.widths.retain(|(s, _), _| *s != section),
-            Reload if !d.dirty(cx) => return,
+            Reload if writable && !d.dirty(cx) && !d.creating() => {
+                self.tab_mut().data.model = None;
+                self.tab_mut().stale = true;
+                self.load_design(cx);
+                return;
+            }
             Discard => {
                 let changes = d.changes_only;
                 d = Designer::new(d.base, cx);
@@ -573,6 +603,7 @@ impl Workspace {
             }
             Set(i, k, v) => {
                 let e = &d.rows[section][i];
+                let changing_type = k == Type && value(e, Type, cx) != v;
                 set(e, k, &v, cx);
                 if k == References {
                     set(
@@ -596,7 +627,7 @@ impl Workspace {
                     set(e, Mode, "None", cx);
                     set(e, Expression, "", cx);
                 }
-                if k == Type {
+                if changing_type {
                     if d.base.dialect == Some(server::Dialect::MySql) {
                         set(e, Collation, "BINARY", cx);
                     }
@@ -1120,6 +1151,23 @@ impl Workspace {
                                     _ => Comment,
                                 };
                                 let enabled = match prop {
+                                    Length if m.dialect == Some(server::Dialect::Postgres) => {
+                                        matches!(
+                                            value(r, Type, cx),
+                                            "DECIMAL"
+                                                | "NUMERIC"
+                                                | "VARCHAR"
+                                                | "CHAR"
+                                                | "BIT"
+                                                | "VARBIT"
+                                        )
+                                    }
+                                    Decimals
+                                        if m.dialect.is_some()
+                                            && server::temporal(value(r, Type, cx)) =>
+                                    {
+                                        true
+                                    }
                                     Length => matches!(
                                         value(r, Type, cx),
                                         "DECIMAL"

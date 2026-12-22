@@ -21,6 +21,10 @@ pub struct Field {
     line_height: f32,
     reveal: bool,
     selecting: bool,
+    drag_position: Option<Point<Pixels>>,
+    // A masked field paints one ASCII marker per grapheme. Map hit tests
+    // back to source byte offsets, not byte offsets in the mask.
+    mask_offsets: Vec<usize>,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
 }
@@ -44,6 +48,8 @@ impl Field {
             line_height: 25.2,
             reveal: false,
             selecting: false,
+            drag_position: None,
+            mask_offsets: vec![],
             undo: vec![],
             redo: vec![],
         })
@@ -70,6 +76,7 @@ impl Field {
         self.focus.focus(w, cx);
     }
     pub fn set(&mut self, s: String, cx: &mut Context<Self>) {
+        self.end_drag();
         self.value = s;
         self.cursor = 0;
         self.anchor = 0;
@@ -98,6 +105,19 @@ impl Field {
     fn leading(&self) -> Pixels {
         px(if self.sql { self.line_height } else { 20. })
     }
+    fn display_index(&self, byte: usize) -> usize {
+        if self.mask_offsets.is_empty() {
+            byte
+        } else {
+            self.mask_offsets
+                .partition_point(|n| *n <= byte)
+                .saturating_sub(1)
+        }
+    }
+    fn end_drag(&mut self) {
+        self.selecting = false;
+        self.drag_position = None;
+    }
     fn index(&self, p: Point<Pixels>) -> usize {
         self.layout
             .iter()
@@ -105,9 +125,11 @@ impl Field {
             .find(|(_, o, _)| p.y >= o.y)
             .or(self.layout.first())
             .map_or(0, |(n, o, l)| {
-                self.value.floor_char_boundary(
-                    (*n + l.closest_index_for_x(p.x - o.x)).min(self.value.len()),
-                )
+                let index = *n + l.closest_index_for_x(p.x - o.x);
+                self.mask_offsets
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| self.value.floor_char_boundary(index.min(self.value.len())))
             })
     }
     fn edit(
@@ -259,6 +281,30 @@ impl Field {
     fn paint(&mut self, b: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
         w.handle_input(&self.focus, ElementInputHandler::new(b, cx.entity()), cx);
         let focus = self.focus.is_focused(w);
+        if !focus {
+            self.end_drag();
+        }
+        if self.selecting {
+            // Div::on_mouse_move only fires inside its hitbox. Capture moves for
+            // this selection even when the pointer crosses into another field.
+            let field = cx.weak_entity();
+            w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let _ = field.update(cx, |s, cx| {
+                    if !s.selecting {
+                        return;
+                    }
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        s.drag_position = Some(e.position);
+                    } else {
+                        s.end_drag();
+                    }
+                    cx.notify();
+                });
+            });
+        }
         let style = w.text_style();
         let dark = style.color.l > 0.55;
         let height = f32::from(w.viewport_size().height);
@@ -282,6 +328,28 @@ impl Field {
         } else {
             (b.size.height - lead) / 2.
         };
+        let clip = Bounds::new(
+            point(b.left() + gutter, b.top()),
+            size((b.size.width - gutter).max(px(0.)), b.size.height),
+        )
+        .intersect(&w.content_mask().bounds);
+        let old_scroll = self.scroll;
+        let drag = self
+            .drag_position
+            .filter(|_| clip.size.width > px(0.) && clip.size.height > px(0.));
+        if let Some(pos) = drag {
+            self.reveal = false;
+            self.scroll.x += drag_step(pos.x, clip.left(), clip.right());
+            if self.multiline {
+                self.scroll.y += drag_step(pos.y, clip.top(), clip.bottom());
+            }
+        }
+        self.mask_offsets.clear();
+        if self.masked && !self.value.is_empty() {
+            self.mask_offsets
+                .extend(self.value.grapheme_indices(true).map(|(i, _)| i));
+            self.mask_offsets.push(self.value.len());
+        }
         let starts: Vec<_> = std::iter::once(0)
             .chain(self.value.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
@@ -319,7 +387,7 @@ impl Field {
             let text = if self.value.is_empty() {
                 &self.hint
             } else if self.masked {
-                mask = "*".repeat(s.len());
+                mask = "*".repeat(self.display_index(end) - self.display_index(start));
                 &mask
             } else {
                 s
@@ -341,9 +409,12 @@ impl Field {
             let line =
                 w.text_system()
                     .shape_line(text.to_string().into(), px(self.size), &runs, None);
-            max_width = max_width.max(line.width);
+            if !self.value.is_empty() {
+                max_width = max_width.max(line.width);
+            }
             if self.reveal && i == line_idx {
-                let x = line.x_for_index(self.cursor - start);
+                let x =
+                    line.x_for_index(self.display_index(self.cursor) - self.display_index(start));
                 self.scroll.x = self
                     .scroll
                     .x
@@ -387,18 +458,33 @@ impl Field {
             px(0.),
             (max_width + gutter + px(6.) - b.size.width).max(px(0.)),
         );
-        let selection = self.range();
-        let clip = Bounds::new(
-            point(b.left() + gutter, b.top()),
-            size((b.size.width - gutter).max(px(0.)), b.size.height),
-        );
+        for (_, origin, _) in &mut self.layout {
+            origin.x -= self.scroll.x;
+        }
+        if let Some(pos) = drag {
+            // Recompute the endpoint using this frame's scrolled text layout.
+            let p = point(
+                pos.x.clamp(clip.left(), clip.right()),
+                pos.y.clamp(clip.top(), clip.bottom()),
+            );
+            let next = self.index(p);
+            if next != self.cursor {
+                self.cursor = next;
+                w.notify_text_selection_changed(&self.focus);
+            }
+            if self.scroll != old_scroll {
+                w.request_animation_frame();
+            }
+        }
+        let range = self.range();
+        let selection = self.display_index(range.start)..self.display_index(range.end);
         w.with_content_mask(Some(ContentMask { bounds: clip }), |w| {
-            for (n, origin, l) in &mut self.layout {
-                origin.x -= self.scroll.x;
-                let end = *n + l.text.len();
-                if focus && selection.start <= end && selection.end >= *n {
-                    let x = origin.x + l.x_for_index(selection.start.clamp(*n, end) - *n);
-                    let right = origin.x + l.x_for_index(selection.end.clamp(*n, end) - *n);
+            for (n, origin, l) in &self.layout {
+                let start = self.display_index(*n);
+                let end = start + l.text.len();
+                if focus && selection.start <= end && selection.end >= start {
+                    let x = origin.x + l.x_for_index(selection.start.clamp(start, end) - start);
+                    let right = origin.x + l.x_for_index(selection.end.clamp(start, end) - start);
                     w.paint_quad(fill(
                         Bounds::new(
                             point(x, origin.y + px(1.)),
@@ -415,6 +501,16 @@ impl Field {
             }
         });
     }
+}
+
+// Faster when the pointer moves farther past the edge, capped so a
+// selection can still be adjusted precisely on long lines.
+fn drag_step(at: Pixels, lo: Pixels, hi: Pixels) -> Pixels {
+    let delta = f32::from(at - at.clamp(lo, hi));
+    if delta == 0. {
+        return px(0.);
+    }
+    px(delta.signum() * (delta.abs() * 0.28).clamp(2., 32.))
 }
 
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -596,6 +692,7 @@ impl Render for Field {
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
                     s.focus.focus(w, cx);
                     s.selecting = true;
+                    s.drag_position = None;
                     s.cursor = s.index(e.position);
                     if !e.modifiers.shift {
                         s.anchor = s.cursor
@@ -617,19 +714,23 @@ impl Render for Field {
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                if s.selecting && e.dragging() {
-                    s.cursor = s.index(e.position);
-                    cx.notify()
-                }
-            }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, _, _, _| s.selecting = false),
+                cx.listener(|s, _, _, cx| {
+                    if s.selecting {
+                        s.end_drag();
+                        cx.notify();
+                    }
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|s, _, _, _| s.selecting = false),
+                cx.listener(|s, _, _, cx| {
+                    if s.selecting {
+                        s.end_drag();
+                        cx.notify();
+                    }
+                }),
             )
             .when(self.multiline, |d| {
                 d.on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
@@ -713,7 +814,10 @@ impl EntityInputHandler for Field {
         let pos = self.byte(r.start);
         let (n, p, l) = self.layout.iter().rev().find(|(n, _, _)| *n <= pos)?;
         Some(Bounds::new(
-            point(p.x + l.x_for_index(pos - *n), p.y),
+            point(
+                p.x + l.x_for_index(self.display_index(pos) - self.display_index(*n)),
+                p.y,
+            ),
             size(px(1.), self.leading()),
         ))
     }
@@ -724,5 +828,168 @@ impl EntityInputHandler for Field {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         Some(self.units(self.index(p)))
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::Field;
+    use gpui::{
+        App, Context, Entity, Modifiers, MouseButton::Left, Pixels, Point, TestAppContext,
+        VisualTestContext, Window, div, point, prelude::*, px,
+    };
+    struct Host(Entity<Field>);
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().p(px(100.)).child(
+                div()
+                    .debug_selector(|| "viewport".into())
+                    .w(px(194.))
+                    .h(px(86.))
+                    .child(self.0.clone()),
+            )
+        }
+    }
+    fn field<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+        sql: bool,
+        mask: bool,
+    ) -> (Entity<Field>, &'a mut VisualTestContext) {
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let f = Field::new(cx, text, "", sql);
+            f.update(cx, |s, _| s.masked = mask);
+            Host(f)
+        });
+        let input = cx.update(|_, cx| host.read(cx).0.clone());
+        (input, cx)
+    }
+    fn frames(cx: &mut VisualTestContext, n: usize) {
+        for _ in 0..n {
+            cx.update(|w, cx| w.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+    }
+    fn state(f: &Entity<Field>, cx: &mut VisualTestContext) -> (Point<Pixels>, usize, usize) {
+        cx.update(|_, cx: &mut App| {
+            let s = f.read(cx);
+            (s.scroll, s.anchor, s.cursor)
+        })
+    }
+    #[gpui::test]
+    fn drag_outside_keeps_scrolling_then_reverses(cx: &mut TestAppContext) {
+        let text = "0123456789".repeat(40);
+        let (f, cx) = field(cx, &text, false, false);
+        let b = cx.debug_bounds("viewport").unwrap();
+        let y = b.center().y;
+        let right = point(b.right() + px(60.), y);
+        let left = point(b.left() - px(60.), y);
+        cx.simulate_mouse_down(b.center(), Left, Modifiers::default());
+        let (_, anchor, _) = state(&f, cx);
+        assert!(anchor > 0);
+        cx.simulate_mouse_move(right, Some(Left), Modifiers::default());
+        let (initial, _, i) = state(&f, cx);
+        assert!(initial.x > px(0.) && i > anchor, "{initial:?} {i}");
+        frames(cx, 5);
+        let (next, a, j) = state(&f, cx);
+        assert_eq!(a, anchor);
+        assert!(next.x > initial.x && j > i, "{initial:?} {next:?}");
+        cx.simulate_mouse_move(b.center(), Some(Left), Modifiers::default());
+        let still = state(&f, cx);
+        frames(cx, 3);
+        assert_eq!(state(&f, cx), still);
+        cx.simulate_mouse_move(left, Some(Left), Modifiers::default());
+        frames(cx, 16);
+        assert_eq!(state(&f, cx), (Point::default(), anchor, 0));
+        cx.simulate_mouse_up(left, Left, Modifiers::default());
+        cx.simulate_mouse_move(right, Some(Left), Modifiers::default());
+        frames(cx, 3);
+        assert_eq!(state(&f, cx), (Point::default(), anchor, 0));
+    }
+    #[gpui::test]
+    fn drag_stops_at_text_end_and_ignores_placeholder_width(cx: &mut TestAppContext) {
+        let text = "abcdefghij".repeat(5);
+        let (f, cx) = field(cx, &text, false, false);
+        let b = cx.debug_bounds("viewport").unwrap();
+        let end = point(b.right() + px(120.), b.center().y);
+        let start = point(b.left() + px(1.), b.center().y);
+        cx.simulate_mouse_down(start, Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(Left), Modifiers::default());
+        frames(cx, 20);
+        let at_end = state(&f, cx);
+        assert_eq!((at_end.1, at_end.2), (0, text.len()));
+        assert!(at_end.0.x > px(0.));
+        frames(cx, 5);
+        assert_eq!(state(&f, cx), at_end);
+        cx.simulate_mouse_up(end, Left, Modifiers::default());
+        cx.update(|_, cx| {
+            f.update(cx, |s, cx| {
+                s.hint = "A long placeholder ".repeat(12);
+                s.set(String::new(), cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_down(start, Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(Left), Modifiers::default());
+        frames(cx, 3);
+        assert_eq!(state(&f, cx), (Point::default(), 0, 0));
+        cx.simulate_mouse_up(end, Left, Modifiers::default());
+    }
+    #[gpui::test]
+    fn release_outside_stops_midway(cx: &mut TestAppContext) {
+        let (f, cx) = field(cx, &"行文字".repeat(120), false, false);
+        let b = cx.debug_bounds("viewport").unwrap();
+        let p = point(b.right() + px(25.), b.center().y);
+        cx.simulate_mouse_down(b.center(), Left, Modifiers::default());
+        cx.simulate_mouse_move(p, Some(Left), Modifiers::default());
+        cx.simulate_mouse_up(p, Left, Modifiers::default());
+        let before = state(&f, cx);
+        assert!(before.0.x > px(0.));
+        frames(cx, 10);
+        assert_eq!(state(&f, cx), before);
+        cx.update(|_, cx| assert!(!f.read(cx).selection().is_empty()));
+    }
+    #[gpui::test]
+    fn sql_drag_scrolls_both_axes_and_keeps_anchor(cx: &mut TestAppContext) {
+        let text = (0..40)
+            .map(|_| "SELECT 'abcdefghijklmnopqrstuvwxyz0123456789';")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (f, cx) = field(cx, &text, true, false);
+        let b = cx.debug_bounds("viewport").unwrap();
+        cx.simulate_mouse_down(b.center(), Left, Modifiers::default());
+        let (_, anchor, _) = state(&f, cx);
+        let end = point(b.right() + px(45.), b.bottom() + px(55.));
+        cx.simulate_mouse_move(end, Some(Left), Modifiers::default());
+        frames(cx, 6);
+        let (scroll, a, cursor) = state(&f, cx);
+        assert_eq!(anchor, a);
+        assert!(scroll.y > px(0.) && scroll.x > px(0.));
+        assert!(text[..cursor].lines().count() > 3);
+        let start = point(b.left() - px(22.), b.top() - px(58.));
+        cx.simulate_mouse_move(start, Some(Left), Modifiers::default());
+        frames(cx, 18);
+        cx.simulate_mouse_up(start, Left, Modifiers::default());
+        assert_eq!(state(&f, cx), (Point::default(), anchor, 0));
+    }
+    #[gpui::test]
+    fn masked_unicode_and_keyboard_reveal(cx: &mut TestAppContext) {
+        let text = "测👩‍💻e\u{301}".repeat(35);
+        let (f, cx) = field(cx, &text, false, true);
+        let b = cx.debug_bounds("viewport").unwrap();
+        let x = cx.update(|_, cx| {
+            let s = f.read(cx);
+            let (_, origin, line) = &s.layout[0];
+            assert_eq!(line.text.len(), 105);
+            origin.x + line.x_for_index(2)
+        });
+        cx.simulate_click(point(x, b.center().y), Modifiers::default());
+        assert_eq!(state(&f, cx).2, "测👩‍💻".len());
+        cx.simulate_keystrokes("shift-end");
+        let (scroll, _, index) = state(&f, cx);
+        assert_eq!(index, text.len());
+        assert!(scroll.x > px(0.));
+        cx.simulate_keystrokes("home");
+        assert_eq!(state(&f, cx), (Point::default(), 0, 0));
     }
 }

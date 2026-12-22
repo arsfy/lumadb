@@ -49,7 +49,16 @@ fn projection(sql: &str) -> Option<(String, Vec<String>)> {
     Some((unquote(&c[2]), fields))
 }
 impl Server {
-    pub fn execute(&self, sql: &str, mut page: Page, cancel: Arc<AtomicBool>) -> Result<Output> {
+    pub fn execute(&self, sql: &str, page: Page, cancel: Arc<AtomicBool>) -> Result<Output> {
+        self.execute_page(sql, page, cancel, None)
+    }
+    pub fn execute_page(
+        &self,
+        sql: &str,
+        mut page: Page,
+        cancel: Arc<AtomicBool>,
+        cached: Option<Arc<Model>>,
+    ) -> Result<Output> {
         let start = Instant::now();
         let base = db::statement_start(sql).trim_end_matches(';').trim_end();
         ensure!(!base.is_empty(), "Enter SQL to run");
@@ -59,34 +68,43 @@ impl Server {
         let mut total = None;
         page.size = page.size.max(1);
         // Page simple reads on the server. Do not replay a batch or a writable CTE.
-        if direct.is_some() {
+        let mut model = None;
+        let mut described = None;
+        if let Some((table, fields)) = &direct {
             self.verify_context()?;
-            let mut outer = format!("FROM ({base}\n) AS luma_result");
-            if !page.filter.is_empty() {
-                let cols = self.describe(base)?;
-                let mut conditions = vec![];
-                for (i, col) in cols.iter().enumerate() {
-                    if page.field.is_some_and(|f| f != i) {
-                        continue;
-                    }
-                    let cast = if self.dialect == MySql {
-                        "CHAR"
+            let table_view = base == db::select(table).trim_end_matches(';');
+            model = cached
+                .filter(|m| m.name == *table && m.dialect == Some(self.dialect))
+                .or_else(|| {
+                    // Editor projections need columns and primary keys, not designer sections.
+                    let fresh = if table_view {
+                        self.model(table)
                     } else {
-                        "TEXT"
+                        self.column_model(table)
                     };
-                    let val = format!(
-                        "lower(coalesce(cast({} as {cast}),'NULL'))",
-                        ident(&col.name)
-                    );
-                    let needle = literal(&page.filter);
-                    conditions.push(if self.dialect == MySql {
-                        format!("LOCATE(lower({needle}),{val})>0")
+                    fresh.ok().map(Arc::new)
+                });
+            let mut outer = format!("FROM ({base}\n) AS luma_result");
+            if !page.filters.is_empty() {
+                // A wildcard already has ordered column names from the catalog.
+                // Reuse them for both the predicate and the empty-result header.
+                let cols = described.insert(
+                    if fields == &["*"]
+                        && let Some(m) = &model
+                    {
+                        m.rows[COL]
+                            .iter()
+                            .map(|c| Column {
+                                name: c.val(Name).into(),
+                                ..Default::default()
+                            })
+                            .collect()
                     } else {
-                        format!("strpos({val},lower({needle}))>0")
-                    });
-                }
-                ensure!(!conditions.is_empty(), "No matching columns");
-                outer.push_str(&format!(" WHERE {}", conditions.join(" OR ")));
+                        self.describe(base)?
+                    },
+                );
+                let expressions = cols.iter().map(|col| ident(&col.name)).collect::<Vec<_>>();
+                outer.push_str(&page.where_sql(&expressions, Some(self.dialect))?);
             }
             let n: usize = self
                 .run(&format!("SELECT count(*) {outer}"), &cancel)?
@@ -94,21 +112,32 @@ impl Server {
                 .parse()?;
             total = Some(n);
             page.index = page.index.min(n.saturating_sub(1) / page.size);
-            if let Some((i, desc)) = page.sort {
-                outer.push_str(&format!(
-                    " ORDER BY {} {}",
-                    i + 1,
-                    if desc { "DESC" } else { "ASC" }
-                ));
+            let mut order = page.order_terms();
+            // Give generated table pages a stable order, including ties in a user sort.
+            // Never append keys to arbitrary editor SQL with its own ordering.
+            if table_view && let Some(m) = &model {
+                for key in m.keys() {
+                    if !page
+                        .sort
+                        .iter()
+                        .any(|(i, _)| m.rows[COL].get(*i).is_some_and(|c| c.val(Name) == key))
+                    {
+                        order.push(ident(key));
+                    }
+                }
             }
             static LIMITED: LazyLock<Regex> =
                 LazyLock::new(|| Regex::new(r"(?i)\b(limit|offset|fetch)\b").unwrap());
-            let plain = page.filter.is_empty() && page.sort.is_none() && !LIMITED.is_match(base);
-            let query = if plain {
+            let plain = page.filters.is_empty() && page.sort.is_empty() && !LIMITED.is_match(base);
+            let mut query: String = if plain {
                 base.into()
             } else {
                 format!("SELECT * {outer}")
             };
+            if !order.is_empty() {
+                query.push_str(" ORDER BY ");
+                query.push_str(&order.join(", "));
+            }
             executed = format!(
                 "{query}\nLIMIT {} OFFSET {};",
                 page.size,
@@ -120,24 +149,7 @@ impl Server {
         let mut data = result?;
         if data.cols.is_empty() && matches!(head.as_str(), "SELECT" | "WITH") && !base.contains(';')
         {
-            data.cols = self.describe(base).unwrap_or_default();
-        }
-        if self.dialect == Postgres {
-            for (i, oid) in data
-                .pg_types
-                .iter()
-                .enumerate()
-                .filter(|(_, oid)| **oid >= 16384)
-            {
-                let labels = self
-                    .raw(&format!(
-                        "SELECT enumlabel FROM pg_enum WHERE enumtypid={oid} ORDER BY enumsortorder"
-                    ))?
-                    .names();
-                if !labels.is_empty() {
-                    data.cols[i].enum_values = labels;
-                }
-            }
+            data.cols = described.unwrap_or_else(|| self.describe(base).unwrap_or_default());
         }
         let mut out = Output {
             cols: data.cols,
@@ -146,17 +158,41 @@ impl Server {
             explain: head == "EXPLAIN",
             ..Default::default()
         };
-        if let Some((table, fields)) = direct {
+        if let Some((_, fields)) = direct {
             out.source = sql.to_string();
             out.page = page;
             out.total = total.unwrap_or(out.rows.len());
-            if let Ok(model) = self.model(&table) {
+            // A concurrent schema change can reorder SELECT * without changing its width.
+            if let Some(model) = model
+                && (fields != ["*"]
+                    || model.rows[COL]
+                        .iter()
+                        .map(|c| c.val(Name))
+                        .eq(out.cols.iter().map(|c| c.name.as_str())))
+            {
                 self.attach_fields(&mut out, &model, fields);
+                out.model = Some(model);
             }
         } else {
             out.total = out.rows.len();
             if !out.cols.is_empty() {
                 out.refine(page);
+            }
+        }
+        if self.dialect == Postgres && out.model.is_none() {
+            let mut types = HashMap::new();
+            for col in out.cols.iter_mut().filter(|c| c.pg_oid >= 16384) {
+                let oid = col.pg_oid;
+                if let std::collections::hash_map::Entry::Vacant(e) = types.entry(oid) {
+                    let data = self.raw(&format!("SELECT format_type({oid},NULL), json_agg(enumlabel ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid={oid}"))?;
+                    let labels: Vec<String> = data.rows[0][1]
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()?
+                        .unwrap_or_default();
+                    e.insert((data.first()?.to_owned(), labels));
+                }
+                (col.ty, col.enum_values) = types[&oid].clone();
             }
         }
         out.info = if out.cols.is_empty() {

@@ -183,7 +183,7 @@ fn grid_tools_keep_menu_position_and_skip_hidden_fields(cx: &mut TestAppContext)
     click(cx, "sort-1");
     cx.update(|_, cx| {
         let tab = view.read(cx).tab();
-        assert_eq!(tab.data.page.sort, Some((0, true)));
+        assert_eq!(tab.data.page.sort, [(0, true)]);
         assert_eq!(tab.data.visible(0, 0), "10086");
         assert!(tab.selected.is_none());
     });
@@ -209,7 +209,7 @@ fn clearing_an_inflight_filter_does_not_leave_hidden_results(cx: &mut TestAppCon
     cx.update(|_, cx| {
         let t = view.read(cx).tab();
         assert!(t.filter.is_none());
-        assert!(t.data.page.filter.is_empty());
+        assert!(t.data.page.filters.is_empty());
         assert_eq!(t.data.total, 2256);
     });
 }
@@ -339,7 +339,14 @@ fn connections_and_preferences(cx: &mut TestAppContext) {
         cx,
         Panel(crate::dialogs::Cmd::Set(3, ":memory:".into())),
     );
+    let original = cx.update(|_, cx| view.read(cx).tabs.len());
     perform(&view, cx, Submit);
+    let target = cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tabs.len(), original);
+        s.idle.target.clone()
+    });
+    perform(&view, cx, TargetQuery(target, String::new(), String::new()));
     cx.update(|_, cx| {
         let s = view.read(cx);
         assert_eq!(s.profile().kind, "SQLite");
@@ -626,8 +633,8 @@ fn saving_a_row_opens_the_log_and_preserves_the_page(cx: &mut TestAppContext) {
         let t = s.tab();
         assert!(t.log && !t.log_expanded);
         assert_eq!(t.selected, Some((2, 4)));
-        assert_eq!(t.data.page.filter, "paid");
-        assert_eq!(t.data.page.sort, Some((0, false)));
+        assert_eq!(t.data.page.filters[0].value, "paid");
+        assert_eq!(t.data.page.sort, [(0, false)]);
         assert_eq!(t.data.page.index, 1);
         assert!(t.hidden.contains(&5));
         let h = &s.session().unwrap().history;
@@ -1480,7 +1487,7 @@ fn result_context_copies_raw_rows_and_filters_by_display(cx: &mut TestAppContext
     menu_click(cx, "menu-Filter by Value");
     cx.update(|_, cx| {
         let t = view.read(cx).tab();
-        assert_eq!(t.data.page.filter, "12.5");
+        assert_eq!(t.data.page.filters[0].value, "12.5");
         assert_eq!(t.data.total, 1);
     });
     perform(&view, cx, ClearFilter);
@@ -1489,7 +1496,7 @@ fn result_context_copies_raw_rows_and_filters_by_display(cx: &mut TestAppContext
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "3"));
     right_click(cx, "header-0");
     menu_click(cx, "menu-Refresh");
-    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.page.sort, Some((0, false))));
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.page.sort, [(0, false)]));
 }
 
 #[cfg(debug_assertions)]
@@ -1539,6 +1546,11 @@ fn local_filter_and_sort_never_replay_returning(cx: &mut TestAppContext) {
     for a in [RunAll, SortBy(Some((0, false))), FilterValue(0, "1".into())] {
         perform(&view, cx, a);
     }
+    cx.update(|_, cx| {
+        let out = &view.read(cx).tab().data;
+        assert_eq!(out.total, 0);
+    });
+    perform(&view, cx, SetOperator(crate::Op::Contains));
     cx.update(|_, cx| {
         let out = &view.read(cx).tab().data;
         assert_eq!(out.total, 1);
@@ -1792,4 +1804,206 @@ fn foreign_key_draft_waits_for_a_table_then_uses_its_primary_key(cx: &mut TestAp
             .unwrap()
             .contains(r#"REFERENCES "lookup" ("code")"#)
     );
+}
+
+#[gpui::test]
+fn opening_structure_defers_rows_and_preserves_drafts(cx: &mut TestAppContext) {
+    use crate::design::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let target = Target::new(0, "shop_db");
+    cx.update(|w, cx| {
+        view.update(cx, |s, cx| {
+            s.action(Table(target.clone(), "orders".into(), true), w, cx);
+            assert!(s.busy.is_some());
+            assert!(s.tab().data.rows.is_empty());
+        })
+    });
+    cx.run_until_parked();
+    let first = cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.tab().designer.is_some());
+        assert!(s.tab().data.source.is_empty());
+        assert!(s.session().unwrap().db.is_some());
+        s.tab().data.model.clone().unwrap()
+    });
+    perform(&view, cx, SchemaEdit(Cmd::Reload));
+    cx.update(|_, cx| {
+        let tab = view.read(cx).tab();
+        assert!(tab.designer.is_some());
+        assert!(!std::sync::Arc::ptr_eq(
+            &first,
+            tab.data.model.as_ref().unwrap()
+        ));
+        assert!(tab.data.rows.is_empty());
+    });
+    perform(&view, cx, Design(false));
+    let entries = cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(!s.tab().data.rows.is_empty());
+        s.session().unwrap().history.len()
+    });
+    for action in [
+        Page(0),
+        Design(true),
+        SchemaEdit(Cmd::Add),
+        Design(false),
+        Design(true),
+    ] {
+        perform(&view, cx, action);
+    }
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.session().unwrap().history.len(), entries);
+        assert!(s.tab().designer.as_ref().unwrap().dirty(cx));
+    });
+    perform(
+        &view,
+        cx,
+        Explore(crate::explorer::Cmd::Refresh(vec![target])),
+    );
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.tab().designer.as_ref().unwrap().dirty(cx));
+        assert!(s.tab().stale);
+    });
+}
+
+#[gpui::test]
+fn switching_during_structure_load_restores_session_and_loads_active_tab(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |s, cx| {
+            s.action(Table(s.tab().target.clone(), "orders".into(), true), w, cx);
+            s.action(Switch(2), w, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.busy.is_none());
+        assert!(s.session().unwrap().db.is_some());
+        assert!(s.tabs[1].designer.is_some());
+        assert!(s.tabs[1].data.rows.is_empty());
+        assert_eq!(s.tab().title, "customers");
+        assert!(!s.tab().data.rows.is_empty());
+    });
+}
+
+#[gpui::test]
+fn structure_error_does_not_retry_on_render(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(
+        &view,
+        cx,
+        Table(Target::new(0, "shop_db"), "no_such_table".into(), true),
+    );
+    for _ in 0..2 {
+        perform(&view, cx, Sidebar);
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            assert!(!s.tab().error.is_empty());
+            assert!(s.session().unwrap().db.is_some());
+            assert!(s.busy.is_none());
+        });
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn inspector_and_jump_controls_cross_pages(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, Limit(3));
+    right_click(cx, "cell-2-0");
+    menu_click(cx, "menu-Inspect Row");
+    bounds(cx, "row-inspector");
+    let click = |cx: &mut VisualTestContext, selector| {
+        let pos = bounds(cx, selector).center();
+        cx.simulate_click(pos, Modifiers::default());
+        cx.run_until_parked();
+    };
+    click(cx, "inspect-next");
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert_eq!(t.selected, Some((0, 0)));
+        assert_eq!(t.data.page.index, 1);
+    });
+    click(cx, "inspect-copy-0");
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            view.read(cx).tab().data.visible(0, 0)
+        );
+    });
+    click(cx, "inspect-prev");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().selected, Some((2, 0))));
+    cx.simulate_keystrokes("ctrl-g");
+    cx.run_until_parked();
+    bounds(cx, "row-jump-input");
+    cx.simulate_keystrokes("0 enter");
+    cx.run_until_parked();
+    bounds(cx, "row-jump-input");
+    cx.simulate_keystrokes("ctrl-a 1 1 enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert_eq!(t.data.page.index, 3);
+        assert_eq!(t.selected, Some((1, 0)));
+        assert_eq!(t.data.page.size, 3);
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("row-inspector").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn click_filters_and_shift_sort(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(
+        &view,
+        cx,
+        Open(
+            "".into(),
+            "SELECT 1 AS n, 'x' AS tag UNION ALL SELECT 10, 'z' UNION ALL SELECT 1, NULL".into(),
+        ),
+    );
+    perform(&view, cx, RunAll);
+    right_click(cx, "cell-0-0");
+    menu_click(cx, "menu-Filter by Value");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 2));
+    menu_click(cx, "filter-op");
+    menu_click(cx, "menu-label-Contains");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 3));
+    menu_click(cx, "filter-pin");
+    right_click(cx, "cell-2-1");
+    menu_click(cx, "menu-Filter by Value");
+    cx.update(|_, cx| {
+        let o = &view.read(cx).tab().data;
+        assert_eq!(o.total, 1);
+        assert_eq!(o.page.filters.len(), 2);
+        assert_eq!(o.page.filters[1].op, crate::Op::Null);
+    });
+    perform(&view, cx, ClearFilter);
+    menu_click(cx, "header-0");
+    let pos = bounds(cx, "header-1").center();
+    cx.simulate_click(
+        pos,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let o = &view.read(cx).tab().data;
+        assert_eq!(o.page.sort, [(0, false), (1, false)]);
+        assert_eq!(o.rows[0][1], None);
+        assert_eq!(o.visible(1, 1), "x");
+    });
 }

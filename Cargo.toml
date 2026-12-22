@@ -5,9 +5,13 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+getrandom = "0.3"
+zeroize = "1"
+tempfile = "3"
+libc = "0.2"
 csv = "1.4"
 regex = "1"
-rusqlite = { version = "0.32", features = ["bundled", "column_decltype", "hooks", "limits"] }
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher", "column_decltype", "hooks", "limits"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlformat = "0.2"
@@ -24,6 +28,15 @@ gpui = { git = "https://github.com/zed-industries/gpui", rev = "a923622dad256b17
 git = "https://github.com/zed-industries/gpui"
 rev = "a923622dad256b17ee2b95f64d7d847f510754cd"
 features = ["font-kit", "wayland", "x11"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
 
 [dev-dependencies]
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "a923622dad256b17ee2b95f64d7d847f510754cd", features = ["test-support"] }

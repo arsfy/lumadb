@@ -40,16 +40,30 @@ fn fit_column(out: &Output, i: usize, w: &Window) -> f32 {
     width.round().clamp(56., 700.)
 }
 
+pub enum NumberKind {
+    Row,
+    Size,
+}
 pub struct GridFilter {
     pub field: Option<usize>,
+    pub op: Op,
+    pub pinned: Vec<Predicate>,
     pub input: Input,
     pending: Option<Task<()>>,
+}
+impl GridFilter {
+    pub fn draft(&self, cx: &App) -> Option<Predicate> {
+        let value = self.input.read(cx).value.as_str();
+        (!self.op.needs_value() || !value.is_empty())
+            .then(|| Predicate::new(self.field, self.op, value))
+    }
 }
 impl Workspace {
     pub(super) fn open_filter(
         &mut self,
         field: Option<usize>,
-        value: Option<String>,
+        op: Op,
+        value: String,
         w: &mut Window,
         cx: &mut Cx,
     ) {
@@ -57,12 +71,7 @@ impl Workspace {
         if out.cols.is_empty() {
             return;
         }
-        let input = Field::new(
-            cx,
-            value.as_deref().unwrap_or(&out.page.filter),
-            "Search for a value…",
-            false,
-        );
+        let input = Field::new(cx, &value, "Search for a value…", false);
         let id = self.tab().id;
         cx.observe(&input, move |s, input, cx| {
             if let Some(filter) = s
@@ -86,12 +95,24 @@ impl Workspace {
             cx.notify();
         })
         .detach();
-        input.update(cx, |f, cx| {
-            f.select_all();
-            f.focus.focus(w, cx);
-        });
+        if op.needs_value() {
+            input.update(cx, |f, cx| {
+                f.select_all();
+                f.focus.focus(w, cx);
+            });
+        } else {
+            self.focus.focus(w, cx);
+        }
+        let pinned = self
+            .tab_mut()
+            .filter
+            .take()
+            .map(|f| f.pinned)
+            .unwrap_or_default();
         self.tab_mut().filter = Some(GridFilter {
             field,
+            pinned,
+            op,
             input,
             pending: None,
         });
@@ -102,17 +123,19 @@ impl Workspace {
             return;
         }
         let mut page = self.tab().data.page.clone();
-        let (value, field) = self
-            .tab()
-            .filter
-            .as_ref()
-            .map(|f| (f.input.read(cx).value.clone(), f.field))
-            .unwrap_or_default();
-        if value == page.filter && (value.is_empty() || page.field == field) {
+        let mut filters = vec![];
+        if let Some(f) = &self.tab().filter {
+            filters.clone_from(&f.pinned);
+            if let Some(current) = f.draft(cx)
+                && !filters.contains(&current)
+            {
+                filters.push(current);
+            }
+        }
+        if filters == page.filters {
             return;
         }
-        page.field = field;
-        page.filter = value;
+        page.filters = filters;
         page.index = 0;
         self.repage(page, cx);
     }
@@ -236,7 +259,7 @@ impl Workspace {
                                 "arrow-down-wide-narrow",
                                 "Sort",
                                 SortMenu,
-                                out.page.sort.is_some() || open == Some(MenuKind::Sort),
+                                !out.page.sort.is_empty() || open == Some(MenuKind::Sort),
                             )
                             .debug_selector(|| "sort-trigger".into()),
                         )
@@ -403,7 +426,18 @@ impl Workspace {
                     b.opacity(0.4)
                 });
             }
-            footer = footer.child(vline(p));
+            footer = footer.child(vline(p)).child(
+                button(
+                    "table-properties",
+                    if out.rows.is_empty() || self.edit.is_some() {
+                        Noop
+                    } else {
+                        InspectRow
+                    },
+                )
+                .debug_selector(|| "inspect-toggle".into())
+                .when(t.inspect, |b| b.bg(p.selected)),
+            );
         }
         footer = footer
             .child(button(
@@ -466,14 +500,25 @@ impl Workspace {
         footer
             .child(gap())
             .when(!out.source.is_empty() || out.local_rows.is_some(), |d| {
-                if let Some(input) = &self.limit_input {
+                if let Some((input, kind)) = &self.limit_input {
                     d.child(
                         row()
                             .flex_none()
                             .gap(px(3.))
+                            .child(if matches!(kind, NumberKind::Row) {
+                                "Row"
+                            } else {
+                                "Size"
+                            })
                             .child(
                                 field_box(p, input)
-                                    .debug_selector(|| "page-size-input".into())
+                                    .debug_selector(|| {
+                                        if matches!(kind, NumberKind::Row) {
+                                            "row-jump-input".into()
+                                        } else {
+                                            "page-size-input".into()
+                                        }
+                                    })
                                     .w(px(72.))
                                     .flex_none()
                                     .h(px(26.)),
@@ -496,9 +541,19 @@ impl Workspace {
                 if left { Page(page.index - 1) } else { Noop },
             ))
             .child(
-                div()
-                    .px(px(7.))
-                    .child(format!("{} / {}", page.index + 1, count)),
+                btn(
+                    p,
+                    "",
+                    &format!("{} / {}", page.index + 1, count),
+                    if total > 0 && self.busy.is_none() {
+                        GoToRow
+                    } else {
+                        Noop
+                    },
+                    cx,
+                )
+                .debug_selector(|| "go-to-row".into())
+                .px(px(7.)),
             )
             .child(button(
                 "chevron-right",
@@ -642,9 +697,16 @@ impl Workspace {
             if c.key {
                 name = name.child(icon("key-round", 12., rgb(0xf4af27)))
             }
-            if let Some((idx, desc)) = out.page.sort
-                && idx == i
-            {
+            if let Some(pos) = out.page.sort.iter().position(|(j, _)| *j == i) {
+                let desc = out.page.sort[pos].1;
+                if out.page.sort.len() > 1 {
+                    name = name.child(
+                        div()
+                            .text_color(p.blue)
+                            .text_size(px(10.))
+                            .child((pos + 1).to_string()),
+                    );
+                }
                 name = name.child(icon(
                     if desc { "arrow-down" } else { "arrow-up" },
                     13.,
@@ -719,7 +781,21 @@ impl Workspace {
                         ),
                 );
             header = header.child(menu::context(
-                hit(cell, Sort(i), cx),
+                cell.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        s.action(
+                            if e.modifiers.shift {
+                                ExtendSort(i)
+                            } else {
+                                Sort(i)
+                            },
+                            w,
+                            cx,
+                        );
+                    }),
+                ),
                 menu::TargetMenu::Column(i),
                 cx,
             ));
@@ -806,7 +882,7 @@ impl Workspace {
                                         .w_full()
                                         .justify_center()
                                         .text_color(p.dim)
-                                        .child(if out.page.filter.is_empty() {
+                                        .child(if out.page.filters.is_empty() {
                                             "No data"
                                         } else {
                                             "No matching rows"
@@ -1090,6 +1166,129 @@ impl Workspace {
         }
         line.into_any_element()
     }
+    fn inspector(&self, width: f32, cx: &Cx) -> Div {
+        let p = self.theme;
+        let t = self.tab();
+        let out = &t.data;
+        let (r, active) = t
+            .selected
+            .filter(|(r, _)| *r < out.rows.len())
+            .unwrap_or((0, 0));
+        let index = r + out.page.index * out.page.size;
+        let idle = self.busy.is_none();
+        let header = row()
+            .flex_none()
+            .h(px(38.))
+            .px(px(8.))
+            .bg(p.head)
+            .border_b_1()
+            .border_color(p.grid)
+            .child(btn(
+                p,
+                "",
+                &format!("Row {} / {}", index + 1, out.total),
+                GoToRow,
+                cx,
+            ))
+            .child(gap())
+            .child(
+                btn(
+                    p,
+                    "chevron-left",
+                    "",
+                    if idle && index > 0 {
+                        JumpRow(index - 1)
+                    } else {
+                        Noop
+                    },
+                    cx,
+                )
+                .debug_selector(|| "inspect-prev".into()),
+            )
+            .child(
+                btn(
+                    p,
+                    "chevron-right",
+                    "",
+                    if idle && index + 1 < out.total {
+                        JumpRow(index + 1)
+                    } else {
+                        Noop
+                    },
+                    cx,
+                )
+                .debug_selector(|| "inspect-next".into()),
+            )
+            .child(btn(p, "x", "", InspectRow, cx));
+        let mut fields = col()
+            .flex_1()
+            .id(("inspector-fields", t.id))
+            .overflow_y_scroll();
+        for (i, column) in out.cols.iter().enumerate() {
+            let raw = out.rows[r][i].as_deref();
+            let value = if raw == Some("") {
+                "Empty string".into()
+            } else {
+                out.visible(r, i)
+            };
+            let cell = col()
+                .flex_none()
+                .px(px(14.))
+                .py(px(8.))
+                .gap(px(4.))
+                .border_b_1()
+                .border_color(p.grid)
+                .when(i == active, |c| c.bg(p.selected))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .when(column.key, |d| d.child(icon("key-round", 12., p.blue)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(column.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(width * 0.42))
+                                .truncate()
+                                .text_color(p.dim)
+                                .child(column.ty.clone()),
+                        )
+                        .child(
+                            btn(p, "copy", "", CopyInspected(r, i), cx)
+                                .h(px(22.))
+                                .debug_selector(|| format!("inspect-copy-{i}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .whitespace_normal()
+                        .text_color(if raw.is_none_or(str::is_empty) {
+                            p.dim
+                        } else {
+                            p.ink
+                        })
+                        .child(value),
+                );
+            fields = fields.child(hit(cell, PickCell(r, i), cx));
+        }
+        col()
+            .debug_selector(|| "row-inspector".into())
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .bg(p.bg)
+            .border_l_1()
+            .border_color(p.line)
+            .child(header)
+            .child(fields)
+    }
+
     pub(super) fn grid(&self, width: f32, cx: &Cx) -> Div {
         let tab = self.tab();
         let out = &tab.data;
@@ -1101,6 +1300,39 @@ impl Workspace {
         if let Some(f) = &tab.filter
             && !tab.messages
         {
+            if !f.pinned.is_empty() {
+                let mut chips = row()
+                    .id("pinned-filters")
+                    .overflow_x_scroll()
+                    .flex_none()
+                    .h(px(36.))
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .pt(px(4.));
+                for (i, term) in f.pinned.iter().enumerate() {
+                    let name = term
+                        .field
+                        .and_then(|j| out.cols.get(j))
+                        .map_or("All columns", |c| c.name.as_str());
+                    let text = format!("{name} {} {}", term.op.label().to_lowercase(), term.value);
+                    chips = chips.child(hit(
+                        row()
+                            .flex_none()
+                            .rounded(px(5.))
+                            .h(px(24.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .text_color(p.blue)
+                            .bg(p.selected)
+                            .text_size(px(12.))
+                            .child(div().max_w(px(245.)).truncate().child(text))
+                            .child(icon("x", 12., p.blue)),
+                        UnpinFilter(i),
+                        cx,
+                    ));
+                }
+                root = root.child(chips);
+            }
             let label = f
                 .field
                 .and_then(|i| out.cols.get(i))
@@ -1123,7 +1355,35 @@ impl Workspace {
                             .border_color(p.line)
                             .child(icon("chevron-down", 13., p.dim)),
                     )
-                    .child(gap().h(px(28.)).child(f.input.clone()))
+                    .when(f.field.is_some(), |r| {
+                        r.child(
+                            btn(p, "", f.op.label(), OperatorMenu, cx)
+                                .debug_selector(|| "filter-op".into())
+                                .bg(p.input)
+                                .border_1()
+                                .border_color(p.line)
+                                .child(icon("chevron-down", 13., p.dim)),
+                        )
+                    })
+                    .child(
+                        gap()
+                            .h(px(28.))
+                            .when(f.op.needs_value(), |d| d.child(f.input.clone())),
+                    )
+                    .child(
+                        btn(
+                            p,
+                            "plus",
+                            if width > 580. { "AND" } else { "" },
+                            if f.draft(cx).is_some() {
+                                PinFilter
+                            } else {
+                                Noop
+                            },
+                            cx,
+                        )
+                        .debug_selector(|| "filter-pin".into()),
+                    )
                     .child(btn(p, "x", "", ClearFilter, cx)),
             );
         }
@@ -1161,7 +1421,24 @@ impl Workspace {
                     .child(ui::sql_code(p, sql, 12.)),
             );
         } else {
-            root = root.child(self.records(width, cx))
+            if tab.inspect && !out.rows.is_empty() && self.edit.is_none() {
+                let pane = if width < 600. {
+                    width
+                } else {
+                    (width * 0.35).clamp(285., 440.)
+                };
+                root = root.child(
+                    row()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .when(width > pane, |d| d.child(self.records(width - pane, cx)))
+                        .child(self.inspector(pane, cx)),
+                );
+            } else {
+                root = root.child(self.records(width, cx));
+            }
         }
         if let Some(error) = self.edit.as_ref().and_then(|e| e.error.as_ref()) {
             let c = if p.dark { rgb(0xffafab) } else { rgb(0xc92f3c) };

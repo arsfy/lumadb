@@ -60,6 +60,7 @@ impl Database {
         page: Page,
         cancel: Arc<AtomicBool>,
         command: bool,
+        model: Option<Arc<schema::Model>>,
     ) -> (Result<Output>, bool, bool) {
         match self {
             Self::Local(db) => {
@@ -78,7 +79,7 @@ impl Database {
                 (result, changed, !db.is_autocommit())
             }
             Self::Remote(c) => {
-                let result = self.execute(sql, page, cancel);
+                let result = c.execute_page(sql, page, cancel, model);
                 let changed = c.may_write(sql);
                 (result, changed, c.in_transaction())
             }
@@ -196,6 +197,83 @@ impl Session {
     }
 }
 impl Workspace {
+    pub(super) fn read_session<T: Send + 'static>(
+        &mut self,
+        target: Target,
+        cx: &mut Cx,
+        read: impl FnOnce(&Database) -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, Result<T>, &mut Cx) + 'static,
+    ) {
+        self.with_database(
+            target,
+            cx,
+            move |db, cancel| {
+                let value = read(db)?;
+                ensure!(!cancel.load(Ordering::Relaxed), "Query cancelled");
+                Ok(value)
+            },
+            done,
+        );
+    }
+    // Loan the physical connection to one worker while keeping its catalog and
+    // history available for rendering. A missing session also connects off-thread.
+    pub(super) fn with_database<T: Send + 'static>(
+        &mut self,
+        target: Target,
+        cx: &mut Cx,
+        work: impl FnOnce(&Database, Arc<AtomicBool>) -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, Result<T>, &mut Cx) + 'static,
+    ) {
+        if self.busy.is_some() {
+            self.toast("Wait for the current query", cx);
+            return;
+        }
+        let db = self.sessions.get_mut(&target).and_then(|s| s.db.take());
+        let profile = db
+            .is_none()
+            .then(|| self.settings.profiles[target.profile].clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.busy = Some(cancel.clone());
+        let t = target.clone();
+        let task = cx.background_executor().spawn(async move {
+            let mut new_session = match profile {
+                Some(p) => Some(Session::connect(&p, &t, false)?),
+                None => None,
+            };
+            let db = db
+                .or_else(|| new_session.as_mut()?.db.take())
+                .context("Connection unavailable")?;
+            let result = if cancel.load(Ordering::Relaxed) {
+                Err(anyhow::anyhow!("Query cancelled"))
+            } else {
+                work(&db, cancel)
+            };
+            Ok::<_, anyhow::Error>((db, new_session, result))
+        });
+        cx.spawn(async move |view, cx| {
+            let outcome = task.await;
+            let _ = view.update(cx, |s, cx| {
+                s.busy = None;
+                cx.notify();
+                let result = match outcome {
+                    Ok((db, new_session, result)) => {
+                        if let Some(session) = new_session {
+                            s.attach(target.clone(), session);
+                        }
+                        let Some(session) = s.sessions.get_mut(&target) else {
+                            return;
+                        };
+                        session.db = Some(db);
+                        result
+                    }
+                    Err(e) => Err(e),
+                };
+                done(s, result, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     pub fn open_session(&mut self, t: Target, after: Action, w: &mut Window, cx: &mut Cx) {
         if self.busy.is_some() {
             self.toast("Wait for the current query", cx);
@@ -224,6 +302,8 @@ impl Workspace {
                         s.opened.insert(format!("p{index}"));
                         if s.tab().id == tab_id && s.dialog.is_none() {
                             s.action(after, w, cx);
+                        } else if s.tab().id != tab_id {
+                            s.load_active(cx);
                         }
                     }
                     Err(e) => {
@@ -267,7 +347,7 @@ impl Workspace {
         }
         self.sessions.insert(t, session);
     }
-    pub fn disconnect(&mut self, i: usize, cx: &App) -> Result<()> {
+    pub fn can_disconnect(&self, i: usize, cx: &App) -> Result<()> {
         ensure!(self.busy.is_none(), "Wait for the current query");
         ensure!(!self.has_transaction(i, None), "Commit or roll back first");
         ensure!(
@@ -278,6 +358,10 @@ impl Workspace {
                     && tab.designer.as_ref().is_some_and(|d| d.dirty(cx))),
             "Apply or discard pending structure changes before disconnecting."
         );
+        Ok(())
+    }
+    pub fn disconnect(&mut self, i: usize, cx: &App) -> Result<()> {
+        self.can_disconnect(i, cx)?;
         self.sessions.retain(|t, _| t.profile != i);
         self.settings.profiles[i].online = false;
         for tab in &mut self.tabs {

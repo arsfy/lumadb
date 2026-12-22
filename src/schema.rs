@@ -50,6 +50,7 @@ pub const PREVIEW: usize = 5;
 pub struct Model {
     pub dialect: Option<crate::server::Dialect>,
     pub primary_name: String,
+    pub references: Vec<crate::db::Reference>,
     pub name: String,
     pub rows: [Vec<Record>; 5],
     pub reason: String,

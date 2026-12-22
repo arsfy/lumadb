@@ -6,11 +6,15 @@ mod driver_integration;
 #[path = "../tests/fixtures/mod.rs"]
 mod fixtures;
 mod server;
+mod storage;
+mod tunnel;
 use driver::Database;
 mod design;
 mod dialogs;
 mod explorer;
+mod filters;
 mod grid;
+use filters::{Op, Predicate};
 mod history;
 use history::Entry;
 mod input;
@@ -85,6 +89,8 @@ struct Profile {
     online: bool,
     #[serde(skip)]
     password: String,
+    #[serde(skip)]
+    ssh: tunnel::Ssh,
     #[cfg(test)]
     #[serde(skip)]
     fixture: bool,
@@ -108,12 +114,13 @@ impl Profile {
             databases: dbs.iter().map(|s| s.to_string()).collect(),
             online: false,
             password: String::new(),
+            ssh: Default::default(),
             #[cfg(test)]
             fixture: false,
         }
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
     profiles: Vec<Profile>,
@@ -141,59 +148,6 @@ impl Default for Settings {
             limit: 1000,
             widths: HashMap::new(),
         }
-    }
-}
-impl Settings {
-    fn path() -> Option<PathBuf> {
-        let home =
-            PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?);
-        Some(
-            home.join(if cfg!(target_os = "macos") {
-                "Library/Application Support/LumaDB"
-            } else {
-                ".config/lumadb"
-            })
-            .join("connections.json"),
-        )
-    }
-    #[cfg(not(test))]
-    fn load() -> Self {
-        let Some(path) = Self::path() else {
-            return Self::default();
-        };
-        let read = |p: PathBuf| {
-            std::fs::read(p)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
-        };
-        let mut settings = read(path.clone()).unwrap_or_else(|| {
-            // Keep the old workspace intact. Only import appearance and page settings.
-            let old = read(path.with_file_name("workspace.json")).unwrap_or_default();
-            Self {
-                font: old.font,
-                dark: old.dark,
-                dense: old.dense,
-                sidebar: old.sidebar,
-                limit: old.limit,
-                ..Default::default()
-            }
-        });
-        settings.profiles.retain(|p| {
-            !p.databases.is_empty() && PROVIDERS.iter().any(|(name, _, _)| *name == p.kind)
-        });
-        settings.limit = settings.limit.clamp(1, 10000);
-        settings
-    }
-    fn save(&self) -> anyhow::Result<()> {
-        if cfg!(test) {
-            return Ok(());
-        }
-        let path = Self::path().ok_or_else(|| anyhow::anyhow!("Home directory unavailable"))?;
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, path)?;
-        Ok(())
     }
 }
 #[derive(Default)]
@@ -225,6 +179,7 @@ struct Tab {
     error_sql: String,
     messages: bool,
     selected: Option<(usize, usize)>,
+    inspect: bool,
     hidden: HashSet<usize>,
     scroll: UniformListScrollHandle,
     horizontal: ScrollHandle,
@@ -260,6 +215,7 @@ impl Tab {
             error_sql: String::new(),
             messages: false,
             selected: None,
+            inspect: false,
             hidden: HashSet::new(),
             scroll: Default::default(),
             horizontal: Default::default(),
@@ -273,6 +229,8 @@ impl Tab {
 struct Workspace {
     logos: ui::ProviderLogos,
     settings: Settings,
+    store: storage::Store,
+    idle: Tab,
     focus: FocusHandle,
     search: Input,
     sessions: HashMap<Target, Session>,
@@ -286,7 +244,7 @@ struct Workspace {
     selected_node: String,
     viewport_height: f32,
     editor_height: Option<f32>,
-    limit_input: Option<Input>,
+    limit_input: Option<(Input, grid::NumberKind)>,
     drag: Option<Drag>,
     resize_column: Option<usize>,
     menu: Option<Menu>,
@@ -357,7 +315,13 @@ enum Action {
     ClearFilter,
     SortMenu,
     Sort(usize),
+    ExtendSort(usize),
     Page(usize),
+    GoToRow,
+    JumpRow(usize),
+    InspectRow,
+    CopyInspected(usize, usize),
+    Related(String, String),
     Limit(usize),
     Hide(usize),
     ResetColumns,
@@ -369,6 +333,11 @@ enum Action {
     ToggleSearch,
     ToggleFilter,
     FilterMenu,
+    OperatorMenu,
+    SetOperator(Op),
+    PinFilter,
+    UnpinFilter(usize),
+    FilterNull(usize),
     FilterField(Option<usize>),
     FilterValue(usize, String),
     ApplyFilter,

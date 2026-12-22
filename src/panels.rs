@@ -66,7 +66,7 @@ fn profile_dialog(existing: Option<usize>, p: Profile, cx: &mut App) -> Dialog {
         d.field("Username", &p.user, cx);
         d.field("Password", &p.password, cx);
         d.fields[6].1.update(cx, |f, _| {
-            f.hint = "Session only".into();
+            f.hint = "Database password".into();
             f.masked = true;
         });
         for (label, default) in [
@@ -83,8 +83,31 @@ fn profile_dialog(existing: Option<usize>, p: Profile, cx: &mut App) -> Dialog {
                 cx,
             );
         }
+        let ssh = &p.ssh;
+        d.field("SSH tunnel", if ssh.enabled { "On" } else { "Off" }, cx);
+        d.field("SSH host", &ssh.host, cx);
+        d.field(
+            "SSH port",
+            if ssh.port.is_empty() { "22" } else { &ssh.port },
+            cx,
+        );
+        d.field("SSH username", &ssh.user, cx);
+        d.field("Private key file", &ssh.identity, cx);
+        d.fields[14].1.update(cx, |f, _| {
+            f.hint = "Optional · choose an OpenSSH private key".into()
+        });
+        d.field("SSH password or key passphrase", &ssh.password, cx);
+        d.fields[15].1.update(cx, |f, _| {
+            f.masked = true;
+            f.hint = "Leave blank to use SSH agent or an unencrypted key".into();
+        });
+        d.field(
+            "Accept new hosts",
+            if ssh.accept_new { "On" } else { "Off" },
+            cx,
+        );
     }
-    d.info = "Passwords are held in memory only.".into();
+    d.info = "Connection details are encrypted on this device.".into();
     d.option = p.online;
     d
 }
@@ -193,6 +216,7 @@ impl Workspace {
                 let duplicate = matches!(a, Duplicate(_));
                 if duplicate {
                     p.password.clear();
+                    p.ssh.password.clear();
                     p.name.push_str(" copy");
                     p.online = false;
                 }
@@ -645,7 +669,7 @@ impl Workspace {
                     .gap(px(4.))
                     .child(gap().truncate().child(label.clone()));
                 for (j, symbol) in [(i, "arrow-up"), (i + 1, "arrow-down")] {
-                    let active = tab.data.page.sort == Some((column, j != i));
+                    let active = tab.data.page.sort.contains(&(column, j != i));
                     line = line.child(hit(
                         row()
                             .size(px(27.))
@@ -682,7 +706,7 @@ impl Workspace {
                 .rounded(px(5.))
                 .when(i == menu.index && menu.highlighted, |d| d.bg(p.hover));
             let mut disabled =
-                matches!(a, Noop) || matches!(a, SortBy(None)) && tab.data.page.sort.is_none();
+                matches!(a, Noop) || matches!(a, SortBy(None)) && tab.data.page.sort.is_empty();
             if menu.kind == MenuKind::Columns
                 && let Hide(column) = a
             {
@@ -885,8 +909,18 @@ impl Workspace {
             p.port = vals[4].clone();
             p.user = vals[5].trim().into();
             p.password = vals[6].clone();
+            p.ssh = tunnel::Ssh {
+                enabled: vals[10] == "On",
+                host: vals[11].trim().into(),
+                port: vals[12].trim().into(),
+                user: vals[13].trim().into(),
+                identity: vals[14].trim().into(),
+                password: vals[15].clone(),
+                accept_new: vals[16] == "On",
+            };
+            p.ssh.validate(&p.host)?;
         }
-        for (k, f) in d.fields.iter().skip(if file { 3 } else { 7 }) {
+        for (k, f) in d.fields.iter().take(10).skip(if file { 3 } else { 7 }) {
             p.options.insert(k.clone(), f.read(cx).value.clone());
         }
         Ok((*index, p))
@@ -933,7 +967,7 @@ impl Workspace {
                 else {
                     return;
                 };
-                d.info = "Passwords are held in memory only.".into();
+                d.info = "Connection details are encrypted on this device.".into();
                 if vals != d.values(cx) || enabled != d.option {
                     return;
                 }
@@ -946,13 +980,40 @@ impl Workspace {
                 };
                 if testing {
                     if let Some(session) = session {
-                        d.info = format!("Connected · {} {}", p.kind, session.version);
+                        d.info = format!(
+                            "Connected · {} {}{}",
+                            p.kind,
+                            session.version,
+                            if p.ssh.enabled { " · SSH tunnel" } else { "" }
+                        );
                     }
+                    return;
+                }
+                let mut next = s.settings.clone();
+                if !p.group.is_empty() && !next.groups.contains(&p.group) {
+                    next.groups.push(p.group.clone())
+                }
+                if existing.is_some() {
+                    next.profiles[i] = p.clone();
+                } else {
+                    next.profiles.push(p.clone());
+                }
+                if existing.is_some()
+                    && let Err(e) = s.can_disconnect(i, cx)
+                {
+                    s.dialog.as_mut().unwrap().error = e.to_string();
+                    return;
+                }
+                if let Err(e) = s.store.save(&next) {
+                    s.dialog.as_mut().unwrap().error =
+                        format!("Could not save encrypted connection · {e:#}");
                     return;
                 }
                 if existing.is_some() {
                     let old = &s.settings.profiles[i];
                     let retarget = old.host != p.host
+                        || old.ssh != p.ssh
+                        || old.user != p.user
                         || old.port != p.port
                         || old.databases.first() != p.databases.first()
                         || old.opt("Schema", "public") != p.opt("Schema", "public")
@@ -973,15 +1034,9 @@ impl Workspace {
                         }
                     }
                 }
-                if !p.group.is_empty() && !s.settings.groups.contains(&p.group) {
-                    s.settings.groups.push(p.group.clone());
-                }
                 let first = s.settings.profiles.is_empty();
-                if existing.is_some() {
-                    s.settings.profiles[i] = p
-                } else {
-                    s.settings.profiles.push(p)
-                }
+                s.settings = next;
+                s.idle.target = t.clone();
                 if first {
                     for tab in &mut s.tabs {
                         tab.target = t.clone();
@@ -992,13 +1047,10 @@ impl Workspace {
                     s.attach(t.clone(), session);
                     s.opened
                         .extend([format!("p{i}"), t.key(), format!("{}Tables", t.key())]);
-                    if !first && existing.is_none() {
-                        s.query(t, String::new(), String::new(), cx)
-                    } else {
+                    if first || existing.is_some() {
                         s.activate(s.active, cx)
                     }
                 }
-                s.persist(cx);
             });
         })
         .detach();

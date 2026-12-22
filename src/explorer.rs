@@ -19,6 +19,7 @@ pub enum Cmd {
     Info(Target),
     ConnectIn(String),
     Refresh(Vec<Target>),
+    CopyDdl(Target, String),
     Dump(Target, Option<Vec<String>>, DumpMode),
     Json(Target, Option<Vec<String>>),
     SaveSql(String, String),
@@ -375,7 +376,7 @@ impl Workspace {
                         self.batch_menu(None, self.selection.names.clone(), None),
                     )
                 } else {
-                    let target = Target::new(i, &p.databases[0]);
+                    let target = p.target(i, &p.databases[0]);
                     let mut items = vec![
                         entry(
                             if p.online {
@@ -405,7 +406,7 @@ impl Workspace {
                                             entry(
                                                 db,
                                                 Explore(Cmd::Dump(
-                                                    Target::new(i, db),
+                                                    p.target(i, db),
                                                     None,
                                                     DumpMode::Full,
                                                 )),
@@ -573,20 +574,15 @@ impl Workspace {
                 entry("Delete Query…", Remove(Removal::Query(t, name))),
             ];
         }
-        let ddl = self.sessions[&t]
-            .schema
-            .ddl
-            .get(n)
-            .cloned()
-            .or_else(|| {
-                let db = self.sessions[&t].db.as_ref()?;
-                let m = db.model(n).ok()?;
-                server::preview(&m, &m, false).ok()
-            })
-            .unwrap_or_default();
+        let ddl = self.sessions[&t].schema.ddl.get(n).cloned();
+        let copy_ddl = match &ddl {
+            Some(sql) if !sql.is_empty() => Copy(sql.clone()),
+            _ if kind == "Tables" => Explore(Cmd::CopyDdl(t.clone(), name.clone())),
+            _ => Noop,
+        };
         let mut copy = vec![
             entry("Copy Name", Copy(name.clone())),
-            entry("Copy DDL", Copy(ddl.clone())),
+            entry("Copy DDL", copy_ddl),
         ];
         let mut v = vec![];
         let table = kind == "Tables";
@@ -605,10 +601,10 @@ impl Workspace {
         }
         if table {
             v.push(entry("Design Table…", Table(t.clone(), name.clone(), true)));
-        } else {
+        } else if !index || ddl.as_ref().is_some_and(|v| !v.is_empty()) {
             v.push(entry(
                 "View Definition",
-                TargetQuery(t.clone(), "".into(), ddl),
+                TargetQuery(t.clone(), "".into(), ddl.unwrap_or_default()),
             ));
         }
         if !index {
@@ -662,6 +658,29 @@ impl Workspace {
             .iter()
             .any(|(t, s)| t.profile == profile && db.is_none_or(|n| t.db == n) && s.transaction)
     }
+    fn refresh_targets(&mut self, mut targets: Vec<Target>, cx: &mut Cx) {
+        let Some(t) = targets.pop() else {
+            self.load_active(cx);
+            self.toast("Refreshed", cx);
+            return;
+        };
+        self.read_session(
+            t.clone(),
+            cx,
+            Database::catalog,
+            move |s, result, cx| match result {
+                Ok(schema) => {
+                    s.sessions.get_mut(&t).unwrap().schema = schema;
+                    s.invalidate(&t, None, cx);
+                    s.refresh_targets(targets, cx);
+                }
+                Err(e) => {
+                    s.toast(e.to_string(), cx);
+                    s.load_active(cx);
+                }
+            },
+        );
+    }
     pub(super) fn explore(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Cx) -> Result<()> {
         match cmd {
             Cmd::Clear => {
@@ -680,10 +699,43 @@ impl Workspace {
             }
             Cmd::Index(t, name) => {
                 ensure!(self.busy.is_none(), "Wait for the query to finish");
-                let sql = format!(
-                    "SELECT name AS column_name, CASE WHEN desc THEN 'DESC' ELSE 'ASC' END AS direction, coll AS collation\nFROM pragma_index_xinfo({}) WHERE key=1 ORDER BY seqno;",
-                    literal(&name)
-                );
+                let session = self.sessions.get(&t).context("Connect first")?;
+                let sql = match session.db.as_ref().context("Database busy")? {
+                    Database::Local(_) => format!(
+                        "SELECT name AS column_name, CASE WHEN desc THEN 'DESC' ELSE 'ASC' END AS direction, coll AS collation\nFROM pragma_index_xinfo({}) WHERE key=1 ORDER BY seqno;",
+                        literal(&name)
+                    ),
+                    Database::Remote(server) if server.dialect == server::Dialect::Postgres => {
+                        format!(
+                            "SELECT pg_get_indexdef(i.indexrelid, k.pos, true) AS column_name,
+ CASE WHEN k.pos > i.indnkeyatts THEN 'INCLUDE'
+      WHEN pg_index_column_has_property(i.indexrelid, k.pos, 'desc') THEN 'DESC'
+      WHEN pg_index_column_has_property(i.indexrelid, k.pos, 'asc') THEN 'ASC' END AS direction,
+ am.amname AS method, i.indisunique AS is_unique, tbl.relname AS table_name
+FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class idx ON idx.oid=i.indexrelid
+JOIN pg_catalog.pg_class tbl ON tbl.oid=i.indrelid
+JOIN pg_catalog.pg_namespace n ON n.oid=idx.relnamespace
+JOIN pg_catalog.pg_am am ON am.oid=idx.relam
+CROSS JOIN LATERAL generate_series(1,i.indnatts) AS k(pos)
+WHERE n.nspname={} AND idx.relname={} ORDER BY k.pos;",
+                            literal(t.schema_name(&self.settings.profiles[t.profile])),
+                            literal(&name)
+                        )
+                    }
+                    Database::Remote(_) => {
+                        let (table, index) = session
+                            .schema
+                            .mysql_indexes
+                            .get(&name)
+                            .context("Refresh the index list")?;
+                        format!("SELECT column_name, CASE collation WHEN 'D' THEN 'DESC' WHEN 'A' THEN 'ASC' END AS direction,
+ index_type AS method, (non_unique=0) AS is_unique, table_name
+FROM information_schema.statistics
+WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;",
+                            literal(&t.db),literal(table),literal(index))
+                    }
+                };
                 self.query(t, name, sql, cx);
                 self.action(RunAll, w, cx);
             }
@@ -692,18 +744,34 @@ impl Workspace {
                 d.info = g;
                 self.show_dialog(d, w, cx);
             }
-            Cmd::Refresh(targets) => {
+            Cmd::Refresh(mut targets) => {
                 ensure!(self.busy.is_none(), "Wait for the query to finish");
-                for t in &targets {
-                    self.ensure_db(t)?;
-                    let session = self.sessions.get_mut(t).unwrap();
-                    session.schema = session.db.as_ref().context("Database busy")?.catalog()?;
-                    self.invalidate(t, None, cx);
+                if let Some(i) = targets.iter().position(|t| !self.sessions.contains_key(t)) {
+                    let t = targets.remove(i);
+                    self.open_session(t, Explore(Cmd::Refresh(targets)), w, cx);
+                } else {
+                    self.refresh_targets(targets, cx);
                 }
-                if targets.contains(&self.tab().target) && self.tab().stale {
-                    self.reload(cx);
-                }
-                self.toast("Refreshed", cx);
+            }
+            Cmd::CopyDdl(t, name) => {
+                self.read_session(
+                    t,
+                    cx,
+                    move |db| {
+                        let model = db.model(&name)?;
+                        server::preview(&model, &model, false)
+                    },
+                    |s, result, cx| {
+                        match result {
+                            Ok(sql) => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(sql));
+                                s.toast("Copied", cx);
+                            }
+                            Err(e) => s.toast(e.to_string(), cx),
+                        }
+                        s.load_active(cx);
+                    },
+                );
             }
             Cmd::Dump(t, names, mode) => {
                 self.ensure_db(&t)?;
@@ -780,7 +848,12 @@ impl Workspace {
                         if !self.settings.profiles[i].online {
                             self.action(Connect(i), w, cx);
                         }
-                        self.query(Target::new(i, &name), String::new(), String::new(), cx);
+                        self.query(
+                            self.settings.profiles[i].target(i, &name),
+                            String::new(),
+                            String::new(),
+                            cx,
+                        );
                     }
                 }
             }

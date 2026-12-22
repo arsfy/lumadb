@@ -18,11 +18,58 @@ pub fn select(name: &str) -> String {
     format!("SELECT * FROM {};", ident(name))
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Reference {
+    pub namespace: String,
+    pub table: String,
+    pub columns: Vec<(String, String)>,
+}
+impl Reference {
+    pub fn lookup(&self, out: &Output, row: usize, column: usize) -> Option<String> {
+        let values = out.rows.get(row)?;
+        let mut relevant = false;
+        let mut terms = Vec::new();
+        for (local, parent) in &self.columns {
+            let i = out.cols.iter().position(|c| c.name == *local)?;
+            relevant |= i == column;
+            // A partially NULL composite key does not identify a parent.
+            let value = values.get(i)?.as_deref()?;
+            if value.contains('\0')
+                || parent.is_empty()
+                || matches!(
+                    out.cols[i].ty.split('(').next(),
+                    Some(
+                        "BLOB"
+                            | "BINARY"
+                            | "VARBINARY"
+                            | "BIT"
+                            | "LONGBLOB"
+                            | "MEDIUMBLOB"
+                            | "TINYBLOB"
+                    )
+                )
+            {
+                return None;
+            }
+            terms.push(format!("{} = {}", ident(parent), literal(value)));
+        }
+        relevant.then(|| {
+            format!(
+                "SELECT * FROM {}.{} WHERE {} LIMIT 1;",
+                ident(&self.namespace),
+                ident(&self.table),
+                terms.join(" AND ")
+            )
+        })
+    }
+}
 #[derive(Default, Clone)]
 pub struct Schema {
+    pub references: std::collections::HashMap<String, Vec<Reference>>,
     pub tables: Vec<String>,
     pub views: Vec<String>,
     pub indexes: Vec<String>,
+    pub mysql_indexes: std::collections::HashMap<String, (String, String)>,
     pub ddl: std::collections::HashMap<String, String>,
 }
 
@@ -30,15 +77,15 @@ pub struct Schema {
 pub struct Page {
     pub index: usize,
     pub size: usize,
-    pub sort: Option<(usize, bool)>,
-    pub filter: String,
-    pub field: Option<usize>,
+    pub sort: Vec<(usize, bool)>,
+    pub filters: Vec<crate::Predicate>,
 }
 
 #[derive(Clone, Default)]
 pub struct Column {
     pub name: String,
     pub ty: String,
+    pub pg_oid: u32,
     // Ordered members supplied by a native enum type in the driver catalog.
     // SQLite has no native enum, even if a declared type is named "ENUM".
     pub enum_values: Vec<String>,
@@ -321,6 +368,8 @@ pub fn statement_start(mut text: &str) -> &str {
 pub type Row = Vec<Option<String>>;
 #[derive(Default)]
 pub struct Output {
+    // Reuse a remote table definition only within this result's lifetime.
+    pub model: Option<Arc<crate::schema::Model>>,
     // Statements with RETURNING can write data. Refine their results without replaying SQL.
     pub local_rows: Option<Vec<Row>>,
     pub explain: bool,
@@ -362,6 +411,13 @@ impl Output {
         let Some(v) = &row[c] else {
             return "NULL".into();
         };
+        if self.cols[c].pg_oid == 16 {
+            match v.as_str() {
+                "t" => return "true".into(),
+                "f" => return "false".into(),
+                _ => {}
+            }
+        }
         if let Some(scale) = decimal_scale(&self.cols[c].ty)
             && let Ok(n) = v.parse::<f64>()
             && n.is_finite()
@@ -387,23 +443,38 @@ impl Output {
             self.local_rows = Some(std::mem::take(&mut self.rows));
         }
         let source = self.local_rows.as_ref().unwrap();
-        let needle = page.filter.to_lowercase();
         let mut chosen = source
             .iter()
             .filter(|row| {
-                needle.is_empty()
-                    || (0..self.cols.len()).any(|i| {
-                        page.field.is_none_or(|j| j == i)
-                            && self.display_value(row, i).to_lowercase().contains(&needle)
+                page.filters.iter().all(|f| {
+                    (0..self.cols.len()).any(|j| {
+                        f.field.is_none_or(|i| i == j)
+                            && f.matches(
+                                row[j]
+                                    .as_ref()
+                                    .map(|_| self.display_value(row, j))
+                                    .as_deref(),
+                            )
                     })
+                })
             })
             .collect::<Vec<_>>();
-        if let Some((i, desc)) = page.sort {
-            let numeric = matches!(
-                self.cols[i].ty.split('(').next(),
-                Some("REAL" | "INTEGER" | "NUMERIC" | "DECIMAL" | "FLOAT" | "INT" | "DOUBLE")
-            );
+        // Stable sorts, least significant key first.
+        for &(i, desc) in page.sort.iter().rev() {
+            let ty = self.cols[i].ty.split('(').next().unwrap_or_default();
+            let integer = matches!(ty, "SMALLINT" | "INTEGER" | "INT" | "BIGINT");
+            let numeric = integer
+                || matches!(
+                    ty,
+                    "REAL" | "NUMERIC" | "DECIMAL" | "FLOAT" | "DOUBLE" | "DOUBLE PRECISION"
+                );
             chosen.sort_by(|a, b| {
+                if integer
+                    && let (Some(l), Some(r)) = (&a[i], &b[i])
+                    && let (Ok(l), Ok(r)) = (l.parse::<i128>(), r.parse::<i128>())
+                {
+                    return if desc { r.cmp(&l) } else { l.cmp(&r) };
+                }
                 let value =
                     |v: &Option<String>| numeric.then(|| v.as_ref()?.parse::<f64>().ok()).flatten();
                 let cmp = match (value(&a[i]), value(&b[i])) {
@@ -514,6 +585,32 @@ pub fn catalog(db: &Connection) -> Result<Schema> {
         }
         out.ddl.insert(name, r.get(2)?);
     }
+    // Load SQLite links once per catalog. An omitted target column denotes
+    // the corresponding primary-key column in the parent table.
+    let mut links = db.prepare(
+        r#"SELECT m.name,f.id,f."table",f."from",
+        coalesce(f."to",(SELECT name FROM pragma_table_info(f."table") WHERE pk=f.seq+1),'')
+        FROM sqlite_schema m JOIN pragma_foreign_key_list(m.name) f
+        WHERE m.type='table' ORDER BY m.name,f.id,f.seq"#,
+    )?;
+    let mut rows = links.query([])?;
+    let mut previous = None;
+    while let Some(r) = rows.next()? {
+        let key = (r.get::<_, String>(0)?, r.get::<_, i64>(1)?);
+        let refs = out.references.entry(key.0.clone()).or_default();
+        if previous.as_ref() != Some(&key) {
+            refs.push(Reference {
+                namespace: "main".into(),
+                table: r.get(2)?,
+                columns: vec![],
+            });
+            previous = Some(key);
+        }
+        refs.last_mut()
+            .unwrap()
+            .columns
+            .push((r.get(3)?, r.get(4)?));
+    }
     Ok(out)
 }
 
@@ -597,38 +694,30 @@ fn paged(db: &Connection, sql: &str, mut page: Page) -> Result<Output> {
         format!(" FROM (\n{stmt}\n) AS result")
     });
     let prefix = source.len();
-    if !page.filter.is_empty() {
+    if !page.filters.is_empty() {
         let stmt = db.prepare(base)?;
         let columns = stmt.columns();
-        let tests: Vec<_> = names
+        let expressions: Vec<_> = names
             .iter()
             .enumerate()
-            .filter(|(i, _)| page.field.is_none_or(|c| *i == c))
             .map(|(i, n)| {
                 let id = ident(n);
-                let text = if let Some(scale) = columns[i].decl_type().and_then(decimal_scale) {
+                if let Some(scale) = columns[i].decl_type().and_then(decimal_scale) {
                     let formatted = format!("printf('%.{scale}f',{id})");
                     format!("CASE WHEN typeof({id}) IN ('integer','real') AND CAST({formatted} AS NUMERIC)={id} THEN {formatted} ELSE {id} END")
                 } else {
                     id
-                };
-                format!(
-                    "instr(lower(COALESCE(CAST({text} AS TEXT),'NULL')),lower({}))>0",
-                    literal(&page.filter)
-                )
-            })
-            .collect();
-        ensure!(!tests.is_empty(), "Field no longer exists");
-        source.push_str(&format!(" WHERE {}", tests.join(" OR ")));
+                }
+            }).collect();
+        source.push_str(&page.where_sql(&expressions, None)?);
     }
     let total: usize = db.query_row(&format!("SELECT COUNT(*){source}"), [], |row| row.get(0))?;
-    if let Some((idx, desc)) = page.sort {
-        ensure!(idx < names.len(), "Sort field no longer exists");
-        source.push_str(&format!(
-            " ORDER BY {} {}",
-            idx + 1,
-            if desc { "DESC" } else { "ASC" }
-        ));
+    if !page.sort.is_empty() {
+        ensure!(
+            page.sort.iter().all(|(i, _)| *i < names.len()),
+            "Sort field no longer exists"
+        );
+        source.push_str(&format!(" ORDER BY {}", page.order_terms().join(", ")));
     }
     page.size = page.size.max(1);
     page.index = page.index.min(total.saturating_sub(1) / page.size);
@@ -636,7 +725,8 @@ fn paged(db: &Connection, sql: &str, mut page: Page) -> Result<Output> {
     // SQLite itself determines whether an outer LIMIT is already present.
     let suffix = format!("LIMIT {} OFFSET {};", page.size, page.size * page.index);
     let direct = |s: &str| format!("{s}{}{suffix}", if s.contains("--") { "\n" } else { " " });
-    let plain = page.filter.is_empty() && page.sort.is_none() && db.prepare(&direct(base)).is_ok();
+    let plain =
+        page.filters.is_empty() && page.sort.is_empty() && db.prepare(&direct(base)).is_ok();
     let executed = if plain {
         direct(plan.as_ref().map_or(base, |(_, stmt)| stmt))
     } else {
@@ -896,8 +986,7 @@ mod tests {
                 &db,
                 sql,
                 Page {
-                    filter: term.into(),
-                    field: Some(i),
+                    filters: vec![crate::Predicate::new(Some(i), crate::Op::Contains, term)],
                     size: 10,
                     ..Default::default()
                 },
@@ -917,8 +1006,11 @@ mod tests {
                 query,
                 Page {
                     size: 10,
-                    field: Some(field),
-                    filter: filter.into(),
+                    filters: vec![crate::Predicate::new(
+                        Some(field),
+                        crate::Op::Contains,
+                        filter,
+                    )],
                     ..Default::default()
                 },
                 Default::default(),

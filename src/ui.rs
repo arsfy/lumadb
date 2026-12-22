@@ -268,6 +268,119 @@ impl Workspace {
             .child(btn(p, "rotate-ccw-clock", "", History, cx))
             .child(btn(p, "settings", "", Preferences, cx))
     }
+    fn welcome(&self, cx: &Cx) -> Div {
+        let p = self.theme;
+        let connected = self.session().is_some();
+        let empty = self.settings.profiles.is_empty();
+        let (title, subtitle) = if empty {
+            (
+                "LumaDB".to_owned(),
+                "Create a connection or open a SQL editor to get started.".to_owned(),
+            )
+        } else if connected {
+            (
+                self.tab().target.db.clone(),
+                format!(
+                    "Connected to {}  ·  {}{}",
+                    self.profile().name,
+                    self.profile().kind,
+                    if self.profile().ssh.enabled {
+                        "  ·  SSH"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+        } else {
+            (
+                "LumaDB".to_owned(),
+                format!(
+                    "Open {} or choose another connection in the sidebar.",
+                    self.profile().name
+                ),
+            )
+        };
+        let shortcut = |name: &'static str, label: &'static str, action, hint: &'static str| {
+            hit(
+                row()
+                    .w(px(314.))
+                    .h(px(40.))
+                    .px(px(12.))
+                    .rounded(px(8.))
+                    .gap(px(11.))
+                    .hover(move |s| s.bg(p.hover))
+                    .child(icon(name, 16., p.blue))
+                    .child(label)
+                    .child(gap())
+                    .child(div().text_size(px(12.)).text_color(p.dim).child(hint)),
+                action,
+                cx,
+            )
+        };
+        col()
+            .debug_selector(|| "empty-workspace".into())
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .pb(px(50.))
+            .gap(px(13.))
+            .child(
+                row()
+                    .size(px(56.))
+                    .justify_center()
+                    .rounded(px(16.))
+                    .bg(p.selected)
+                    .child(icon("database", 28., p.blue)),
+            )
+            .child(
+                div()
+                    .text_size(px(21.))
+                    .line_height(px(26.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(div().text_color(p.dim).child(subtitle))
+            .child(
+                col()
+                    .mt(px(9.))
+                    .border_t_1()
+                    .border_color(p.line)
+                    .pt(px(8.))
+                    .when_else(
+                        connected,
+                        |d| d.child(shortcut("table-2", "New Table", NewTable, "")),
+                        |d| d.child(shortcut("unplug", "New Connection", NewConnection, "")),
+                    )
+                    .child(shortcut(
+                        "square-pen",
+                        "New Query",
+                        NewQuery,
+                        if cfg!(target_os = "macos") {
+                            "⌘ T"
+                        } else {
+                            "Ctrl T"
+                        },
+                    ))
+                    .when(!empty && !connected, |d| {
+                        d.child(shortcut(
+                            "plug",
+                            "Connect",
+                            Use(self.tab().target.clone()),
+                            "",
+                        ))
+                    })
+                    .child(shortcut(
+                        "settings",
+                        "Preferences",
+                        Preferences,
+                        if cfg!(target_os = "macos") {
+                            "⌘ ,"
+                        } else {
+                            "Ctrl ,"
+                        },
+                    )),
+            )
+    }
     fn tabs(&self, cx: &Cx) -> Div {
         let p = self.theme;
         let mut strip = row()
@@ -588,6 +701,17 @@ impl Workspace {
                     )
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(!profile.online, |d| d.text_color(p.dim))
+                    .when(profile.ssh.enabled, |d| {
+                        d.child(
+                            div()
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(p.selected)
+                                .text_color(p.blue)
+                                .text_size(px(10.))
+                                .child("SSH"),
+                        )
+                    })
                     .when(profile.online, |d| {
                         d.child(dot(rgb(0x21c488), 8.).absolute().left(px(38.)).top(px(20.)))
                     })
@@ -597,6 +721,10 @@ impl Workspace {
                             let name = s.settings.profiles[idx].name.clone();
                             if s.pick_node(None, &name, e, cx) {
                                 return;
+                            }
+                            if s.tabs.is_empty() {
+                                let p = &s.settings.profiles[idx];
+                                s.idle.target = p.target(idx, &p.databases[0]);
                             }
                             if s.settings.profiles[idx].online {
                                 s.action(Toggle(format!("p{idx}")), w, cx)
@@ -632,6 +760,9 @@ impl Workspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, _, w, cx| {
+                                if s.tabs.is_empty() {
+                                    s.idle.target = target.clone();
+                                }
                                 let action = Toggle(target.key());
                                 if s.sessions.contains_key(&target) {
                                     s.action(action, w, cx)
@@ -908,7 +1039,6 @@ impl Render for Workspace {
                 .iter()
                 .position(|(_, f)| f.read(cx).focus.is_focused(w));
         }
-        self.load_design(cx);
         let tab = self.tab();
         let sql = tab.table.is_none() && !tab.history;
         let editor_top = if height <= 721. { 128. } else { 142. };
@@ -921,8 +1051,22 @@ impl Render for Workspace {
             .h_full()
             .overflow_hidden()
             .child(self.toolbar(avail, cx))
-            .child(self.tabs(cx));
-        if tab.history {
+            .when_some(self.store.error.as_ref(), |d, error| {
+                d.child(
+                    div()
+                        .px(px(14.))
+                        .py(px(8.))
+                        .bg(p.selected)
+                        .whitespace_normal()
+                        .child(format!(
+                            "Workspace locked · Changes cannot be saved. {error}"
+                        )),
+                )
+            })
+            .when(!self.tabs.is_empty(), |d| d.child(self.tabs(cx)));
+        if self.tabs.is_empty() {
+            main = main.child(self.welcome(cx));
+        } else if tab.history {
             main = main.child(self.history_view(avail, cx))
         } else {
             if sql && !tab.expanded {
