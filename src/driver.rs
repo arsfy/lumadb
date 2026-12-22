@@ -42,11 +42,12 @@ impl Database {
             _ => anyhow::bail!("Requires SQLite"),
         }
     }
-    pub fn catalog(&self) -> Result<Schema> {
+    pub fn catalog(&self) -> Result<Arc<Schema>> {
         match self {
             Self::Local(c) => db::catalog(c),
             Self::Remote(c) => c.catalog(),
         }
+        .map(Arc::new)
     }
     pub fn execute(&self, sql: &str, page: Page, cancel: Arc<AtomicBool>) -> Result<Output> {
         match self {
@@ -74,6 +75,14 @@ impl Database {
                 let result = self.execute(sql, page, cancel);
                 let changed = changes != db.total_changes()
                     || version() != before
+                    // PRAGMA schema_version only covers main, not ATTACH or DDL
+                    // against temp and attached files.
+                    || sql::statements(sql, sql::Dialect::Lite).into_iter().any(|span| {
+                        let stmt = db::statement_start(&sql[span]);
+                        let head=stmt.split_whitespace().next().unwrap_or_default();
+                        matches!(head.to_ascii_uppercase().as_str(),
+                            "ATTACH" | "DETACH" | "CREATE" | "ALTER" | "DROP")
+                    })
                     || (was && db.is_autocommit() && !command)
                     || (was && sql.to_ascii_uppercase().contains("ROLLBACK"));
                 (result, changed, !db.is_autocommit())

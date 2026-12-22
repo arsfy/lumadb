@@ -897,6 +897,60 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
     });
     step(cx, SelectResult(0), 0);
     check(cx, 1, &["11"]);
+
+    // Only the disposable workflow servers and the isolated SQLite connection.
+    // A second table with the same name must be resolved by namespace.
+    let create = match engine.as_str() {
+        "MySQL" => "CREATE DATABASE lumadb_archive",
+        "PostgreSQL" => "CREATE SCHEMA lumadb_archive",
+        _ => "ATTACH DATABASE ':memory:' AS lumadb_archive",
+    };
+    let setup = format!(
+        "{create}; CREATE TABLE lumadb_archive.workflow_grid(id INTEGER, external_label VARCHAR(24));"
+    );
+    perform(&v, cx, Open("".into(), setup));
+    perform(&v, cx, RunAll);
+    cx.update(|_, cx| {
+        let s = v.read(cx);
+        assert!(s.tab().error.is_empty(), "{engine} {}", s.tab().error);
+        let other = &s.session().unwrap().schema.namespaces["lumadb_archive"];
+        assert_eq!(other.loads.load(Ordering::Relaxed), 0);
+    });
+    for (query, expected) in [
+        (
+            "SELECT * FROM lumadb_archive.workflow_grid g WHERE g.ex",
+            "external_label",
+        ),
+        (
+            "WITH src AS (SELECT a.*, b.price AS cost FROM lumadb_archive.workflow_grid a JOIN workflow_grid b ON b.id=a.id) SELECT * FROM (SELECT src.* FROM src) AS report WHERE report.ex",
+            "external_label",
+        ),
+        (
+            "SELECT * FROM workflow_grid g WHERE EXISTS (SELECT 1 FROM lumadb_archive.workflow_grid a WHERE a.id=g.id AND g.pr",
+            "price",
+        ),
+        ("SELECT * FROM lumadb_archive.wo", "workflow_grid"),
+    ] {
+        step(cx, Open("".into(), query.into()), 0);
+        cx.simulate_keystrokes("ctrl-end");
+        step(cx, CompleteSql, 0);
+        cx.update(|_, cx| {
+            let s = v.read(cx);
+            let items = &s
+                .completion
+                .as_ref()
+                .unwrap_or_else(|| panic!("no completion: {engine} {query}"))
+                .items;
+            assert_eq!(items[0].insert, expected, "{engine} {query}");
+            let other = &s.session().unwrap().schema.namespaces["lumadb_archive"];
+            assert_eq!(
+                other.loads.load(Ordering::Relaxed),
+                usize::from(engine != "SQLite")
+            );
+        });
+        cx.simulate_keystrokes("tab");
+        cx.update(|_, cx| assert!(v.read(cx).tab().editor.read(cx).value.ends_with(expected)));
+    }
     perform(&v, cx, Connect(0));
     cx.update(|_, cx| assert!(v.read(cx).sessions.is_empty()));
     eprintln!("{engine} grid and request checks passed");

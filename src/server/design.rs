@@ -39,16 +39,32 @@ impl Server {
         } else {
             "JSON_ARRAYAGG(column_name)"
         };
+        let visible = if self.dialect == Postgres {
+            "AND schema_name NOT LIKE 'pg_toast%' AND schema_name NOT LIKE 'pg_temp_%' AND has_schema_privilege(schema_name,'USAGE')"
+        } else {
+            ""
+        };
         let objects = self.raw(&format!(
             "SELECT t.table_name,t.table_type,c.names
           FROM information_schema.tables t LEFT JOIN (
             SELECT table_schema,table_name,{aggregate} AS names FROM information_schema.columns
             WHERE table_schema={schema} GROUP BY table_schema,table_name
           ) c ON c.table_schema=t.table_schema AND c.table_name=t.table_name
-          WHERE t.table_schema={schema} ORDER BY t.table_name"
+          WHERE t.table_schema={schema}
+          UNION ALL SELECT schema_name,'NAMESPACE',NULL FROM information_schema.schemata
+           WHERE schema_name<>{schema} {visible}
+          ORDER BY 1"
         ))?;
+        let options = Arc::new(self.options.clone());
         for r in objects.rows {
             let name = field(&r, 0).to_owned();
+            if field(&r, 1) == "NAMESPACE" {
+                s.namespaces.insert(
+                    name,
+                    Arc::new(Namespace::lazy(options.clone(), self.timeout)),
+                );
+                continue;
+            }
             if let Ok(names) = serde_json::from_str(field(&r, 2)) {
                 s.columns.insert(name.clone(), names);
             }

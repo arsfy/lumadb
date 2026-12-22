@@ -65,6 +65,7 @@ impl Reference {
 }
 #[derive(Default, Clone)]
 pub struct Schema {
+    pub namespaces: std::collections::BTreeMap<String, Arc<crate::server::Namespace>>,
     pub columns: std::collections::HashMap<String, Vec<String>>,
     pub references: std::collections::HashMap<String, Vec<Reference>>,
     pub tables: Vec<String>,
@@ -611,11 +612,36 @@ pub fn catalog(db: &Connection) -> Result<Schema> {
     }
     // Broken views must not prevent the rest of the database from opening.
     let mut columns =
-        db.prepare("SELECT name FROM pragma_table_xinfo(?1) WHERE hidden<>1 ORDER BY cid")?;
+        db.prepare("SELECT name FROM pragma_table_xinfo(?1,?2) WHERE hidden<>1 ORDER BY cid")?;
     for name in out.tables.iter().chain(&out.views) {
-        if let Ok(rows) = columns.query_map([name], |r| r.get(0)) {
+        if let Ok(rows) = columns.query_map([name.as_str(), "main"], |r| r.get(0)) {
             out.columns.insert(name.clone(), rows.flatten().collect());
         }
+    }
+    // Attached databases share the connection. Read their metadata as part
+    // of catalog refresh, never from the input event handler.
+    let mut databases = db.prepare("SELECT name FROM pragma_database_list WHERE name!='main'")?;
+    for name in databases.query_map([], |r| r.get::<_, String>(0))? {
+        let ns = name?;
+        let mut schema = Schema::default();
+        let mut objects=db.prepare(&format!("SELECT name,type FROM {}.sqlite_schema WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' ORDER BY name",ident(&ns)))?;
+        for object in
+            objects.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        {
+            let (table, kind) = object?;
+            if let Ok(rows) = columns.query_map([&table, &ns], |r| r.get(0)) {
+                schema
+                    .columns
+                    .insert(table.clone(), rows.flatten().collect());
+            }
+            if kind == "view" {
+                schema.views.push(table)
+            } else {
+                schema.tables.push(table)
+            }
+        }
+        out.namespaces
+            .insert(ns, Arc::new(crate::server::Namespace::ready(schema)));
     }
     // Load SQLite links once per catalog. An omitted target column denotes
     // the corresponding primary-key column in the parent table.

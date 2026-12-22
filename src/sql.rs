@@ -1,8 +1,11 @@
 //! Lex only for editor boundaries and suggestions. Run All passes the original
 //! script to the driver's native batch implementation.
+mod scope;
+#[cfg(test)]
+mod tests;
 use std::ops::Range;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
     Pg,
     My,
@@ -290,7 +293,16 @@ pub fn complete(
     let before = parts.partition_point(|t| t.range.end <= start);
     let get = |i: usize| parts.get(i).map_or("", |t| &source[t.range.clone()]);
     let prev = before.checked_sub(1).map_or("", get);
-    let qualifier = (prev == "." && before >= 2).then(|| name(get(before - 2)));
+    let normalized = |text: &str| {
+        if d == Dialect::Pg && !text.starts_with('"') {
+            text.to_ascii_lowercase()
+        } else {
+            name(text)
+        }
+    };
+    let qualifier = (prev == "." && before >= 2).then(|| normalized(get(before - 2)));
+    let qualified_ns = (qualifier.is_some() && before >= 4 && get(before - 3) == ".")
+        .then(|| normalized(get(before - 4)));
     if !explicit && qualifier.is_none() && prefix.chars().count() < 2 {
         return None;
     }
@@ -298,41 +310,59 @@ pub fn complete(
         prev.to_ascii_uppercase().as_str(),
         "FROM" | "JOIN" | "UPDATE" | "INTO" | "TABLE" | "REFERENCES"
     );
-    let mut aliases = Vec::new();
-    for i in 0..parts.len() {
-        if !matches!(
-            get(i).to_ascii_uppercase().as_str(),
-            "FROM" | "JOIN" | "UPDATE" | "INTO"
-        ) {
-            continue;
-        }
-        let mut j = i + 1;
-        if get(j + 1) == "." {
-            if !name(get(j)).eq_ignore_ascii_case(namespace) {
+    // Keep the lexical fallback for DML and incomplete statements the parser
+    // cannot recover. Never collect aliases across subquery boundaries.
+    let parsed = (parts.len() <= 4096)
+        .then(|| scope::resolve(source, start..end, d, schema, namespace))
+        .flatten();
+    let fallback = parsed.is_none();
+    let mut context = parsed.unwrap_or_default();
+    if fallback {
+        let mut depth = 0usize;
+        for i in 0..parts.len() {
+            match get(i) {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth != 0 {
                 continue;
             }
-            j += 2;
+            if !matches!(
+                get(i).to_ascii_uppercase().as_str(),
+                "FROM" | "JOIN" | "UPDATE" | "INTO"
+            ) {
+                continue;
+            }
+            let mut j = i + 1;
+            let mut ns = namespace.to_string();
+            if get(j + 1) == "." {
+                ns = normalized(get(j));
+                j += 2;
+            }
+            let table = normalized(get(j));
+            if table.is_empty() || table == "(" {
+                continue;
+            }
+            j += 1;
+            if get(j).eq_ignore_ascii_case("AS") {
+                j += 1
+            }
+            let alias = if parts
+                .get(j)
+                .is_some_and(|t| matches!(t.kind, Kind::Word | Kind::Quoted))
+                && !KEYWORDS
+                    .split_whitespace()
+                    .any(|s| s.eq_ignore_ascii_case(get(j)))
+            {
+                normalized(get(j))
+            } else {
+                table.clone()
+            };
+            let mut rel = scope::Relation::table(schema, namespace, &ns, table, d);
+            rel.alias = alias;
+            context.tables.push(rel);
         }
-        let table = name(get(j));
-        if table.is_empty() || table == "(" {
-            continue;
-        }
-        j += 1;
-        if get(j).eq_ignore_ascii_case("AS") {
-            j += 1
-        }
-        let alias = if parts
-            .get(j)
-            .is_some_and(|t| matches!(t.kind, Kind::Word | Kind::Quoted))
-            && !KEYWORDS
-                .split_whitespace()
-                .any(|s| s.eq_ignore_ascii_case(get(j)))
-        {
-            name(get(j))
-        } else {
-            table.clone()
-        };
-        aliases.push((alias, table));
     }
     let mut items = Vec::new();
     let matches = |label: &str| {
@@ -356,37 +386,48 @@ pub fn complete(
             });
         }
     };
-    let schema_prefix = qualifier
-        .as_ref()
-        .is_some_and(|s| s.eq_ignore_ascii_case(namespace));
-    if !table_context && !schema_prefix {
-        if let Some(q) = &qualifier
-            && !aliases.iter().any(|(a, _)| a.eq_ignore_ascii_case(q))
-        {
-            aliases.push((q.clone(), q.clone()));
+    let target = qualifier.as_deref();
+    let schema_prefix = target
+        .filter(|q| {
+            qualified_ns.is_none() && !context.tables.iter().any(|r| scope::same(&r.alias, q, d))
+        })
+        .and_then(|ns| scope::namespace(schema, namespace, ns, d));
+    if let Some(common) = &context.using {
+        for col in common {
+            add(col, "USING", identifier(col, d));
         }
-        for (alias, table) in &aliases {
-            if qualifier
-                .as_ref()
-                .is_some_and(|q| !q.eq_ignore_ascii_case(alias))
-            {
+    } else if !table_context && schema_prefix.is_none() {
+        if let Some(q) = target
+            && (qualified_ns.is_some() || context.tables.is_empty())
+            && let Some(cols) = scope::namespace(
+                schema,
+                namespace,
+                qualified_ns.as_deref().unwrap_or(namespace),
+                d,
+            )
+            .and_then(|s| scope::columns(s, q, d))
+        {
+            context.tables = vec![scope::Relation::new(q.to_owned(), cols.clone())];
+        }
+        if target.is_none()
+            && let Some(output) = &context.outputs
+        {
+            for col in output.columns() {
+                add(col, "Output", identifier(col, d))
+            }
+        }
+        for rel in &context.tables {
+            let alias = &rel.alias;
+            if target.is_some_and(|q| !scope::same(alias, q, d)) {
                 continue;
             }
-            if let Some(cols) = schema.columns.get(table).or_else(|| {
-                schema
-                    .columns
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(table))
-                    .map(|(_, cols)| cols)
-            }) {
-                for c in cols.iter().filter(|c| matches(c)).take(100) {
-                    let insert = if qualifier.is_none() && aliases.len() > 1 {
-                        format!("{}.{}", identifier(alias, d), identifier(c, d))
-                    } else {
-                        identifier(c, d)
-                    };
-                    add(c, alias, insert);
-                }
+            for c in rel.columns().iter().filter(|c| matches(c)).take(100) {
+                let insert = if target.is_none() && context.tables.len() > 1 && !alias.is_empty() {
+                    format!("{}.{}", identifier(alias, d), identifier(c, d))
+                } else {
+                    identifier(c, d)
+                };
+                add(c, alias, insert);
             }
         }
         if qualifier.is_none() {
@@ -410,12 +451,23 @@ pub fn complete(
             }
         }
     }
-    if qualifier.is_none() || schema_prefix {
+    if context.using.is_none() && (target.is_none() || schema_prefix.is_some()) {
+        if target.is_none() {
+            for rel in &context.ctes {
+                add(&rel.alias, "CTE", identifier(&rel.alias, d));
+            }
+        }
+        let schema = schema_prefix.unwrap_or(schema);
         for table in schema.tables.iter().filter(|t| matches(t)).take(100) {
             add(table, "Table", identifier(table, d));
         }
         for view in schema.views.iter().filter(|t| matches(t)).take(100) {
             add(view, "View", identifier(view, d));
+        }
+        if target.is_none() && table_context {
+            for ns in schema.namespaces.keys().filter(|k| matches(k)).take(100) {
+                add(ns, "Schema", identifier(ns, d));
+            }
         }
     }
 
@@ -427,7 +479,7 @@ pub fn complete(
 }
 
 #[cfg(test)]
-mod tests {
+mod lexical_tests {
     use super::{Dialect::*, current, statements};
     #[test]
     fn caret_at_separator_and_trailing_comment() {

@@ -92,6 +92,7 @@ impl Workspace {
             selection: Default::default(),
             menu: None,
             completion: None,
+            completion_task: None,
             grid_menu_anchors: Default::default(),
             dialog: None,
             edit: None,
@@ -374,7 +375,7 @@ impl Workspace {
         }
     }
     pub(super) fn activate(&mut self, i: usize, cx: &mut Cx) {
-        self.completion = None;
+        self.dismiss_completion();
         if self.tabs.is_empty() {
             self.active = 0;
             self.selected_node.clear();
@@ -465,7 +466,7 @@ impl Workspace {
         {
             action = NewConnection;
         }
-        self.completion = None;
+        self.dismiss_completion();
         let previous_menu = self.menu.take();
         if !matches!(action, ApplyLimit | CancelLimit | Noop) {
             self.limit_input = None;

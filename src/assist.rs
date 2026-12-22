@@ -1,31 +1,87 @@
 use super::*;
 
 impl Workspace {
+    pub(super) fn dismiss_completion(&mut self) {
+        // Dropping the foreground task cancels its timer / delivery even if a
+        // metadata read is already finishing on the background executor.
+        self.completion_task = None;
+        self.completion = None;
+    }
+
     pub(super) fn update_completion(&mut self, explicit: bool, cx: &mut Cx) {
-        let t = self.tab();
-        let f = t.editor.read(cx);
-        self.completion =
-            if !t.history && !t.expanded && t.table.is_none() && f.can_complete(explicit) {
-                let p = self.profile();
-                let ns = match p.kind.as_str() {
-                    "PostgreSQL" => t.target.schema_name(p),
-                    "SQLite" => "main",
-                    _ => &t.target.db,
-                };
-                sql::complete(
-                    &f.value,
-                    f.cursor,
-                    sql::Dialect::for_engine(&p.kind),
-                    self.session()
-                        .map(|s| &s.schema)
-                        .unwrap_or(&Schema::default()),
-                    ns,
-                    explicit,
-                )
-            } else {
-                None
+        self.dismiss_completion();
+        cx.notify();
+        let tab = self.tab();
+        let field = tab.editor.read(cx);
+        if tab.history
+            || tab.expanded
+            || tab.table.is_some()
+            || !field.can_complete(explicit)
+            || field.value.len() > if explicit { 1_048_576 } else { 256_000 }
+        {
+            return;
+        }
+        if !explicit {
+            let mut prev = field.value[..field.cursor].chars().rev();
+            let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+            let last = prev.next();
+            if last != Some('.')
+                && !(last.is_some_and(word) && prev.next().is_some_and(|c| word(c) || c == '.'))
+            {
+                return;
+            }
+        }
+        let id = tab.id;
+        let at = field.cursor;
+        let profile = self.profile();
+        let dialect = sql::Dialect::for_engine(&profile.kind);
+        let ns = match dialect {
+            sql::Dialect::Pg => tab.target.schema_name(profile),
+            sql::Dialect::Lite => "main",
+            sql::Dialect::My => &tab.target.db,
+        }
+        .to_owned();
+        let snapshot = self.session().map(|s| s.schema.clone());
+        self.completion_task = Some(cx.spawn(async move |view, cx| {
+            if !explicit {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(55))
+                    .await;
+            }
+            let Ok(Some(text)) = view.update(cx, |s, cx| {
+                let t = s.tab();
+                let f = t.editor.read(cx);
+                (t.id == id && f.cursor == at && f.can_complete(true)).then(|| f.value.clone())
+            }) else {
+                let _ = view.update(cx, |s, _| s.completion_task = None);
+                return;
             };
-        cx.notify()
+            let schema = snapshot.clone().unwrap_or_default();
+            let result = cx
+                .background_executor()
+                .spawn(async move { sql::complete(&text, at, dialect, &schema, &ns, explicit) })
+                .await;
+            let _ = view.update(cx, |s, cx| {
+                let t = s.tab();
+                let f = t.editor.read(cx);
+                let same_catalog = match (&snapshot, s.session()) {
+                    (None, None) => true,
+                    (Some(old), Some(session)) => Arc::ptr_eq(old, &session.schema),
+                    _ => false,
+                };
+                if same_catalog
+                    && t.id == id
+                    && f.cursor == at
+                    && f.can_complete(true)
+                    && s.menu.is_none()
+                    && s.dialog.is_none()
+                {
+                    s.completion = result;
+                    cx.notify();
+                }
+                s.completion_task = None;
+            });
+        }));
     }
     fn accept_completion(&mut self, i: usize, w: &mut Window, cx: &mut Cx) {
         if let Some(c) = self.completion.take()
@@ -52,6 +108,8 @@ impl Workspace {
         let k = &e.keystroke;
         if k.modifiers.control && k.key == "space" {
             self.update_completion(true, cx);
+        } else if k.key == "escape" && self.completion_task.is_some() {
+            self.dismiss_completion();
         } else if let Some(c) = self.completion.as_mut() {
             if k.modifiers.control || k.modifiers.platform || k.modifiers.alt || k.modifiers.shift {
                 self.completion = None;

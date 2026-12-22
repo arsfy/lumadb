@@ -15,8 +15,10 @@ use std::{
     time::Duration,
 };
 mod design;
+mod namespace;
 pub use design::preview;
 pub(crate) use design::temporal;
+pub(crate) use namespace::Namespace;
 mod rows;
 pub use rows::delete_sql;
 
@@ -38,6 +40,7 @@ enum Wire {
     My(MySqlConnection),
     Pg(PgConnection),
 }
+#[derive(Clone)]
 enum Options {
     My(MySqlConnectOptions),
     Pg(PgConnectOptions),

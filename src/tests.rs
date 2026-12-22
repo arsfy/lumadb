@@ -2014,6 +2014,7 @@ fn click_filters_and_shift_sort(cx: &mut TestAppContext) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn editor_completion_and_statement_controls(cx: &mut TestAppContext) {
+    let clock = cx.executor();
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, NewQuery);
@@ -2022,17 +2023,27 @@ fn editor_completion_and_statement_controls(cx: &mut TestAppContext) {
     };
     cx.simulate_keystrokes("s e l");
     cx.run_until_parked();
+    clock.advance_clock(std::time::Duration::from_millis(60));
+    cx.run_until_parked();
     menu_click(cx, "sql-suggestion-0");
     assert_eq!(text(cx), "SELECT");
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(text(cx), "sel");
-    cx.simulate_keystrokes("ctrl-shift-z space c o u tab");
+    cx.simulate_keystrokes("ctrl-shift-z space c o u");
+    cx.run_until_parked();
+    clock.advance_clock(std::time::Duration::from_millis(60));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
     assert_eq!(text(cx), "SELECT COUNT()");
     cx.simulate_keystrokes("1");
     assert_eq!(text(cx), "SELECT COUNT(1)");
-    cx.simulate_keystrokes("end space ctrl-space down up escape");
+    cx.simulate_keystrokes("end space ctrl-space");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(view.read(cx).completion.is_some()));
+    cx.simulate_keystrokes("down up escape");
     cx.update(|_, cx| assert!(view.read(cx).completion.is_none()));
     cx.simulate_keystrokes("ctrl-space");
+    cx.run_until_parked();
     cx.update(|_, cx| assert!(view.read(cx).completion.is_some()));
     cx.simulate_keystrokes("escape");
     perform(
@@ -2147,4 +2158,51 @@ fn encrypted_history_is_opt_in_scoped_and_clearable(cx: &mut TestAppContext) {
     assert!(read().unwrap().1.is_empty());
     menu_click(cx, "history-keep");
     assert!(read().is_none());
+}
+
+#[gpui::test]
+fn completion_debounces_and_discards_stale_requests(cx: &mut TestAppContext) {
+    let clock = cx.executor();
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view,cx,Open("".into(),"WITH sales AS (SELECT total_amount AS amount FROM orders) SELECT * FROM sales s WHERE s".into()));
+    cx.simulate_keystrokes("ctrl-end");
+    cx.simulate_input(".");
+    cx.run_until_parked();
+    let advance = |cx: &mut VisualTestContext, ms| {
+        clock.advance_clock(std::time::Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    advance(cx, 40);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.completion.is_none());
+        assert!(s.completion_task.is_some());
+        assert!(s.busy.is_none());
+    });
+    cx.simulate_input("a");
+    cx.run_until_parked();
+    advance(cx, 30);
+    cx.update(|_, cx| assert!(view.read(cx).completion.is_none()));
+    advance(cx, 30);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let c = s
+            .completion
+            .as_ref()
+            .expect("current prefix after debounce");
+        assert_eq!(c.items[0].insert, "amount");
+        assert_eq!(&s.tab().editor.read(cx).value[c.range.clone()], "a");
+    });
+    cx.simulate_keystrokes("m escape");
+    advance(cx, 100);
+    cx.update(|_, cx| assert!(view.read(cx).completion.is_none()));
+    cx.simulate_keystrokes("o");
+    perform(&view, cx, NewQuery);
+    advance(cx, 100);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.completion.is_none() && s.completion_task.is_none());
+        assert!(s.tab().editor.read(cx).value.is_empty());
+    });
 }
