@@ -16,6 +16,18 @@ impl Workspace {
         } else {
             Settings::load()
         };
+        cx.observe_window_bounds(w, |s, _, cx| {
+            if s.menu.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_activation(w, |s, w, cx| {
+            if !w.is_window_active() && s.menu.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         settings.profiles[0].online = true;
         let target = Target::new(0, &settings.profiles[0].databases[0]);
         let focus = cx.focus_handle();
@@ -46,8 +58,11 @@ impl Workspace {
             sidebar: true,
             opened: HashSet::from(["p0".into(), target.key(), format!("{}Tables", target.key())]),
             selected_node: format!("{}orders", target.key()),
+            viewport_height: 802.,
             editor_height: None,
+            limit_input: None,
             drag: None,
+            resize_column: None,
             selection: Default::default(),
             menu: None,
             grid_menu_anchors: Default::default(),
@@ -165,6 +180,14 @@ impl Workspace {
             let (db, sql, result, schema, elapsed, changed) = task.await;
             let _ = view.update(cx, |s, cx| {
                 s.busy = None;
+                if s.menu.as_ref().is_some_and(|m| {
+                    matches!(
+                        m.target,
+                        Some(menu::TargetMenu::Cell(..) | menu::TargetMenu::Column(_))
+                    )
+                }) {
+                    s.menu = None;
+                }
                 let session = s.sessions.get_mut(&target).unwrap();
                 session.transaction = !db.is_autocommit();
                 session.db = Some(db);
@@ -196,7 +219,8 @@ impl Workspace {
                         Ok(data) => {
                             tab.error.clear();
                             tab.error_sql.clear();
-                            let same_grid = tab.data.source == data.source
+                            let same_grid = !data.source.is_empty()
+                                && tab.data.source == data.source
                                 && tab
                                     .data
                                     .cols
@@ -221,6 +245,12 @@ impl Workspace {
                             tab.data = data;
                         }
                         Err(e) => {
+                            if mode == RunMode::Editor {
+                                tab.data = Output::default();
+                                tab.selected = None;
+                                tab.filter = None;
+                                tab.hidden.clear();
+                            }
                             tab.error = e.to_string();
                             tab.error_sql = sql;
                             tab.messages = true;
@@ -264,6 +294,8 @@ impl Workspace {
         let tab = self.tab();
         if !tab.data.source.is_empty() {
             self.run(tab.data.source.clone(), tab.data.page.clone(), mode, cx)
+        } else if tab.data.explain {
+            self.run(tab.data.executed.clone(), self.first(), mode, cx);
         } else if let Some(t) = &tab.table
             && !t.is_empty()
         {
@@ -273,6 +305,12 @@ impl Workspace {
     pub(super) fn repage(&mut self, page: Page, cx: &mut Cx) {
         if !self.tab().data.source.is_empty() {
             self.run(self.tab().data.source.clone(), page, RunMode::Page, cx)
+        } else {
+            let t = self.tab_mut();
+            t.data.refine(page);
+            t.selected = None;
+            t.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
         }
     }
     fn load_active(&mut self, cx: &mut Cx) {
@@ -311,6 +349,10 @@ impl Workspace {
         if !entries.is_empty() {
             self.menu = Some(Menu {
                 kind: MenuKind::Plain,
+                highlighted: true,
+                target: None,
+                scroll: ScrollHandle::new(),
+                breaks: vec![],
                 child: None,
                 title: None,
                 pos: w.mouse_position(),
@@ -320,7 +362,11 @@ impl Workspace {
         }
     }
     pub(super) fn action(&mut self, mut action: Action, w: &mut Window, cx: &mut Cx) {
+        self.resize_column = None;
         let previous_menu = self.menu.take();
+        if !matches!(action, ApplyLimit | CancelLimit | Noop) {
+            self.limit_input = None;
+        }
         if !self.before_grid_action(&mut action, w, cx) {
             return;
         }
@@ -458,24 +504,18 @@ impl Workspace {
                 self.tab().editor.read(cx).focus.clone().focus(w, cx);
             }
             Switch(i) => self.activate(i, cx),
-            Close(i) => {
-                if self.tabs[i].designer.as_ref().is_some_and(|d| d.dirty(cx)) {
-                    let mut d = Dialog::new(Form::CloseDraft(i), "Close Tab", "Discard");
-                    d.info = "Discard unsaved structure changes and close this tab?".into();
-                    self.dialog = Some(d);
-                    cx.notify();
-                    return;
-                }
-                if self.tabs.len() == 1 {
-                    self.query(target, String::new(), String::new(), cx);
-                }
-                self.tabs.remove(i);
-                let current = self
-                    .active
-                    .saturating_sub(usize::from(i < self.active))
-                    .min(self.tabs.len() - 1);
-                self.activate(current, cx);
+            Close(i) => self.confirm_close(i, false, w, cx),
+            CloseOthers(i) => self.confirm_close(i, true, w, cx),
+            RefreshTab(i) => {
+                self.tabs[i].stale = true;
+                self.activate(i, cx);
             }
+            SelectSql => editor.update(cx, |f, cx| {
+                f.focus.focus(w, cx);
+                f.select_all();
+                w.notify_text_selection_changed(&f.focus);
+                cx.notify()
+            }),
             Toggle(k) => {
                 if !self.opened.remove(&k) {
                     self.opened.insert(k);
@@ -597,7 +637,14 @@ impl Workspace {
                 w,
                 vec![
                     ("Run All".into(), RunAll),
-                    ("Run Selection".into(), RunSelection),
+                    (
+                        "Run Selection".into(),
+                        if editor.read(cx).selection().trim().is_empty() {
+                            Noop
+                        } else {
+                            RunSelection
+                        },
+                    ),
                     ("Explain Query Plan".into(), Explain),
                     ("Format SQL".into(), Format),
                 ],
@@ -617,7 +664,7 @@ impl Workspace {
                         ..Default::default()
                     },
                 );
-                f.set(sql, cx)
+                f.replace_all(&sql, w, cx)
             }),
             Transaction => self.popup(
                 w,
@@ -636,7 +683,30 @@ impl Workspace {
                 page.index = index;
                 self.repage(page, cx)
             }
-            Limit(0) => self.panel_action(Limit(0), w, cx),
+            Limit(0) => {
+                let input = Field::new(cx, &page.size.to_string(), "", false);
+                input.update(cx, |f, cx| {
+                    f.select_all();
+                    f.focus.focus(w, cx);
+                });
+                self.limit_input = Some(input);
+            }
+            CancelLimit => {
+                self.limit_input = None;
+                self.focus.focus(w, cx);
+            }
+            ApplyLimit => {
+                if let Some(input) = &self.limit_input {
+                    let value = input.read(cx).value.trim().parse::<usize>();
+                    if let Ok(n @ 1..=10000) = value {
+                        self.focus.focus(w, cx);
+                        self.action(Limit(n), w, cx);
+                    } else {
+                        input.read(cx).focus.clone().focus(w, cx);
+                        self.toast("Enter a page size from 1 to 10,000", cx);
+                    }
+                }
+            }
             Limit(n) => {
                 self.settings.limit = n;
                 self.persist(cx);
@@ -645,14 +715,30 @@ impl Workspace {
                 self.repage(page, cx)
             }
             PageMenu => {
-                let mut items: Vec<_> = [25, 50, 100, 250, 500, 1000, 5000, 10000]
+                let mut presets = vec![
+                    20,
+                    25,
+                    50,
+                    100,
+                    200,
+                    250,
+                    500,
+                    1000,
+                    2000,
+                    5000,
+                    10000,
+                    page.size.max(1),
+                ];
+                presets.sort_unstable();
+                presets.dedup();
+                let mut items: Vec<_> = presets
                     .into_iter()
                     .map(|n| (format!("{n} per page"), Limit(n)))
                     .collect();
                 items.push(("Custom…".into(), Limit(0)));
                 self.popup(w, items)
             }
-            Filter(field) => self.open_filter(field, None, w, cx),
+            Filter(field) => self.open_filter(field, Some(String::new()), w, cx),
             FilterValue(i, value) => self.open_filter(Some(i), Some(value), w, cx),
             FilterMenu => {
                 let mut items = vec![("All columns".to_string(), FilterField(None))];
@@ -778,6 +864,20 @@ impl Workspace {
     pub(super) fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx) {
         let k = &e.keystroke;
         let cmd = k.modifiers.platform || k.modifiers.control;
+        if !cmd
+            && self.menu.is_none()
+            && self.dialog.is_none()
+            && self.edit.is_none()
+            && self.focus.is_focused(w)
+            && !self.tab().structure
+            && !self.tab().messages
+            && !self.tab().history
+            && self.resize_key(&k.key, k.modifiers.shift, w, cx)
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let selected = self
             .tab()
             .selected
@@ -796,6 +896,12 @@ impl Workspace {
             };
             let n = menu.entries.len();
             match k.key.as_str() {
+                "home" | "end" if menu.kind == MenuKind::Plain => {
+                    let home = k.key == "home";
+                    menu.index = if home { n - 1 } else { 0 };
+                    menu.step(home);
+                    Noop
+                }
                 "left" | "right" if menu.kind == MenuKind::Sort && menu.index < n - 1 => {
                     menu.index = menu.index / 2 * 2 + usize::from(k.key == "right");
                     Noop
@@ -808,21 +914,33 @@ impl Workspace {
                     Noop
                 }
                 "up" => {
-                    menu.index = (menu.index + n - 1) % n;
+                    menu.step(false);
                     Noop
                 }
                 "down" => {
-                    menu.index = (menu.index + 1) % n;
+                    menu.step(true);
                     Noop
                 }
-                "right" if matches!(menu.entries[menu.index].1, Submenu(_)) => {
+                "right" if menu.highlighted && matches!(menu.entries[menu.index].1, Submenu(_)) => {
                     menu.entries[menu.index].1.clone()
                 }
-                "enter" => menu.entries[menu.index].1.clone(),
+                "left" | "right" => Noop,
+                "enter" | "space" if menu.highlighted => menu.entries[menu.index].1.clone(),
+                "enter" | "space" => Noop,
                 _ => {
                     self.menu = None;
                     Noop
                 }
+            }
+        } else if self
+            .limit_input
+            .as_ref()
+            .is_some_and(|f| f.read(cx).focus.is_focused(w))
+        {
+            match k.key.as_str() {
+                "enter" => ApplyLimit,
+                "escape" | "tab" => CancelLimit,
+                _ => return,
             }
         } else if let Some(edit) = &self.edit {
             match k.key.as_str() {

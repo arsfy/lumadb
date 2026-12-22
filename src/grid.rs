@@ -117,7 +117,11 @@ impl Workspace {
         self.repage(page, cx);
     }
     fn row_height(&self) -> f32 {
-        if self.settings.dense { 28. } else { 37.5 }
+        if self.settings.dense {
+            28.
+        } else {
+            (self.viewport_height * 0.0415 / 0.89).clamp(33., 40.)
+        }
     }
     fn widths_key(&self) -> String {
         let t = self.tab();
@@ -188,7 +192,11 @@ impl Workspace {
             )
         };
         let bar = row()
-            .h(px(42.))
+            .h(px(if self.viewport_height <= 721. {
+                38.
+            } else {
+                42.
+            }))
             .px(px(11.))
             .bg(p.bar)
             .flex_none()
@@ -261,11 +269,20 @@ impl Workspace {
         let label = if self.busy.is_some() {
             "Running…".into()
         } else if error {
-            "Error".into()
+            "Query failed".into()
         } else if out.executed.is_empty() {
             "Ready".into()
         } else {
-            format!("{} rows  ·  {:.1} ms", out.rows.len(), out.elapsed)
+            if out.cols.is_empty() {
+                format!("Success  ·  {:.1} ms", out.elapsed)
+            } else {
+                format!(
+                    "{} row{}  ·  {:.1} ms",
+                    out.rows.len(),
+                    if out.rows.len() == 1 { "" } else { "s" },
+                    out.elapsed
+                )
+            }
         };
         bar.child(section("Results", "table-2", !t.messages, Messages(false)))
             .child(section(
@@ -274,36 +291,42 @@ impl Workspace {
                 t.messages,
                 Messages(true),
             ))
-            .child(vline(p))
-            .child(
-                row()
-                    .gap(px(7.))
-                    .ml(px(5.))
-                    .text_size(px(12.))
-                    .text_color(p.dim)
-                    .child(icon(
-                        if error {
-                            "circle-exclamation-point"
-                        } else {
-                            "circle-check"
-                        },
-                        14.,
-                        if error { rgb(0xe9505f) } else { p.green },
-                    ))
-                    .child(label),
+            .when(
+                error || self.busy.is_some() || !out.executed.is_empty(),
+                |bar| {
+                    bar.child(vline(p)).child(
+                        row()
+                            .gap(px(7.))
+                            .ml(px(5.))
+                            .text_size(px(12.))
+                            .text_color(p.dim)
+                            .child(icon(
+                                if error {
+                                    "circle-exclamation-point"
+                                } else {
+                                    "circle-check"
+                                },
+                                14.,
+                                if error { rgb(0xe9505f) } else { p.green },
+                            ))
+                            .child(label),
+                    )
+                },
             )
             .child(gap())
-            .child(
-                btn(p, "search", "", ToggleSearch, cx)
-                    .when(t.filter.is_some(), |r| r.bg(p.selected)),
-            )
-            .child(
-                btn(p, "list-filter", "", ToggleFilter, cx)
-                    .when(t.filter.as_ref().is_some_and(|f| f.field.is_some()), |r| {
-                        r.bg(p.selected)
-                    }),
-            )
-            .child(btn(p, "download", "", Export, cx))
+            .when(!t.messages && !out.cols.is_empty(), |bar| {
+                bar.child(
+                    btn(p, "search", "", ToggleSearch, cx)
+                        .when(t.filter.is_some(), |r| r.bg(p.selected)),
+                )
+                .child(
+                    btn(p, "list-filter", "", ToggleFilter, cx)
+                        .when(t.filter.as_ref().is_some_and(|f| f.field.is_some()), |r| {
+                            r.bg(p.selected)
+                        }),
+                )
+                .child(btn(p, "download", "", Export, cx))
+            })
             .child(btn(p, "scroll-text", "", Log, cx).when(t.log, |r| r.bg(p.selected)))
             .child(vline(p))
             .child(btn(
@@ -333,7 +356,11 @@ impl Workspace {
         let right = page.index + 1 < count && self.busy.is_none();
         let button = |name: &str, action| btn(p, name, "", action, cx).px(px(5.));
         let mut footer = row()
-            .h(px(38.))
+            .h(px(if self.viewport_height <= 721. {
+                34.
+            } else {
+                38.
+            }))
             .flex_none()
             .px(px(12.))
             .gap(px(2.))
@@ -385,7 +412,11 @@ impl Workspace {
         footer = footer
             .child(button(
                 "refresh-cw",
-                if self.busy.is_some() { Noop } else { Refresh },
+                if self.busy.is_some() || !t.can_refresh() {
+                    Noop
+                } else {
+                    Refresh
+                },
             ))
             .child(vline(p));
         if let Some(d) = &self.edit {
@@ -435,13 +466,28 @@ impl Workspace {
         footer
             .child(gap())
             .when(!out.source.is_empty(), |d| {
-                d.child(
-                    btn(p, "", &format!("{} per page", page.size), PageMenu, cx).child(icon(
-                        "chevron-down",
-                        12.,
-                        p.dim,
-                    )),
-                )
+                if let Some(input) = &self.limit_input {
+                    d.child(
+                        row()
+                            .flex_none()
+                            .gap(px(3.))
+                            .child(
+                                field_box(p, input)
+                                    .debug_selector(|| "page-size-input".into())
+                                    .w(px(72.))
+                                    .flex_none()
+                                    .h(px(26.)),
+                            )
+                            .child(button("check", ApplyLimit))
+                            .child(button("x", CancelLimit)),
+                    )
+                } else {
+                    d.child(
+                        btn(p, "", &format!("{} per page", page.size), PageMenu, cx)
+                            .debug_selector(|| "page-size".into())
+                            .child(icon("chevron-down", 12., p.dim)),
+                    )
+                }
             })
             .child(vline(p))
             .child(button("chevrons-left", if left { Page(0) } else { Noop }))
@@ -521,6 +567,60 @@ impl Workspace {
         }
         cols
     }
+    pub(super) fn resize_key(&mut self, key: &str, shift: bool, w: &Window, cx: &mut Cx) -> bool {
+        if key == "escape" {
+            return self.resize_column.take().is_some();
+        }
+        if key != "tab"
+            && (self.resize_column.is_none() || !matches!(key, "left" | "right" | "enter"))
+        {
+            return false;
+        }
+        let width = f32::from(self.tab().horizontal.bounds().size.width);
+        let mut columns = self.layout_columns(width);
+        let n = columns.len();
+        if n == 0 {
+            return false;
+        }
+        let current = columns
+            .iter()
+            .position(|(i, _, _)| Some(*i) == self.resize_column);
+        let index = if key == "tab" {
+            if shift {
+                (current.unwrap_or(0) + n - 1) % n
+            } else {
+                current.map_or(0, |i| (i + 1) % n)
+            }
+        } else if let Some(index) = current {
+            let (i, _, size) = &mut columns[index];
+            *size = match key {
+                "enter" => fit_column(&self.tab().data, *i, w),
+                "left" => (*size - 12.).max(56.),
+                _ => (*size + 12.).min(1400.),
+            };
+            for (_, k, size) in &columns {
+                self.settings.widths.insert(k.clone(), *size);
+            }
+            self.persist(cx);
+            index
+        } else {
+            return false;
+        };
+        self.resize_column = Some(columns[index].0);
+        let right = GUTTER + columns[..=index].iter().map(|c| c.2).sum::<f32>();
+        let scroll = &self.tab().horizontal;
+        let x = -f32::from(scroll.offset().x);
+        if width > 0. && (right < x + 7. || right > x + width) {
+            let left = if right > x + width {
+                right - width
+            } else {
+                (right - columns[index].2.min(width)).max(0.)
+            };
+            scroll.set_offset(point(px(-left), px(0.)));
+        }
+        true
+    }
+
     fn records(&self, width: f32, cx: &Cx) -> Div {
         let p = self.theme;
         let tab = self.tab();
@@ -569,6 +669,10 @@ impl Workspace {
                 .overflow_hidden()
                 .id(("grid-header", i))
                 .debug_selector(|| format!("header-{i}"))
+                .when(
+                    self.menu.as_ref().and_then(|m| m.target) == Some(menu::TargetMenu::Column(i)),
+                    |d| d.bg(p.selected),
+                )
                 .border_r_1()
                 .border_color(p.grid)
                 .hover(move |s| s.bg(p.hover))
@@ -589,6 +693,10 @@ impl Workspace {
                         .right_0()
                         .w(px(7.))
                         .h_full()
+                        .debug_selector(|| format!("resize-{i}"))
+                        .when(self.resize_column == Some(i), |d| {
+                            d.border_r_2().border_color(p.blue)
+                        })
                         .cursor(CursorStyle::ResizeColumn)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -597,6 +705,8 @@ impl Workspace {
                                 if !s.finish_edit(true, w, cx) {
                                     return;
                                 }
+                                s.focus.focus(w, cx);
+                                s.resize_column = Some(i);
                                 for (_, key, size) in s.layout_columns(width) {
                                     s.settings.widths.insert(key, size);
                                 }
@@ -615,18 +725,9 @@ impl Workspace {
                             }),
                         ),
                 );
-            header = header.child(context(
+            header = header.child(menu::context(
                 hit(cell, Sort(i), cx),
-                vec![
-                    ("Sort Ascending".into(), SortBy(Some((i, false)))),
-                    ("Sort Descending".into(), SortBy(Some((i, true)))),
-                    ("Clear Sort".into(), SortBy(None)),
-                    ("Filter…".into(), Filter(Some(i))),
-                    ("Copy Column Name".into(), Copy(c.name.clone())),
-                    ("Hide Column".into(), Hide(i)),
-                    ("Show All Columns".into(), ResetColumns),
-                    ("Reset Column Widths".into(), ResetWidths),
-                ],
+                menu::TargetMenu::Column(i),
                 cx,
             ));
         }
@@ -813,7 +914,9 @@ impl Workspace {
             );
             gutter = gutter.on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |s, _, w, cx| s.cell_menu(r, first, w, cx)),
+                cx.listener(move |s, _, w, cx| {
+                    s.open_context(menu::TargetMenu::Cell(r, first), w, cx)
+                }),
             );
         }
         line = line.child(gutter);
@@ -961,7 +1064,9 @@ impl Workspace {
                         )
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |s, _, w, cx| s.cell_menu(r, i, w, cx)),
+                            cx.listener(move |s, _, w, cx| {
+                                s.open_context(menu::TargetMenu::Cell(r, i), w, cx)
+                            }),
                         );
                 }
             }
@@ -992,39 +1097,6 @@ impl Workspace {
             );
         }
         line.into_any_element()
-    }
-    fn cell_menu(&mut self, r: usize, i: usize, w: &mut Window, cx: &mut Cx) {
-        cx.stop_propagation();
-        if self.edit.is_some() {
-            return;
-        }
-        self.action(PickCell(r, i), w, cx);
-        let out = &self.tab().data;
-        let v = out.visible(r, i);
-        let mut entries = vec![
-            ("Copy".into(), Copy(v.clone())),
-            ("Copy Column Name".into(), Copy(out.cols[i].name.clone())),
-        ];
-        if let Some(plan) = &out.editable {
-            entries.push(("Edit Row".into(), Inline(r, i)));
-            if plan.insert {
-                entries.push(("Add Row".into(), Edit(None, 0)));
-            }
-            entries.push(("Delete Row…".into(), Delete(r)));
-        }
-        entries.extend([
-            ("Filter by Value".into(), FilterValue(i, v)),
-            ("Sort Ascending".into(), SortBy(Some((i, false)))),
-            ("Sort Descending".into(), SortBy(Some((i, true)))),
-            ("Clear Sort".into(), SortBy(None)),
-            ("Hide Column".into(), Hide(i)),
-            ("Show All Columns".into(), ResetColumns),
-            ("Reset Column Widths".into(), ResetWidths),
-            ("Export Results…".into(), Export),
-            ("Refresh".into(), Refresh),
-        ]);
-        self.popup(w, entries);
-        cx.notify();
     }
     pub(super) fn grid(&self, width: f32, cx: &Cx) -> Div {
         let tab = self.tab();

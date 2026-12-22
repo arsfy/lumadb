@@ -1326,3 +1326,258 @@ fn export_script_and_database_options(cx: &mut TestAppContext) {
         )
     });
 }
+
+#[cfg(debug_assertions)]
+fn right_click(cx: &mut VisualTestContext, name: &'static str) {
+    let p = bounds(cx, name).center();
+    cx.simulate_mouse_down(p, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(p, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+}
+#[cfg(debug_assertions)]
+fn menu_click(cx: &mut VisualTestContext, name: &'static str) {
+    let p = bounds(cx, name).center();
+    cx.simulate_click(p, Modifiers::default());
+    cx.run_until_parked();
+}
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn editor_context_preserves_selection_and_keyboard_focus(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    let sql = "select 1;\nselect 42 as score;";
+    perform(&view, cx, Open("Demo".into(), sql.into()));
+    right_click(cx, "sql-editor");
+    cx.update(|_, cx| {
+        assert!(matches!(
+            view.read(cx).menu.as_ref().unwrap().entries[0].1,
+            Noop
+        ))
+    });
+    assert_eq!(
+        bounds(cx, "menu-label-Run Selection").left(),
+        bounds(cx, "menu-label-Run All").left()
+    );
+    assert!(bounds(cx, "separator-Copy SQL").top() > bounds(cx, "menu-Save Query…").bottom());
+    cx.simulate_keystrokes("end enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert_eq!(t.editor.read(cx).selection(), sql);
+    });
+    cx.simulate_keystrokes("ctrl-end shift-home");
+    right_click(cx, "sql-editor");
+    menu_click(cx, "menu-Copy SQL");
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "select 42 as score;"
+        )
+    });
+    right_click(cx, "sql-editor");
+    menu_click(cx, "menu-Run Selection");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "42"));
+    right_click(cx, "sql-editor");
+    menu_click(cx, "menu-Format SQL");
+    cx.update(|_, cx| assert!(view.read(cx).tab().editor.read(cx).value.contains("SELECT")));
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).value, sql));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn result_context_copies_raw_rows_and_filters_by_display(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    perform(
+        &view,
+        cx,
+        Open(
+            "Report".into(),
+            "SELECT 12.5 AS amount, NULL AS missing, '水' AS name UNION ALL SELECT 3, 4, '火'"
+                .into(),
+        ),
+    );
+    perform(&view, cx, RunAll);
+    perform(&view, cx, Hide(1));
+    for (item, text) in [
+        ("menu-Copy Value", "12.5"),
+        ("menu-Copy Row", "12.5\tNULL\t水"),
+    ] {
+        right_click(cx, "cell-0-0");
+        menu_click(cx, item);
+        cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), text));
+    }
+    right_click(cx, "cell-0-0");
+    assert_eq!(
+        bounds(cx, "menu-label-Copy Value").left(),
+        bounds(cx, "menu-label-Copy Row as JSON").left()
+    );
+    menu_click(cx, "menu-Copy Row as JSON");
+    cx.update(|_, cx| {
+        let row: serde_json::Value =
+            serde_json::from_str(&cx.read_from_clipboard().unwrap().text().unwrap()).unwrap();
+        assert_eq!(
+            row,
+            serde_json::json!({"amount":12.5,"missing":null,"name":"水"})
+        );
+    });
+    right_click(cx, "cell-0-0");
+    menu_click(cx, "menu-Filter by Value");
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert_eq!(t.data.page.filter, "12.50");
+        assert_eq!(t.data.total, 1);
+    });
+    perform(&view, cx, ClearFilter);
+    right_click(cx, "header-0");
+    menu_click(cx, "menu-Sort Ascending");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "3.00"));
+    right_click(cx, "header-0");
+    menu_click(cx, "menu-Refresh");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.page.sort, Some((0, false))));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn tab_menu_uses_clicked_query_and_confirms_drafts(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    right_click(cx, "tab-0");
+    menu_click(cx, "menu-Duplicate Query");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().editor.read(cx).value, crate::db::RECENT.trim());
+        assert!(s.tab().saved_name.is_none());
+    });
+    right_click(cx, "tab-1");
+    menu_click(cx, "menu-Close Other Tabs");
+    cx.update(|_, cx| {
+        assert!(
+            view.read(cx)
+                .dialog
+                .as_ref()
+                .unwrap()
+                .info
+                .contains("2 tabs")
+        )
+    });
+    perform(&view, cx, Cancel);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tabs.len(), 4));
+    perform(&view, cx, CloseOthers(1));
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tab().title, "orders");
+    });
+}
+
+#[gpui::test]
+fn local_filter_and_sort_never_replay_returning(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    perform(&view,cx,Open("Local".into(),"CREATE TABLE numbers(n INTEGER); INSERT INTO numbers VALUES (20),(3),(11) RETURNING n;".into()));
+    for a in [RunAll, SortBy(Some((0, false))), FilterValue(0, "1".into())] {
+        perform(&view, cx, a);
+    }
+    cx.update(|_, cx| {
+        let out = &view.read(cx).tab().data;
+        assert_eq!(out.total, 1);
+        assert_eq!(out.visible(0, 0), "11");
+    });
+    perform(&view, cx, ClearFilter);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().data.visible(0, 0), "3");
+        assert_eq!(s.tab().data.total, 3);
+        assert_eq!(
+            s.session()
+                .unwrap()
+                .db
+                .as_ref()
+                .unwrap()
+                .query_row("SELECT count(*) FROM numbers", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+    });
+}
+
+#[gpui::test]
+fn custom_limit_validates_and_can_be_cancelled(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    perform(&view, cx, Limit(0));
+    cx.simulate_keystrokes("0 enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(view.read(cx).limit_input.is_some()));
+    cx.simulate_keystrokes("ctrl-a 2 0 enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().data.rows.len(), 20);
+        assert!(s.limit_input.is_none());
+    });
+    perform(&view, cx, Limit(0));
+    cx.simulate_keystrokes("4 0 escape");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().data.page.size, 20);
+        assert!(s.limit_input.is_none());
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn column_keyboard_resize_and_fit(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    menu_click(cx, "resize-0");
+    let right = bounds(cx, "resize-0").center().x;
+    let next = bounds(cx, "resize-1").center().x;
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(bounds(cx, "resize-0").center().x, right + gpui::px(12.));
+    assert_eq!(bounds(cx, "resize-1").center().x, next + gpui::px(12.));
+    cx.simulate_keystrokes("tab left");
+    cx.run_until_parked();
+    assert_eq!(bounds(cx, "resize-1").center().x, next);
+    cx.simulate_keystrokes("shift-tab enter escape");
+    cx.run_until_parked();
+    assert_ne!(bounds(cx, "resize-0").center().x, right + gpui::px(12.));
+    cx.update(|_, cx| assert!(view.read(cx).resize_column.is_none()));
+}
+
+#[test]
+fn multiline_sql_runs_keep_utf8_boundaries() {
+    let sql = "/* 说明\nSELECT */ SELECT 'a''b\n中文' AS col";
+    let base = gpui::TextRun {
+        len: 0,
+        font: gpui::font("Menlo"),
+        color: gpui::rgb(0xffffff).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let mut highlight = crate::input::highlighter(sql, &base, true);
+    let mut start = 0;
+    let mut lines = vec![];
+    for line in sql.lines() {
+        let runs = highlight(start..start + line.len());
+        let mut end = 0;
+        for r in &runs {
+            end += r.len;
+            assert!(line.is_char_boundary(end));
+        }
+        assert_eq!(end, line.len());
+        lines.push(runs);
+        start += line.len() + 1;
+    }
+    assert_eq!(lines[0][0].color, lines[1][0].color);
+    assert_ne!(lines[1][0].color, lines[2][0].color);
+    assert_eq!(lines[1].last().unwrap().color, lines[2][0].color);
+}

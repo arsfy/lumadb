@@ -133,16 +133,7 @@ pub(super) fn hit<E: InteractiveElement + Styled>(d: E, a: Action, cx: &Cx) -> E
         }),
     )
 }
-pub(super) fn context<E: InteractiveElement>(d: E, items: Vec<(String, Action)>, cx: &Cx) -> E {
-    d.on_mouse_down(
-        MouseButton::Right,
-        cx.listener(move |s, _, w, cx| {
-            cx.stop_propagation();
-            s.popup(w, items.clone());
-            cx.notify()
-        }),
-    )
-}
+use menu::{TargetMenu, context};
 pub(super) fn btn(p: Theme, name: &str, label: &str, a: Action, cx: &Cx) -> Div {
     let text = !label.is_empty();
     let inactive = matches!(a, Noop);
@@ -219,14 +210,19 @@ pub(super) fn sql_code(p: Theme, sql: &str, size: f32) -> Div {
         underline: None,
         strikethrough: None,
     };
+    let mut highlight = input::highlighter(sql, &base, p.dark);
+    let mut start = 0;
     col()
         .flex_none()
         .text_size(px(size))
         .line_height(px(size * 1.6))
-        .children(sql.lines().map(|line| {
-            div().flex_none().min_h(px(size * 1.6)).child(
-                StyledText::new(line.to_owned()).with_runs(input::highlight(line, &base, p.dark)),
-            )
+        .children(sql.split('\n').map(|line| {
+            let runs = highlight(start..start + line.len());
+            start += line.len() + 1;
+            div()
+                .flex_none()
+                .min_h(px(size * 1.6))
+                .child(StyledText::new(line.to_owned()).with_runs(runs))
         }))
 }
 fn drag_area() -> Div {
@@ -244,7 +240,11 @@ impl Workspace {
         let p = self.theme;
         let label = |s: &'static str| if width >= 760. { s } else { "" };
         row()
-            .h(px(54.))
+            .h(px(if self.viewport_height <= 721. {
+                48.
+            } else {
+                54.
+            }))
             .bg(p.bar)
             .border_b_1()
             .border_color(p.line)
@@ -276,7 +276,11 @@ impl Workspace {
     fn tabs(&self, cx: &Cx) -> Div {
         let p = self.theme;
         let mut strip = row()
-            .h(px(39.))
+            .h(px(if self.viewport_height <= 721. {
+                36.
+            } else {
+                39.
+            }))
             .bg(p.strip)
             .border_b_1()
             .border_color(p.line)
@@ -309,6 +313,10 @@ impl Workspace {
                     current,
                     |d| d.bg(p.bar),
                     |d| d.hover(move |d| d.bg(p.hover)),
+                )
+                .when(
+                    self.menu.as_ref().and_then(|m| m.target) == Some(TargetMenu::Tab(i)),
+                    |d| d.bg(p.selected),
                 )
                 .child(icon(name, 15., p.blue))
                 .child(
@@ -346,11 +354,8 @@ impl Workspace {
                     cx,
                 ));
             strip = strip.child(context(
-                hit(tab, Switch(i), cx),
-                vec![
-                    ("Close Tab".into(), Close(i)),
-                    ("New Query".into(), NewQuery),
-                ],
+                hit(tab.debug_selector(|| format!("tab-{i}")), Switch(i), cx),
+                TargetMenu::Tab(i),
                 cx,
             ));
         }
@@ -397,7 +402,11 @@ impl Workspace {
             )
         };
         row()
-            .h(px(49.))
+            .h(px(if self.viewport_height <= 721. {
+                44.
+            } else {
+                49.
+            }))
             .flex_none()
             .px(px(14.))
             .bg(p.bar)
@@ -805,7 +814,11 @@ impl Workspace {
             .border_color(p.line)
             .child(
                 row()
-                    .h(px(54.))
+                    .h(px(if self.viewport_height <= 721. {
+                        48.
+                    } else {
+                        54.
+                    }))
                     .flex_none()
                     .pr(px(12.))
                     .child(drag_area())
@@ -880,6 +893,7 @@ impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let size = w.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
+        self.viewport_height = height;
         let side = if self.sidebar {
             self.settings.sidebar.clamp(200., (width - 560.).max(200.))
         } else {
@@ -900,9 +914,10 @@ impl Render for Workspace {
         self.load_design(cx);
         let tab = self.tab();
         let sql = tab.table.is_none() && !tab.history;
+        let editor_top = if height <= 721. { 128. } else { 142. };
         let editor_height = self
             .editor_height
-            .unwrap_or((height - 142.) * 0.43)
+            .unwrap_or((height - editor_top) * 0.43)
             .clamp(70., (height - 305.).max(70.));
         let mut main = col()
             .flex_1()
@@ -923,29 +938,16 @@ impl Render for Workspace {
                 }
                 main = main
                     .child(self.querybar(avail, cx))
-                    .child(
+                    .child(context(
                         div()
+                            .debug_selector(|| "sql-editor".into())
                             .h(px(editor_height))
                             .w_full()
                             .flex_none()
-                            .child(editor)
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|s, _, w, cx| {
-                                    s.popup(
-                                        w,
-                                        vec![
-                                            ("Run All".into(), RunAll),
-                                            ("Run Selection".into(), RunSelection),
-                                            ("Format SQL".into(), Format),
-                                            ("Explain".into(), Explain),
-                                            ("Save Query".into(), Save),
-                                        ],
-                                    );
-                                    cx.notify()
-                                }),
-                            ),
-                    )
+                            .child(editor),
+                        TargetMenu::Editor,
+                        cx,
+                    ))
                     .child(
                         row()
                             .h(px(1.))
@@ -987,10 +989,17 @@ impl Render for Workspace {
             .text_size(px(13.))
             .line_height(px(18.))
             .whitespace_nowrap()
-            .on_key_down(cx.listener(Self::key))
+            .when_else(
+                self.menu.is_some(),
+                |d| d.capture_key_down(cx.listener(Self::key)),
+                |d| d.on_key_down(cx.listener(Self::key)),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, w, cx| {
+                    if s.resize_column.take().is_some() {
+                        cx.notify();
+                    }
                     // The editing row and action buttons consume their own clicks.
                     // Blank space and other inputs still need to commit the draft.
                     if let Some(edit) = &s.edit {
@@ -1005,7 +1014,7 @@ impl Render for Workspace {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
                 if let Some(which) = &s.drag {
                     let x = f32::from(e.position.x);
                     match which {
@@ -1019,7 +1028,7 @@ impl Render for Workspace {
                         }
                         Drag::Rows => s.scroll_rows(e.position.y),
                         Drag::Sidebar => s.settings.sidebar = x.clamp(200., 480.),
-                        Drag::Split => s.editor_height = Some(f32::from(e.position.y) - 142.),
+                        Drag::Split => s.editor_height = Some(f32::from(e.position.y) - editor_top),
                         Drag::Column(k, base, start) => {
                             s.settings
                                 .widths

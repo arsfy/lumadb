@@ -18,6 +18,7 @@ pub struct Field {
     marked: Option<Range<usize>>,
     layout: Vec<(usize, Point<Pixels>, ShapedLine)>,
     scroll: Point<Pixels>,
+    line_height: f32,
     reveal: bool,
     selecting: bool,
     undo: Vec<(String, usize)>,
@@ -40,6 +41,7 @@ impl Field {
             marked: None,
             layout: vec![],
             scroll: Point::default(),
+            line_height: 25.2,
             reveal: false,
             selecting: false,
             undo: vec![],
@@ -55,6 +57,17 @@ impl Field {
     }
     pub fn selection(&self) -> &str {
         &self.value[self.range()]
+    }
+    pub fn replace_all(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.value != text {
+            let pos = self.cursor;
+            self.select_all();
+            self.edit(None, text, w, cx);
+            self.cursor = text.floor_char_boundary(pos.min(text.len()));
+            self.anchor = self.cursor;
+            w.notify_text_selection_changed(&self.focus);
+        }
+        self.focus.focus(w, cx);
     }
     pub fn set(&mut self, s: String, cx: &mut Context<Self>) {
         self.value = s;
@@ -83,7 +96,7 @@ impl Field {
         self.units(r.start)..self.units(r.end)
     }
     fn leading(&self) -> Pixels {
-        px(if self.sql { self.size * 1.8 } else { 20. })
+        px(if self.sql { self.line_height } else { 20. })
     }
     fn index(&self, p: Point<Pixels>) -> usize {
         self.layout
@@ -248,6 +261,8 @@ impl Field {
         let focus = self.focus.is_focused(w);
         let style = w.text_style();
         let dark = style.color.l > 0.55;
+        let height = f32::from(w.viewport_size().height);
+        self.line_height = (height * 0.028 / 0.89).clamp(self.size * 1.4, self.size * 1.83);
         let lead = self.leading();
         let gutter = if self.sql {
             px(66.)
@@ -257,7 +272,11 @@ impl Field {
             px(1.)
         };
         let pad = if self.sql {
-            px(16.)
+            px(if height <= 721. {
+                10.
+            } else {
+                (height * 0.018 / 0.89).clamp(10., 18.)
+            })
         } else if self.multiline {
             px(5.)
         } else {
@@ -287,6 +306,7 @@ impl Field {
             underline: None,
             strikethrough: None,
         };
+        let mut highlight = highlighter(&self.value, &run, dark);
         let dim = rgb(if dark { 0x929eb4 } else { 0x808797 }).into();
         for (i, &start) in starts.iter().enumerate().skip(first) {
             let y = b.top() + pad + lead * i as f32 - self.scroll.y;
@@ -311,7 +331,7 @@ impl Field {
                     ..run.clone()
                 }]
             } else if self.sql {
-                highlight(s, &run, dark)
+                highlight(start..end)
             } else {
                 vec![TextRun {
                     len: text.len(),
@@ -342,7 +362,11 @@ impl Field {
                     px(self.size - 1.),
                     &[TextRun {
                         len: number.len(),
-                        color: dim,
+                        color: if i == line_idx && focus {
+                            run.color
+                        } else {
+                            dim
+                        },
                         ..run.clone()
                     }],
                     None,
@@ -394,48 +418,161 @@ impl Field {
 }
 
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"--.*|/\*.*?\*/|'(?:''|[^'])*'|"[^"]*"|\d+(?:\.\d+)?|[a-zA-Z_]\w*"#).unwrap()
+    Regex::new(r#"--[^\n]*|(?s:/\*.*?(?:\*/|\z))|'(?:''|[^'])*(?:'|\z)|"(?:""|[^"])*(?:"|\z)|\b\d+(?:\.\d+)?\b|\b[a-zA-Z_]\w*\b"#).unwrap()
 });
-pub(super) fn highlight(line: &str, base: &TextRun, dark: bool) -> Vec<TextRun> {
-    let mut runs = vec![];
-    let mut last = 0;
+
+// Tokenize the entire source so a visible line can start inside a string or block comment.
+// Only allocate shaped runs for the lines being painted.
+pub(super) fn highlighter<'a>(
+    sql: &'a str,
+    base: &'a TextRun,
+    dark: bool,
+) -> impl FnMut(Range<usize>) -> Vec<TextRun> + 'a {
+    let mut tokens = TOKEN.find_iter(sql).peekable();
     let mut table = false;
-    for m in TOKEN.find_iter(line) {
-        if m.start() > last {
-            runs.push(TextRun {
-                len: m.start() - last,
+    move |range| {
+        let mut runs = vec![];
+        let mut last = range.start;
+        while let Some(&m) = tokens.peek() {
+            if m.start() >= range.end {
+                break;
+            }
+            let text = m.as_str();
+            let identifier = text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+            let upper = if identifier {
+                text.to_ascii_uppercase()
+            } else {
+                String::new()
+            };
+            let after_table = table;
+            if m.end() <= range.end {
+                tokens.next();
+                if !text.starts_with(['-', '/']) {
+                    table = matches!(
+                        upper.as_str(),
+                        "FROM" | "JOIN" | "INTO" | "TABLE" | "UPDATE"
+                    );
+                }
+            }
+            if m.end() <= last {
+                continue;
+            }
+            if m.start() > last {
+                runs.push(TextRun {
+                    len: m.start() - last,
+                    ..base.clone()
+                });
+            }
+            let mut run = TextRun {
+                len: m.end().min(range.end) - m.start().max(last),
                 ..base.clone()
-            })
+            };
+            let colors = if text.starts_with(['-', '/']) {
+                Some((0x8cb99b, 0x6d9278))
+            } else if text.starts_with(['\'', '"']) {
+                Some((0x77d8b5, 0x098353))
+            } else if text.as_bytes()[0].is_ascii_digit() {
+                Some((0xffab78, 0xcc641f))
+            } else if matches!(
+                upper.as_str(),
+                "BEGIN"
+                    | "COMMIT"
+                    | "ROLLBACK"
+                    | "TRANSACTION"
+                    | "RETURNING"
+                    | "CAST"
+                    | "EXPLAIN"
+                    | "PLAN"
+                    | "QUERY"
+                    | "SELECT"
+                    | "DISTINCT"
+                    | "ALL"
+                    | "AS"
+                    | "FROM"
+                    | "JOIN"
+                    | "INNER"
+                    | "CROSS"
+                    | "ON"
+                    | "LEFT"
+                    | "RIGHT"
+                    | "OUTER"
+                    | "FULL"
+                    | "WHERE"
+                    | "ORDER"
+                    | "BY"
+                    | "ASC"
+                    | "DESC"
+                    | "LIMIT"
+                    | "OFFSET"
+                    | "IS"
+                    | "NOT"
+                    | "IN"
+                    | "NULL"
+                    | "AND"
+                    | "OR"
+                    | "BETWEEN"
+                    | "LIKE"
+                    | "GROUP"
+                    | "HAVING"
+                    | "WITH"
+                    | "UNION"
+                    | "WHEN"
+                    | "THEN"
+                    | "ELSE"
+                    | "END"
+                    | "CASE"
+                    | "OVER"
+                    | "IF"
+                    | "EXISTS"
+                    | "INTO"
+                    | "INSERT"
+                    | "VALUES"
+                    | "UPDATE"
+                    | "SET"
+                    | "DELETE"
+                    | "CREATE"
+                    | "DROP"
+                    | "VIEW"
+                    | "TABLE"
+                    | "ALTER"
+                    | "DEFAULT"
+                    | "INDEX"
+                    | "PRIMARY"
+                    | "FOREIGN"
+                    | "REFERENCES"
+                    | "UNIQUE"
+                    | "KEY"
+                    | "TRUE"
+                    | "FALSE"
+            ) {
+                run.font.weight = FontWeight::SEMIBOLD;
+                Some((0xcf9aff, 0x8b39c4))
+            } else if sql[..m.start()].ends_with('.') {
+                Some((0x82bbff, 0x125abb))
+            } else if sql[m.end()..].trim_start().starts_with('(') {
+                Some((0x6ed6cf, 0x047e81))
+            } else if after_table {
+                Some((0x82bbff, 0x1565bf))
+            } else {
+                None
+            };
+            if let Some((d, l)) = colors {
+                run.color = rgb(if dark { d } else { l }).into();
+            }
+            runs.push(run);
+            last = m.end();
+            if last >= range.end {
+                break;
+            }
         }
-        let token = m.as_str().to_ascii_uppercase();
-        let mut run = TextRun {
-            len: m.len(),
-            ..base.clone()
-        };
-        let colors=if token.starts_with(['-','/']){Some((0x8cb99b,0x6d9278))}
-        else if token.starts_with(['\'','"']){Some((0x77d8b5,0x098353))}
-        else if token.as_bytes()[0].is_ascii_digit(){Some((0xffab78,0xcc641f))}
-        else if "SELECT FROM WHERE JOIN AS BY ORDER HAVING AND OR DESC ASC ON GROUP LIMIT OFFSET INSERT INTO VALUES DROP CREATE ALTER DELETE UPDATE SET TABLE VIEW INDEX PRIMARY KEY DEFAULT NULL NOT IS IN IF EXISTS UNION ALL BEGIN END COMMIT ROLLBACK CASE WHEN THEN ELSE DISTINCT LEFT RIGHT INNER OUTER CROSS LIKE RETURNING WITH EXPLAIN QUERY PLAN BETWEEN REFERENCES UNIQUE FOREIGN".split_whitespace().any(|k|k==token){
-            run.font.weight=FontWeight::SEMIBOLD;Some((0xcf9aff,0x8b39c4))
-        }else if table||line[..m.start()].ends_with('.') {Some((0x82bbff,0x125abb))}
-        else if line[m.end()..].trim_start().starts_with('('){Some((0x6ed6cf,0x047e81))}else{None};
-        if let Some((d, l)) = colors {
-            run.color = rgb(if dark { d } else { l }).into()
+        if last < range.end {
+            runs.push(TextRun {
+                len: range.end - last,
+                ..base.clone()
+            });
         }
-        table = matches!(
-            token.as_str(),
-            "FROM" | "JOIN" | "INTO" | "TABLE" | "UPDATE"
-        );
-        runs.push(run);
-        last = m.end();
+        runs
     }
-    if last < line.len() {
-        runs.push(TextRun {
-            len: line.len() - last,
-            ..base.clone()
-        })
-    }
-    runs
 }
 
 impl Render for Field {

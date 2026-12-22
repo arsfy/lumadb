@@ -1,0 +1,423 @@
+use super::*;
+
+pub(super) type Entries = Vec<(String, Action)>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TargetMenu {
+    Editor,
+    Tab(usize),
+    Column(usize),
+    Cell(usize, usize),
+}
+
+pub fn context<E: InteractiveElement>(el: E, target: TargetMenu, cx: &Cx) -> E {
+    el.on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |s, _, w, cx| {
+            cx.stop_propagation();
+            s.open_context(target, w, cx);
+        }),
+    )
+}
+fn entry(name: &str, action: Action) -> (String, Action) {
+    (name.to_owned(), action)
+}
+fn enabled(condition: bool, action: Action) -> Action {
+    if condition { action } else { Noop }
+}
+
+impl Menu {
+    // Separators never take a keyboard position or become an action.
+    pub fn section_before(&self, i: usize) -> bool {
+        if i == 0 {
+            return false;
+        }
+        if self.kind != MenuKind::Plain {
+            return matches!(self.entries[i].1, SortBy(None) | ResetColumns);
+        }
+        self.breaks.contains(&i)
+    }
+    pub fn row_height(&self, child: bool) -> f32 {
+        if self.title.is_some() || child {
+            28.
+        } else {
+            31.
+        }
+    }
+    pub fn panel_height(&self, child: bool, height: f32) -> f32 {
+        let count = if self.kind == MenuKind::Sort {
+            self.entries.len() / 2 + 1
+        } else {
+            self.entries.len()
+        };
+        let head = if self.title.is_some() || self.kind != MenuKind::Plain {
+            27.
+        } else {
+            0.
+        };
+        let rules = (1..self.entries.len())
+            .filter(|&i| self.section_before(i))
+            .count();
+        (count as f32 * self.row_height(child) + 12. + head + rules as f32 * 9.).min(height - 16.)
+    }
+    pub fn step(&mut self, forward: bool) {
+        let n = self.entries.len();
+        if !self.highlighted {
+            self.index = if forward { n - 1 } else { 0 };
+        }
+        self.highlighted = true;
+        for _ in 0..n {
+            self.index = (self.index + if forward { 1 } else { n - 1 }) % n;
+            if !matches!(self.entries[self.index].1, Noop) {
+                break;
+            }
+        }
+        let item = self.index
+            + usize::from(self.title.is_some())
+            + self.breaks.iter().filter(|&&i| i <= self.index).count();
+        self.scroll.scroll_to_item(item);
+    }
+}
+pub fn symbol(label: &str, a: &Action) -> Option<&'static str> {
+    match a {
+        Remove(Removal::Group(_) | Removal::TableGroup(..)) => Some("folder-minus"),
+        Remove(Removal::Empty(..) | Removal::Tables(_, _, true)) => Some("eraser"),
+        Remove(_) => Some("trash"),
+        Delete(_) => Some("trash"),
+        Table(_, _, true) => Some("table-properties"),
+        Table(..) | Explore(explorer::Cmd::Open(_, _, false)) => Some("table-2"),
+        Profile(_) | Rename(..) => Some("pencil"),
+        Connect(_) => Some(if label == "Disconnect" {
+            "unplug"
+        } else {
+            "plug"
+        }),
+        NewConnection | Explore(explorer::Cmd::ConnectIn(_)) => Some("plug"),
+        Group | Explore(explorer::Cmd::Members(..)) => Some(if label.starts_with("New") {
+            "folder-plus"
+        } else {
+            "list-checks"
+        }),
+        Explore(explorer::Cmd::Index(..)) => Some("key-round"),
+        Explore(explorer::Cmd::Design(_)) => Some("plus"),
+        Explore(explorer::Cmd::Transfer(_, _, true)) => Some("file-up"),
+        Explore(explorer::Cmd::Transfer(_, _, false) | explorer::Cmd::SaveSql(..)) | Export => {
+            Some("file-down")
+        }
+        Explore(explorer::Cmd::Json(..)) => Some("file-braces"),
+        Submenu(_) => Some(match label {
+            "Column Options" => "columns-3",
+            "Copy" => "copy",
+            "Move to Group" => "folder-input",
+            _ => "database-backup",
+        }),
+        _ => match label {
+            "Run Selection" => "play",
+            "Format SQL" => "text-align-start",
+            "New Query" | "Open Query" => "square-terminal",
+            "Open Tab" => "panel-left",
+            "Close Tab" => "x",
+            "Copy SQL" | "Copy Value" => "copy",
+            "Sort Ascending" => "arrow-up",
+            "Filter by Column" | "Filter by Value" => "list-filter",
+            "Hide Column" => "columns-3",
+            "Edit Row" => "square-pen",
+            "Add Row" => "plus",
+            "New Database…" | "Open Database" => "database",
+            _ => return None,
+        }
+        .into(),
+    }
+}
+pub fn shortcut(label: &str) -> Option<&'static str> {
+    match label {
+        "Save Query…" => Some("⌘ S"),
+        "Select All" => Some("⌘ A"),
+        "Copy Value" => Some("⌘ C"),
+        "Close Tab" => Some("⌘ W"),
+        _ => None,
+    }
+}
+pub(super) fn sections(groups: Vec<Entries>) -> (Entries, Vec<usize>) {
+    let mut breaks = vec![];
+    let mut entries = vec![];
+    for section in groups.into_iter().filter(|s| !s.is_empty()) {
+        if !entries.is_empty() {
+            breaks.push(entries.len());
+        }
+        entries.extend(section);
+    }
+    (entries, breaks)
+}
+impl Workspace {
+    pub(super) fn grouped_menu(&mut self, w: &Window, title: String, groups: Vec<Entries>) {
+        let (entries, breaks) = sections(groups);
+        self.popup(w, entries);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.title = Some(title);
+            menu.breaks = breaks;
+            menu.highlighted = false;
+        }
+    }
+    pub(super) fn open_context(&mut self, target: TargetMenu, w: &mut Window, cx: &mut Cx) {
+        use TargetMenu::*;
+        let idle = self.busy.is_none();
+        if let Cell(r, i) = target {
+            if self.edit.is_some() {
+                return;
+            }
+            self.action(PickCell(r, i), w, cx);
+        }
+        let tab = self.tab();
+        let out = &tab.data;
+        let column_groups = |i: usize| {
+            vec![
+                vec![
+                    entry("Sort Ascending", enabled(idle, SortBy(Some((i, false))))),
+                    entry("Sort Descending", enabled(idle, SortBy(Some((i, true))))),
+                    entry(
+                        "Clear Sort",
+                        enabled(idle && out.page.sort.is_some(), SortBy(None)),
+                    ),
+                ],
+                vec![
+                    entry("Filter by Column", enabled(idle, Filter(Some(i)))),
+                    entry("Copy Column Name", Copy(out.cols[i].name.clone())),
+                ],
+                vec![
+                    entry(
+                        "Hide Column",
+                        enabled(tab.hidden.len() + 1 < out.cols.len(), Hide(i)),
+                    ),
+                    entry(
+                        "Show All Columns",
+                        enabled(!tab.hidden.is_empty(), ResetColumns),
+                    ),
+                    entry("Reset Column Widths", ResetWidths),
+                ],
+                vec![entry(
+                    "Refresh",
+                    enabled(idle && tab.can_refresh(), Refresh),
+                )],
+            ]
+        };
+        let (title, groups) = match target {
+            Editor => {
+                let f = tab.editor.read(cx);
+                let selected = f.selection();
+                let text = if selected.is_empty() {
+                    &f.value
+                } else {
+                    selected
+                };
+                let ready = idle && !f.value.trim().is_empty() && self.profile().online;
+                (
+                    tab.title.clone(),
+                    vec![
+                        vec![
+                            entry(
+                                "Run Selection",
+                                enabled(ready && !selected.trim().is_empty(), RunSelection),
+                            ),
+                            entry("Run All", enabled(ready, RunAll)),
+                            entry("Explain", enabled(ready, Explain)),
+                        ],
+                        vec![
+                            entry("Format SQL", enabled(!f.value.trim().is_empty(), Format)),
+                            entry("Save Query…", Save),
+                        ],
+                        vec![
+                            entry("Copy SQL", enabled(!text.is_empty(), Copy(text.to_owned()))),
+                            entry("Select All", SelectSql),
+                        ],
+                    ],
+                )
+            }
+            Tab(i) => {
+                let t = &self.tabs[i];
+                let table = t.table.as_deref();
+                let kind = if t.history {
+                    "History"
+                } else if table.is_some() {
+                    "Table tab"
+                } else {
+                    "Query tab"
+                };
+                let mut open = vec![entry("Open Tab", Switch(i))];
+                if let Some(n) = table.filter(|n| !n.is_empty()) {
+                    let sql = if t.data.executed.is_empty() {
+                        select(n)
+                    } else {
+                        t.data.executed.clone()
+                    };
+                    open.push(entry(
+                        "View SQL",
+                        TargetQuery(t.target.clone(), String::new(), sql),
+                    ));
+                    if self
+                        .sessions
+                        .get(&t.target)
+                        .is_some_and(|s| s.schema.tables.iter().any(|v| v == n))
+                    {
+                        open.push(entry(
+                            "Design Table…",
+                            Table(t.target.clone(), n.into(), true),
+                        ));
+                    }
+                    open.push(entry("Refresh", enabled(idle, RefreshTab(i))));
+                } else if !t.history && table.is_none() {
+                    open.push(entry(
+                        "Duplicate Query",
+                        TargetQuery(
+                            t.target.clone(),
+                            String::new(),
+                            t.editor.read(cx).value.clone(),
+                        ),
+                    ));
+                }
+                open.push(entry(
+                    "New Query",
+                    TargetQuery(t.target.clone(), String::new(), String::new()),
+                ));
+                open.push(entry("Copy Name", Copy(t.title.clone())));
+                (
+                    format!("{kind} · {}", t.title),
+                    vec![
+                        open,
+                        vec![
+                            entry("Close Tab", Close(i)),
+                            entry(
+                                "Close Other Tabs",
+                                enabled(self.tabs.len() > 1, CloseOthers(i)),
+                            ),
+                        ],
+                    ],
+                )
+            }
+            Column(i) => (format!("Column · {}", out.cols[i].name), column_groups(i)),
+            Cell(r, i) => {
+                let row = &out.rows[r];
+                let editable = idle && out.editable.is_some();
+                let name = &out.cols[i].name;
+                let mut groups = vec![
+                    vec![
+                        entry("Edit Row", enabled(editable, Inline(r, i))),
+                        entry(
+                            "Add Row",
+                            enabled(
+                                idle && out.editable.as_ref().is_some_and(|p| p.insert),
+                                Edit(None, 0),
+                            ),
+                        ),
+                    ],
+                    vec![
+                        entry(
+                            "Copy Value",
+                            Copy(row[i].clone().unwrap_or_else(|| "NULL".into())),
+                        ),
+                        entry(
+                            "Copy Row",
+                            Copy(
+                                row.iter()
+                                    .map(|v| v.as_deref().unwrap_or("NULL"))
+                                    .collect::<Vec<_>>()
+                                    .join("\t"),
+                            ),
+                        ),
+                        entry("Copy Row as JSON", Copy(out.row_json(r))),
+                    ],
+                    vec![
+                        entry(
+                            "Filter by Value",
+                            enabled(idle, FilterValue(i, out.visible(r, i))),
+                        ),
+                        entry("Column Options", Submenu(column_groups(i))),
+                        entry("Export Results…", enabled(idle, Export)),
+                    ],
+                ];
+                if editable && tab.table.is_some() {
+                    groups.push(vec![entry("Delete Row…", Delete(r))]);
+                }
+                (format!("Cell · {name}"), groups)
+            }
+        };
+        self.grouped_menu(w, title, groups);
+        if let Some(m) = self.menu.as_mut() {
+            m.target = Some(target);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_tabs(&mut self, ids: &[usize], cx: &mut Cx) {
+        let current = self.tab().id;
+        let next = self
+            .tabs
+            .iter()
+            .take(self.active)
+            .filter(|t| !ids.contains(&t.id))
+            .count();
+        let target = self.tab().target.clone();
+        self.tabs.retain(|t| !ids.contains(&t.id));
+        if self.tabs.is_empty() {
+            self.query(target, String::new(), String::new(), cx);
+        } else {
+            let i = self
+                .tabs
+                .iter()
+                .position(|t| t.id == current)
+                .unwrap_or_else(|| next.min(self.tabs.len() - 1));
+            self.activate(i, cx);
+        }
+    }
+    pub(super) fn confirm_close(&mut self, i: usize, others: bool, w: &mut Window, cx: &mut Cx) {
+        let mut ids = vec![];
+        let mut dirty = 0;
+        for (j, t) in self.tabs.iter().enumerate() {
+            if (j != i) != others {
+                continue;
+            }
+            ids.push(t.id);
+            let sql = &t.editor.read(cx).value;
+            let saved = t
+                .saved_name
+                .as_ref()
+                .and_then(|n| self.settings.saved.get(&t.target.key())?.get(n));
+            if t.designer.as_ref().is_some_and(|d| d.dirty(cx))
+                || (!t.history
+                    && t.table.is_none()
+                    && saved.map_or_else(|| !sql.trim().is_empty(), |original| original != sql))
+            {
+                dirty += 1;
+            }
+        }
+        if dirty == 0 {
+            self.close_tabs(&ids, cx);
+            return;
+        }
+        let mut d = if !others && self.tabs[i].designer.is_some() {
+            Dialog::new(Form::CloseDraft(i), "Close Tab", "Discard")
+        } else {
+            Dialog::new(
+                Form::CloseTabs(ids),
+                if others {
+                    "Close Other Tabs"
+                } else {
+                    "Close Tab"
+                },
+                "Discard",
+            )
+        };
+        d.info = if dirty == 1 {
+            "Discard unsaved changes in one tab?".into()
+        } else {
+            format!("Discard unsaved changes in {dirty} tabs?")
+        };
+        self.show_dialog(d, w, cx);
+    }
+}
+impl Tab {
+    pub fn can_refresh(&self) -> bool {
+        self.data.explain
+            || !self.data.source.is_empty()
+            || self.table.as_ref().is_some_and(|n| !n.is_empty())
+    }
+}

@@ -1307,7 +1307,7 @@ impl Workspace {
                     body = body.child(preview(&sql));
                 }
             }
-            Form::CloseDraft(_) => {
+            Form::CloseDraft(_) | Form::CloseTabs(_) => {
                 danger = true;
                 body = body.child(div().whitespace_normal().child(d.info.clone()));
             }

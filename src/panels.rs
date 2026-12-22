@@ -268,11 +268,6 @@ impl Workspace {
                 d.info="Queries are saved on this device. Open them from the Queries folder in the sidebar.".into();
                 d
             }
-            Limit(0) => {
-                let mut d = Dialog::new(Form::PageSize, "Rows per page", "Apply");
-                d.field("1 – 10,000", &self.settings.limit.to_string(), cx);
-                d
-            }
             Remove(object) => Dialog::new(
                 Form::Remove(object.clone()),
                 object.title(),
@@ -528,11 +523,7 @@ impl Workspace {
                 self.persist(cx);
                 self.toast("Query saved", cx)
             }
-            Form::PageSize => {
-                let size = name.parse::<usize>()?;
-                ensure!((1..=10000).contains(&size), "Choose 1 – 10,000");
-                self.action(Limit(size), w, cx)
-            }
+            Form::CloseTabs(ids) => self.close_tabs(ids, cx),
             Form::CloseDraft(i) => {
                 self.tabs[*i].designer = None;
                 self.action(Close(*i), w, cx);
@@ -643,18 +634,25 @@ impl Workspace {
                     cx.notify()
                 }),
             )
+            .on_scroll(cx.listener(|s, _, _, cx| {
+                s.menu = None;
+                cx.stop_propagation();
+                cx.notify()
+            }))
             .child(self.menu_panel(menu, false, width, height, cx))
             .when_some(menu.child.as_deref(), |d, m| {
                 d.child(self.menu_panel(m, true, width, height, cx))
             })
     }
-    pub(super) fn submenu(&mut self, entries: Vec<(String, Action)>, w: &Window) {
+    pub(super) fn submenu(&mut self, groups: Vec<menu::Entries>, w: &Window) {
+        let (entries, breaks) = menu::sections(groups);
         if let Some(menu) = &mut self.menu {
             let width = f32::from(w.viewport_size().width);
             let height = f32::from(w.viewport_size().height);
             let left = f32::from(menu.pos.x).min(width - 242.);
-            let top = (f32::from(menu.pos.y) + 4.)
-                .min(height - (menu.entries.len() as f32 * 31. + 46.).min(height - 20.) - 8.);
+            let top =
+                (f32::from(menu.pos.y) + 4.).min(height - menu.panel_height(false, height) - 8.);
+            let offset = menu.breaks.iter().filter(|&&i| i <= menu.index).count() as f32 * 9.;
             let x = if left + 460. > width {
                 left - 228.
             } else {
@@ -662,7 +660,18 @@ impl Workspace {
             };
             menu.child = Some(Box::new(Menu {
                 kind: MenuKind::Plain,
-                pos: point(px(x), px(top + 27. + 31. * menu.index as f32)),
+                highlighted: false,
+                scroll: ScrollHandle::new(),
+                target: None,
+                breaks,
+                pos: point(
+                    px(x),
+                    px(top
+                        + f32::from(menu.scroll.offset().y)
+                        + 27.
+                        + menu.row_height(false) * menu.index as f32
+                        + offset),
+                ),
                 entries,
                 index: 0,
                 title: None,
@@ -684,16 +693,10 @@ impl Workspace {
             MenuKind::Columns => Some("Visible columns"),
             MenuKind::Plain => menu.title.as_deref(),
         };
-        let count = if menu.kind == MenuKind::Sort {
-            menu.entries.len() / 2 + 1
-        } else {
-            menu.entries.len()
-        };
-        let h =
-            (count as f32 * 31. + 12. + if heading.is_some() { 34. } else { 0. }).min(height - 20.);
+        let h = menu.panel_height(child, height);
         let x = f32::from(menu.pos.x).min(width - 242.);
-        let y =
-            (f32::from(menu.pos.y) + if heading.is_some() { 4. } else { 0. }).min(height - h - 8.);
+        let y = (f32::from(menu.pos.y) + if heading.is_some() { 4. } else { 0. })
+            .clamp(8., (height - h - 8.).max(8.));
         let mut content = col()
             .absolute()
             .left(px(x))
@@ -704,7 +707,8 @@ impl Workspace {
             .border_1()
             .border_color(p.line)
             .shadow_lg()
-            .rounded(px(9.))
+            .rounded(px(11.))
+            .when(menu.title.is_some() || child, |d| d.text_size(px(12.5)))
             .p(px(5.))
             .id(if child {
                 "context-submenu"
@@ -712,6 +716,16 @@ impl Workspace {
                 "context-menu"
             })
             .occlude()
+            .track_scroll(&menu.scroll)
+            .on_scroll(cx.listener(move |s, _, _, cx| {
+                if !child
+                    && let Some(m) = &mut s.menu
+                    && m.child.take().is_some()
+                {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
             .overflow_y_scroll();
         if let Some(title) = heading {
             content = content.child(
@@ -759,16 +773,24 @@ impl Workspace {
                 content = content.child(line);
                 continue;
             }
-            if heading.is_some() && matches!(a, SortBy(None) | ResetColumns) {
-                content = content.child(div().flex_none().my(px(3.)).h(px(1.)).bg(p.line));
+            if menu.section_before(i) {
+                content = content.child(
+                    div()
+                        .debug_selector(|| format!("separator-{label}"))
+                        .flex_none()
+                        .mx(px(5.))
+                        .my(px(4.))
+                        .h(px(1.))
+                        .bg(p.line),
+                );
             }
             let mut item = row()
                 .flex_none()
-                .h(px(31.))
+                .h(px(menu.row_height(child)))
                 .px(px(10.))
                 .gap(px(8.))
                 .rounded(px(5.))
-                .when(i == menu.index, |d| d.bg(p.hover));
+                .when(i == menu.index && menu.highlighted, |d| d.bg(p.hover));
             let mut disabled =
                 matches!(a, Noop) || matches!(a, SortBy(None)) && tab.data.page.sort.is_none();
             if menu.kind == MenuKind::Columns
@@ -784,44 +806,56 @@ impl Workspace {
                         if visible { p.blue } else { p.dim },
                     ));
             }
+            let danger = matches!(a, Remove(_) | Delete(_));
             if menu.title.is_some() || child {
-                item = item.child(icon(
-                    explorer::menu_icon(label, a),
-                    15.,
-                    if matches!(a, Remove(_)) {
-                        rgb(0xf06464)
-                    } else {
-                        p.dim
-                    },
-                ));
+                let slot = div()
+                    .flex_none()
+                    .size(px(15.))
+                    .when_some(menu::symbol(label, a), |d, s| {
+                        d.child(icon(s, 15., if danger { rgb(0xf06464) } else { p.dim }))
+                    });
+                item = item.child(slot);
             }
             item = item
                 .when(menu.title.is_some() || child, |d| {
                     d.debug_selector(|| format!("menu-{label}"))
                 })
-                .child(gap().truncate().child(label.clone()));
+                .child(
+                    gap()
+                        .debug_selector(|| format!("menu-label-{label}"))
+                        .truncate()
+                        .child(label.clone()),
+                );
+            if menu.title.is_some()
+                && let Some(hint) = menu::shortcut(label)
+            {
+                item = item.child(div().text_color(p.dim).text_size(px(11.5)).child(hint));
+            }
             if matches!(a, Submenu(_)) {
                 item = item.child(icon("chevron-right", 14., p.dim));
             }
             if menu.title.is_some() || child {
                 item = item
-                    .when(matches!(a, Remove(_)), |d| d.text_color(rgb(0xf06464)))
+                    .when(danger, |d| d.text_color(rgb(0xf06464)))
                     .on_mouse_move(cx.listener(move |s, _, w, cx| {
                         let Some(root) = &mut s.menu else { return };
                         if child {
                             if let Some(m) = root.child.as_deref_mut()
-                                && m.index != i
+                                && (m.index != i || !m.highlighted)
                             {
+                                m.highlighted = !disabled;
                                 m.index = i;
                                 cx.notify();
                             }
                             return;
                         }
-                        if root.index == i
+                        if root.highlighted != disabled
+                            && root.index == i
                             && root.child.is_some() == matches!(root.entries[i].1, Submenu(_))
                         {
                             return;
                         }
+                        root.highlighted = !disabled;
                         root.index = i;
                         root.child = None;
                         if let Submenu(entries) = root.entries[i].1.clone() {
@@ -833,6 +867,19 @@ impl Workspace {
             content = content.child(if disabled {
                 item.opacity(0.45)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            } else if let Submenu(groups) = a.clone() {
+                item.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        if let Some(root) = &mut s.menu {
+                            root.index = i;
+                            root.highlighted = true;
+                            s.submenu(groups.clone(), w);
+                            cx.notify();
+                        }
+                    }),
+                )
             } else {
                 hit(item.hover(move |s| s.bg(p.selected)), a.clone(), cx)
             });

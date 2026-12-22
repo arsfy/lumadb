@@ -75,49 +75,16 @@ fn dump(t: &Target, names: Option<Vec<String>>) -> (String, Action) {
         "Dump SQL",
         enabled(
             names.as_ref().is_none_or(|v| !v.is_empty()),
-            Submenu(
+            Submenu(vec![
                 modes
                     .into_iter()
                     .map(|(label, mode)| {
                         entry(label, Explore(Cmd::Dump(t.clone(), names.clone(), mode)))
                     })
                     .collect(),
-            ),
+            ]),
         ),
     )
-}
-pub fn menu_icon(label: &str, a: &Action) -> &'static str {
-    match a {
-        Remove(Removal::Group(_) | Removal::TableGroup(..)) => "folder-minus",
-        Remove(Removal::Empty(..) | Removal::Tables(_, _, true)) => "eraser",
-        Remove(_) => "trash",
-        Table(_, _, true) => "table-properties",
-        Table(..) | Explore(Cmd::Open(_, _, false)) => "table-2",
-        Copy(_) => "clipboard",
-        TargetQuery(..) | Explore(Cmd::Open(..)) => "square-terminal",
-        Info(_) | Explore(Cmd::Info(_)) => "info",
-        Profile(_) | Rename(..) => "pencil",
-        Duplicate(_) | DuplicateTable(..) => "layers",
-        NewConnection | Explore(Cmd::ConnectIn(_)) => "plug",
-        Connect(_) if label == "Disconnect" => "unplug",
-        Connect(_) => "plug",
-        Collapse => "chevrons-down-up",
-        Explore(Cmd::Clear) => "x",
-        Explore(Cmd::Index(..)) => "key-round",
-        Explore(Cmd::Design(_)) => "plus",
-        Explore(Cmd::Refresh(_)) => "refresh-cw",
-        Explore(Cmd::Transfer(_, _, true)) => "file-up",
-        Explore(Cmd::Transfer(_, _, false) | Cmd::SaveSql(..)) => "file-down",
-        Explore(Cmd::Json(..)) => "file-braces",
-        Explore(Cmd::Dump(..)) => "database-backup",
-        Explore(Cmd::Members(_, Some(_), _, _) | Cmd::Members(_, _, _, true)) => "list-checks",
-        Group | Explore(Cmd::Members(..)) => "folder-plus",
-        Toggle(_) | Explore(Cmd::Move(..)) => "folder-open",
-        Submenu(_) if label == "Copy" => "copy",
-        Submenu(_) if label == "Move to Group" => "folder-input",
-        Submenu(_) => "database-backup",
-        _ => "database",
-    }
 }
 fn file_stem(name: &str) -> String {
     name.replace(['/', '\\', ':', '\0'], "_")
@@ -263,7 +230,7 @@ impl Workspace {
             "Ungroup",
             Explore(Cmd::Move(scope, names, String::new())),
         ));
-        entry("Move to Group", Submenu(items))
+        entry("Move to Group", Submenu(vec![items]))
     }
     fn batch_menu(
         &self,
@@ -431,7 +398,7 @@ impl Workspace {
                             entry("New Database…", Database(i)),
                             entry(
                                 "Dump Database",
-                                Submenu(
+                                Submenu(vec![
                                     p.databases
                                         .iter()
                                         .map(|db| {
@@ -445,7 +412,7 @@ impl Workspace {
                                             )
                                         })
                                         .collect(),
-                                ),
+                                ]),
                             ),
                         ]);
                     }
@@ -575,10 +542,20 @@ impl Workspace {
                 }
             }
         };
-        self.popup(w, entries);
-        if let Some(menu) = &mut self.menu {
-            menu.title = Some(title);
-        }
+        let category = |(label, a): &(String, Action)| match a {
+            Remove(_) => 3,
+            Explore(Cmd::Transfer(..) | Cmd::Json(..) | Cmd::SaveSql(..)) => 2,
+            Submenu(_) if label.starts_with("Dump") => 2,
+            Rename(..) | DuplicateTable(..) | Explore(Cmd::Members(..)) => 1,
+            Submenu(_) if label == "Move to Group" => 1,
+            Explore(Cmd::Refresh(_) | Cmd::Clear) | Collapse => 4,
+            _ => 0,
+        };
+        let groups = entries
+            .chunk_by(|a, b| category(a) == category(b))
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        self.grouped_menu(w, title, groups);
     }
     fn object_entries(&self, t: Target, kind: &str, n: &str) -> Entries {
         let name = n.to_owned();
@@ -640,7 +617,7 @@ impl Workspace {
         if table {
             v.push(entry("New Table…", Explore(Cmd::Design(t.clone()))));
         }
-        v.push(entry("Copy", Submenu(copy)));
+        v.push(entry("Copy", Submenu(vec![copy])));
         if table {
             v.extend([
                 entry("Rename…", Rename(t.clone(), name.clone())),

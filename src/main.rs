@@ -6,6 +6,7 @@ mod grid;
 mod history;
 use history::Entry;
 mod input;
+mod menu;
 mod panels;
 mod removal;
 mod row_edit;
@@ -30,7 +31,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use ui::{Theme, btn, col, context, dot, field_box, gap, hit, icon, primary, row, vline};
+use ui::{Theme, btn, col, dot, field_box, gap, hit, icon, primary, row, vline};
 
 type Cx<'a> = Context<'a, Workspace>;
 type Input = Entity<Field>;
@@ -248,8 +249,11 @@ struct Workspace {
     opened: HashSet<String>,
     selection: explorer::Selection,
     selected_node: String,
+    viewport_height: f32,
     editor_height: Option<f32>,
+    limit_input: Option<Input>,
     drag: Option<Drag>,
+    resize_column: Option<usize>,
     menu: Option<Menu>,
     grid_menu_anchors: std::rc::Rc<std::cell::Cell<[Point<Pixels>; 2]>>,
     dialog: Option<Dialog>,
@@ -289,6 +293,9 @@ enum Action {
     Explain,
     Run,
     RunSelection,
+    SelectSql,
+    RefreshTab(usize),
+    CloseOthers(usize),
     RunAll,
     HistoryStatusMenu,
     HistoryFilter(Option<bool>),
@@ -347,9 +354,11 @@ enum Action {
     PickSchema,
     Columns,
     PageMenu,
+    ApplyLimit,
+    CancelLimit,
     ViewSql,
     Explore(explorer::Cmd),
-    Submenu(Vec<(String, Action)>),
+    Submenu(Vec<menu::Entries>),
     DuplicateTable(Target, String),
     Provider(usize),
     Submit,
@@ -368,6 +377,10 @@ enum MenuKind {
     Columns,
 }
 struct Menu {
+    highlighted: bool,
+    target: Option<menu::TargetMenu>,
+    scroll: ScrollHandle,
+    breaks: Vec<usize>,
     child: Option<Box<Menu>>,
     title: Option<String>,
     kind: MenuKind,
@@ -393,12 +406,12 @@ struct Dialog {
 enum Form {
     Members(explorer::Members),
     CloseDraft(usize),
+    CloseTabs(Vec<usize>),
     Providers,
     Profile(Option<usize>, String),
     Database(usize),
     Prefs,
     Save,
-    PageSize,
     Confirm(usize, String),
     Remove(Removal),
     Rename(Target, String),

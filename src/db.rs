@@ -169,12 +169,7 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
         ))
         .unwrap()
     });
-    let statement = base
-        .lines()
-        .skip_while(|l| l.trim().is_empty() || l.trim_start().starts_with("--"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let statement = statement.trim();
+    let statement = statement_start(base);
     let select = SELECT.captures(statement)?;
     if FORBIDDEN.is_match(&statement[6..]) {
         return None;
@@ -271,10 +266,26 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
     ))
 }
 
+fn statement_start(mut text: &str) -> &str {
+    loop {
+        text = text.trim();
+        if let Some(rest) = text.strip_prefix("--") {
+            text = rest.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(rest) = text.strip_prefix("/*") {
+            text = rest.split_once("*/").map_or("", |(_, tail)| tail);
+        } else {
+            return text;
+        }
+    }
+}
+pub type Row = Vec<Option<String>>;
 #[derive(Default)]
 pub struct Output {
+    // Statements with RETURNING can write data. Refine their results without replaying SQL.
+    pub local_rows: Option<Vec<Row>>,
+    pub explain: bool,
     pub cols: Vec<Column>,
-    pub rows: Vec<Vec<Option<String>>>,
+    pub rows: Vec<Row>,
     pub total: usize,
     pub page: Page,
     pub source: String,
@@ -297,7 +308,10 @@ impl Output {
         self.cols.iter().position(|c| c.key)
     }
     pub fn visible(&self, r: usize, c: usize) -> String {
-        let Some(v) = &self.rows[r][c] else {
+        self.display_value(&self.rows[r], c)
+    }
+    fn display_value(&self, row: &Row, c: usize) -> String {
+        let Some(v) = &row[c] else {
             return "NULL".into();
         };
         if money_column(&self.cols[c].name)
@@ -309,41 +323,88 @@ impl Output {
         v.clone()
     }
 
+    pub fn refine(&mut self, page: Page) {
+        if self.cols.is_empty() || !self.source.is_empty() {
+            return;
+        }
+        if self.local_rows.is_none() {
+            self.local_rows = Some(std::mem::take(&mut self.rows));
+        }
+        let source = self.local_rows.as_ref().unwrap();
+        let needle = page.filter.to_lowercase();
+        let mut chosen = source
+            .iter()
+            .filter(|row| {
+                needle.is_empty()
+                    || (0..self.cols.len()).any(|i| {
+                        page.field.is_none_or(|j| j == i)
+                            && self.display_value(row, i).to_lowercase().contains(&needle)
+                    })
+            })
+            .collect::<Vec<_>>();
+        if let Some((i, desc)) = page.sort {
+            let numeric = matches!(
+                self.cols[i].ty.split('(').next(),
+                Some("REAL" | "INTEGER" | "NUMERIC" | "DECIMAL" | "FLOAT" | "INT" | "DOUBLE")
+            );
+            chosen.sort_by(|a, b| {
+                let value =
+                    |v: &Option<String>| numeric.then(|| v.as_ref()?.parse::<f64>().ok()).flatten();
+                let cmp = match (value(&a[i]), value(&b[i])) {
+                    (Some(l), Some(r)) => l.total_cmp(&r),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    _ => a[i].cmp(&b[i]),
+                };
+                if desc { cmp.reverse() } else { cmp }
+            });
+        }
+        self.rows = chosen.into_iter().cloned().collect();
+        self.total = self.rows.len();
+        self.page = page;
+    }
+    fn json_object(
+        &self,
+        r: usize,
+        cols: impl Iterator<Item = usize>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut object = serde_json::Map::new();
+        for i in cols {
+            let col = &self.cols[i];
+            let ty = col.ty.split('(').next().unwrap_or_default();
+            let value = match &self.rows[r][i] {
+                Some(v)
+                    if matches!(
+                        ty,
+                        "INTEGER" | "REAL" | "NUMERIC" | "DECIMAL" | "INT" | "FLOAT" | "DOUBLE"
+                    ) =>
+                {
+                    v.parse::<serde_json::Number>()
+                        .map(serde_json::Value::Number)
+                        .unwrap_or_else(|_| v.clone().into())
+                }
+                Some(v) => v.clone().into(),
+                None => serde_json::Value::Null,
+            };
+            let mut key = col.name.clone();
+            let mut suffix = 2;
+            while object.contains_key(&key) {
+                key = format!("{}_{suffix}", col.name);
+                suffix += 1;
+            }
+            object.insert(key, value);
+        }
+        object
+    }
+    pub fn row_json(&self, r: usize) -> String {
+        serde_json::to_string_pretty(&self.json_object(r, 0..self.cols.len()))
+            .expect("JSON values are serializable")
+    }
     pub fn export(&self, json: bool, cols: &[usize]) -> Result<Vec<u8>> {
         if json {
-            let objects: Vec<_> = self
-                .rows
-                .iter()
-                .map(|row| {
-                    cols.iter()
-                        .map(|&i| {
-                            let c = &self.cols[i];
-                            let ty = c.ty.split('(').next().unwrap_or_default();
-                            let value = match &row[i] {
-                                Some(v)
-                                    if matches!(
-                                        ty,
-                                        "INTEGER"
-                                            | "REAL"
-                                            | "NUMERIC"
-                                            | "DECIMAL"
-                                            | "INT"
-                                            | "FLOAT"
-                                            | "DOUBLE"
-                                    ) =>
-                                {
-                                    v.parse::<serde_json::Number>()
-                                        .map(serde_json::Value::Number)
-                                        .unwrap_or_else(|_| v.clone().into())
-                                }
-                                Some(v) => v.clone().into(),
-                                None => serde_json::Value::Null,
-                            };
-                            (c.name.clone(), value)
-                        })
-                        .collect::<std::collections::BTreeMap<_, _>>()
-                })
-                .collect();
+            let objects = (0..self.rows.len())
+                .map(|r| self.json_object(r, cols.iter().copied()))
+                .collect::<Vec<_>>();
             return Ok(serde_json::to_vec_pretty(&objects)?);
         }
         let mut writer = csv::Writer::from_writer(Vec::new());
@@ -596,7 +657,7 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
     );
     let result = (|| {
         // Explain must never execute the rest of a pasted script.
-        if sql
+        if statement_start(sql)
             .split_whitespace()
             .next()
             .is_some_and(|s| s.eq_ignore_ascii_case("explain"))
@@ -613,11 +674,7 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
         for stmt in Batch::new(db, sql) {
             let mut stmt = stmt?;
             let text = stmt.expanded_sql().unwrap_or_default();
-            let head = text
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with("--"))
-                .unwrap_or_default();
+            let head = statement_start(&text);
             let word = head
                 .split_whitespace()
                 .next()
@@ -632,6 +689,7 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
                 let changes = db.total_changes();
                 let mut out = read(&mut stmt, 10000)?;
                 affected += db.total_changes() - changes;
+                out.explain = word == "EXPLAIN";
                 out.executed = text;
                 out
             };
@@ -772,6 +830,17 @@ mod tests {
             },
             Default::default(),
         )
+    }
+    #[test]
+    fn leading_sql_comments_preserve_paging_and_explain_guard() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (1),(2);")?;
+        let out = run(&db, "/* 备注 */\n-- test\nSELECT * FROM t;", 0)?;
+        assert!(!out.source.is_empty());
+        assert!(out.editable.is_some());
+        assert!(run(&db, "/* comment */ EXPLAIN SELECT 1; DELETE FROM t;", 0).is_err());
+        assert_eq!(run(&db, "SELECT * FROM t;", 0)?.total, 2);
+        Ok(())
     }
     #[test]
     fn filter_uses_display_values_and_preserves_duplicate_labels() -> Result<()> {
