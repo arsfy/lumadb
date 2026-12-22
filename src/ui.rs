@@ -493,7 +493,8 @@ impl Workspace {
                 .id(("workspace-tab", t.id))
                 .group("workspace-tab")
                 .gap(px(6.))
-                .px(px(12.))
+                .pl(px(12.))
+                .pr(px(5.))
                 .h_full()
                 .flex_none()
                 .min_w(px(112.))
@@ -537,6 +538,7 @@ impl Workspace {
                     row()
                         .id("tab-close")
                         .debug_selector(|| format!("close-tab-{i}"))
+                        .flex_none()
                         .size(px(17.))
                         .justify_center()
                         .rounded(px(4.))
@@ -1088,22 +1090,23 @@ impl Workspace {
                     .h(px(32.))
                     .border_t_1()
                     .border_color(p.line)
-                    .px(px(16.))
+                    .pl(px(16.))
+                    .pr(px(5.))
                     .gap(px(8.))
                     .text_color(p.dim)
                     .text_size(px(12.))
                     .child(dot(if profile.online { p.green } else { p.dim }, 8.))
-                    .child(if !profile.online {
+                    .child(gap().truncate().child(if !profile.online {
                         "Disconnected".to_string()
                     } else if let Some(s) = self.session() {
                         format!("{} {}", profile.kind, s.version)
                     } else {
                         profile.kind.clone()
-                    })
-                    .child(gap())
+                    }))
                     .child(
                         btn(p, "settings-2", "", Info(self.tab().target.profile), cx)
-                            .id("connection-info"),
+                            .id("connection-info")
+                            .debug_selector(|| "connection-info".into()),
                     ),
             )
     }

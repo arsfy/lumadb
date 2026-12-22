@@ -677,6 +677,36 @@ fn run_sql_from_keyboard(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn tab_close_and_connection_info_keep_a_small_right_inset(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    for long in [false, true] {
+        if long {
+            cx.update(|_, cx| {
+                view.update(cx, |s, cx| {
+                    s.settings.sidebar = 200.;
+                    s.tabs[0].title = "Long query title ".repeat(10);
+                    let target = s.tab().target.clone();
+                    s.sessions.get_mut(&target).unwrap().version =
+                        "Long version string ".repeat(10);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+        }
+        let close = bounds(cx, "close-tab-0");
+        let info = bounds(cx, "connection-info");
+        let divider = bounds(cx, "sidebar-divider");
+        assert_eq!(bounds(cx, "tab-0").right() - close.right(), px(6.));
+        assert_eq!(divider.center().x - info.right(), px(6.));
+        assert!(info.right() < divider.left());
+        assert_eq!(close.size.width, px(17.));
+        assert_eq!(info.size.width, px(24.));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn new_query_button_keeps_its_gap_after_scrolling_tabs(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
