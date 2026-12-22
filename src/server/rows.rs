@@ -146,7 +146,35 @@ impl Server {
         }
         let result = self.run(&executed, &cancel);
         self.track_transaction(base, result.is_ok());
-        let mut data = result?;
+        let dialect = if self.dialect == Postgres {
+            sql::Dialect::Pg
+        } else {
+            sql::Dialect::My
+        };
+        let mut data = match result {
+            Ok(data) => data,
+            Err(error) => {
+                return Err(match error.downcast::<WireFailure>() {
+                    Ok(failure) => {
+                        let spans = sql::statements(sql, dialect);
+                        let outputs =
+                            self.completed_results(failure.completed, sql, &spans, &page, false);
+                        db::batch_error(failure.cause.into(), outputs)
+                    }
+                    Err(e) => e,
+                });
+            }
+        };
+        if !data.previous.is_empty() {
+            let spans = sql::statements(sql, dialect);
+            let mut parts = std::mem::take(&mut data.previous);
+            parts.push(data);
+            let mut results = self.completed_results(parts, sql, &spans, &page, true);
+            let mut last = results.pop().unwrap();
+            last.previous = results;
+            last.elapsed = start.elapsed().as_secs_f64() * 1000.;
+            return Ok(last);
+        }
         if data.cols.is_empty() && matches!(head.as_str(), "SELECT" | "WITH") && !base.contains(';')
         {
             data.cols = described.unwrap_or_else(|| self.describe(base).unwrap_or_default());
@@ -202,6 +230,47 @@ impl Server {
         };
         out.elapsed = start.elapsed().as_secs_f64() * 1000.;
         Ok(out)
+    }
+    fn completed_results(
+        &self,
+        sets: Vec<Data>,
+        script: &str,
+        spans: &[std::ops::Range<usize>],
+        page: &Page,
+        describe: bool,
+    ) -> Vec<Output> {
+        sets.into_iter()
+            .enumerate()
+            .map(|(i, mut data)| {
+                let executed = spans.get(i).map_or("", |r| script[r.clone()].trim());
+                let head = db::statement_start(executed)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default();
+                // Simple protocol reports no row metadata when a SELECT is empty.
+                if describe && data.cols.is_empty() && head.eq_ignore_ascii_case("select") {
+                    data.cols = self.describe(executed).unwrap_or_default();
+                }
+                let total = data.rows.len();
+                let info = if data.cols.is_empty() {
+                    format!("{} rows affected", data.affected)
+                } else {
+                    format!("{total} rows returned")
+                };
+                let mut out = Output {
+                    cols: data.cols,
+                    rows: data.rows,
+                    executed: executed.into(),
+                    info,
+                    total,
+                    ..Default::default()
+                };
+                if !out.cols.is_empty() {
+                    out.refine(page.clone());
+                }
+                out
+            })
+            .collect()
     }
     fn attach_fields(&self, out: &mut Output, model: &Model, mut names: Vec<String>) {
         if names == ["*"] {

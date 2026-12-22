@@ -68,6 +68,7 @@ pub struct Server {
 }
 #[derive(Default)]
 struct Data {
+    previous: Vec<Data>,
     cols: Vec<Column>,
     rows: Vec<Row>,
     affected: u64,
@@ -140,23 +141,50 @@ fn result_column(name: &str, ty: &str, pg_oid: u32) -> Column {
 fn pg_oid(c: &sqlx::postgres::PgColumn) -> u32 {
     c.type_info().oid().map_or(0, |id| id.0)
 }
+struct WireFailure {
+    cause: sqlx::Error,
+    completed: Vec<Data>,
+}
+impl std::fmt::Display for WireFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.cause)
+    }
+}
+impl std::fmt::Debug for WireFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for WireFailure {}
 impl Wire {
     // Both text protocols return the server representation, including exact decimals,
     // user-defined types and timestamps. Never round-trip these through f64.
     async fn fetch(&mut self, sql: &str) -> Result<Data> {
         let mut data = Data::default();
         let mut bytes = 0usize;
+        let mut completed = Vec::new();
         let mut next = true;
         macro_rules! read {
             ($conn:expr,$bytes:ident,$oid:expr) => {
                 let mut stream = sqlx::raw_sql(sql).fetch_many($conn);
-                while let Some(item) = stream.try_next().await? {
+                loop {
+                    let item = match stream.try_next().await {
+                        Ok(Some(item)) => item,
+                        Ok(None) => break,
+                        Err(e) => {
+                            return Err(anyhow::Error::new(WireFailure {
+                                cause: e,
+                                completed,
+                            }));
+                        }
+                    };
                     match item {
                         sqlx::Either::Left(done) => {
                             if next {
                                 data = Data::default();
                             }
                             data.affected = done.rows_affected();
+                            completed.push(std::mem::take(&mut data));
                             next = true;
                         }
                         sqlx::Either::Right(row) => {
@@ -203,6 +231,10 @@ impl Wire {
                 read!(c, pg_bytes, pg_oid);
             }
         }
+        if next {
+            data = completed.pop().unwrap_or_default();
+        }
+        data.previous = completed;
         Ok(data)
     }
     async fn describe(&mut self, sql: &str) -> Result<Vec<Column>> {

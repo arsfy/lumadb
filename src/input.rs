@@ -14,7 +14,7 @@ pub struct Field {
     pub multiline: bool,
     pub grid_cell: bool,
     anchor: usize,
-    cursor: usize,
+    pub(super) cursor: usize,
     marked: Option<Range<usize>>,
     layout: Vec<(usize, Point<Pixels>, ShapedLine)>,
     scroll: Point<Pixels>,

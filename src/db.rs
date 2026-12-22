@@ -366,8 +366,31 @@ pub fn statement_start(mut text: &str) -> &str {
     }
 }
 pub type Row = Vec<Option<String>>;
+pub struct BatchFailure {
+    pub completed: Vec<Output>,
+    cause: anyhow::Error,
+}
+impl std::fmt::Display for BatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.cause)
+    }
+}
+impl std::fmt::Debug for BatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for BatchFailure {}
+pub fn batch_error(cause: anyhow::Error, completed: Vec<Output>) -> anyhow::Error {
+    if completed.is_empty() {
+        cause
+    } else {
+        BatchFailure { completed, cause }.into()
+    }
+}
 #[derive(Default)]
 pub struct Output {
+    pub previous: Vec<Output>,
     // Reuse a remote table definition only within this result's lifetime.
     pub model: Option<Arc<crate::schema::Model>>,
     // Statements with RETURNING can write data. Refine their results without replaying SQL.
@@ -776,6 +799,7 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
         3000,
         Some(move || cancel.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(15)),
     );
+    let mut outputs = vec![];
     let result = (|| {
         // Explain must never execute the rest of a pasted script.
         if statement_start(sql)
@@ -790,9 +814,10 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
                 "Explain accepts a single SQL statement"
             );
         }
-        let mut last = None;
-        let mut affected = 0;
+        let mut bytes = 0usize;
         for stmt in Batch::new(db, sql) {
+            let statement_start_time = Instant::now();
+            let mut affected = 0;
             let mut stmt = stmt?;
             let text = stmt.expanded_sql().unwrap_or_default();
             let head = statement_start(&text);
@@ -813,7 +838,7 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
                 if page.size > 0 && out.rows.len() > page.size {
                     out.refine(page.clone());
                 }
-                affected += db.total_changes() - changes;
+                affected = db.total_changes() - changes;
                 out.explain = word == "EXPLAIN";
                 out.executed = text;
                 out
@@ -822,14 +847,27 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
                 "{} rows returned · {affected} rows affected",
                 out.rows.len()
             );
-            last = Some(out);
+            out.elapsed = statement_start_time.elapsed().as_secs_f64() * 1000.;
+            bytes += out
+                .rows
+                .iter()
+                .flatten()
+                .map(|v| std::mem::size_of::<Option<String>>() + v.as_ref().map_or(0, String::len))
+                .sum::<usize>();
+            ensure!(
+                bytes <= 64 * 1024 * 1024,
+                "Combined results exceed 64 MB. Reduce the page size."
+            );
+            outputs.push(out);
         }
-        let mut out = last.ok_or_else(|| anyhow::anyhow!("Enter SQL to run"))?;
-        out.elapsed = start.elapsed().as_secs_f64() * 1000.;
+        let mut out = outputs
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("Enter SQL to run"))?;
+        out.previous = std::mem::take(&mut outputs);
         Ok(out)
     })();
     db.progress_handler(0, None::<fn() -> bool>);
-    result
+    result.map_err(|e| batch_error(e, outputs))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

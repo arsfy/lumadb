@@ -367,6 +367,7 @@ impl Workspace {
         for tab in &mut self.tabs {
             if tab.target.profile == i {
                 tab.data = Output::default();
+                tab.install_results(vec![]);
                 tab.selected = None;
                 tab.hidden.clear();
                 tab.filter = None;

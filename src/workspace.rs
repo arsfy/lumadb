@@ -229,7 +229,10 @@ impl Workspace {
                     match result {
                         Ok(_) if command => tab.log = true,
                         Err(_) if command => {}
-                        Ok(data) => {
+                        Ok(mut data) => {
+                            if mode == RunMode::Editor {
+                                tab.install_results(std::mem::take(&mut data.previous));
+                            }
                             tab.error.clear();
                             tab.error_sql.clear();
                             let same_grid = !data.source.is_empty()
@@ -266,12 +269,19 @@ impl Workspace {
                         }
                         Err(e) => {
                             if mode == RunMode::Editor {
+                                tab.error = e.to_string();
+                                let prior = e
+                                    .downcast::<db::BatchFailure>()
+                                    .map(|failure| failure.completed)
+                                    .unwrap_or_default();
+                                tab.install_results(prior);
                                 tab.data = Output::default();
                                 tab.selected = None;
                                 tab.filter = None;
                                 tab.hidden.clear();
+                            } else {
+                                tab.error = e.to_string();
                             }
-                            tab.error = e.to_string();
                             tab.error_sql = sql;
                             tab.messages = true;
                         }
@@ -406,6 +416,7 @@ impl Workspace {
                     | SelectSql
                     | Run
                     | RunAll
+                    | RunCurrent
                     | RunSelection
                     | Explain
                     | Save
@@ -427,6 +438,7 @@ impl Workspace {
                     | Database(_)
                     | Run
                     | RunAll
+                    | RunCurrent
                     | RunSelection
                     | Explain
                     | NewTable
@@ -461,6 +473,7 @@ impl Workspace {
                     | SortMenu
                     | Columns
                     | PageMenu
+                    | SelectResult(_)
                     | JumpRow(_)
                     | Related(..)
                     | GoToRow
@@ -650,6 +663,7 @@ impl Workspace {
                     tab.log_expanded = false;
                     tab.stale = false;
                     tab.data = Output::default();
+                    tab.install_results(vec![]);
                     tab.filter = None;
                     tab.error.clear();
                     tab.error_sql.clear();
@@ -698,16 +712,22 @@ impl Workspace {
                     })
                     .unwrap_or_default(),
             ),
-            Run | RunAll | RunSelection | Explain => {
+            Run | RunCurrent | RunAll | RunSelection | Explain => {
                 let field = editor.read(cx);
                 if matches!(action, RunSelection) && field.selection().trim().is_empty() {
                     self.toast("Select SQL in the editor first.", cx);
                     return;
                 }
-                let mut sql = if matches!(action, RunAll) || field.selection().is_empty() {
-                    field.value.clone()
-                } else {
-                    field.selection().to_owned()
+                let dialect = sql::Dialect::for_engine(&self.profile().kind);
+                let mut sql = match action {
+                    RunAll => field.value.clone(),
+                    RunCurrent => sql::current(&field.value, field.cursor, dialect)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    _ if !field.selection().is_empty() => field.selection().to_owned(),
+                    _ => sql::current(&field.value, field.cursor, dialect)
+                        .unwrap_or_default()
+                        .to_owned(),
                 };
                 if sql.trim().is_empty() {
                     field.focus.clone().focus(w, cx);
@@ -715,7 +735,7 @@ impl Workspace {
                     return;
                 }
                 if matches!(action, Explain) {
-                    if sql.trim_end().trim_end_matches(';').contains(';') {
+                    if sql::statements(&sql, dialect).len() != 1 {
                         self.toast("Explain accepts one statement", cx);
                         return;
                     }
@@ -739,6 +759,7 @@ impl Workspace {
             RunMenu => self.popup(
                 w,
                 vec![
+                    ("Run Current Statement".into(), RunCurrent),
                     ("Run All".into(), RunAll),
                     (
                         "Run Selection".into(),
@@ -1098,6 +1119,13 @@ impl Workspace {
                     self.sidebar = !self.tab().expanded;
                 }
             }
+            SelectResult(i) => {
+                self.focus.focus(w, cx);
+                self.tab_mut().choose_result(i);
+                if self.tab().error.is_empty() {
+                    self.apply_filter(cx);
+                }
+            }
             Messages(v) => self.tab_mut().messages = v,
             Copy(v) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(v));
@@ -1258,7 +1286,9 @@ impl Workspace {
                     GoToRow
                 }
                 "j" | "t" => NewQuery,
-                "enter" if self.tab().table.is_none() && !self.tab().history => Run,
+                "enter" if self.tab().table.is_none() && !self.tab().history => {
+                    if k.modifiers.shift { RunAll } else { Run }
+                }
                 "s" => Save,
                 "w" => Close(self.active),
                 "b" => Sidebar,

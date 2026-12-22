@@ -6,6 +6,7 @@ mod driver_integration;
 #[path = "../tests/fixtures/mod.rs"]
 mod fixtures;
 mod server;
+mod sql;
 mod storage;
 mod tunnel;
 use driver::Database;
@@ -21,6 +22,7 @@ mod input;
 mod menu;
 mod panels;
 mod removal;
+mod results;
 mod row_edit;
 use removal::Removal;
 mod schema;
@@ -175,6 +177,8 @@ struct Tab {
     structure: bool,
     designer: Option<design::Designer>,
     data: Output,
+    results: Vec<results::ResultView>,
+    result_index: usize,
     error: String,
     error_sql: String,
     messages: bool,
@@ -211,6 +215,8 @@ impl Tab {
             structure: false,
             designer: None,
             data: Output::default(),
+            results: vec![],
+            result_index: 0,
             error: String::new(),
             error_sql: String::new(),
             messages: false,
@@ -285,6 +291,7 @@ enum Action {
     Format,
     Explain,
     Run,
+    RunCurrent,
     RunSelection,
     SelectSql,
     RefreshTab(usize),
@@ -350,6 +357,7 @@ enum Action {
     ExpandLog,
     Full,
     Messages(bool),
+    SelectResult(usize),
     Sidebar,
     Collapse,
     RunMenu,

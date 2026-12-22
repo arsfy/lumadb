@@ -167,6 +167,7 @@ fn symbol(label: &str, a: &Action) -> Option<&'static str> {
 pub fn shortcut(label: &str) -> Option<&'static str> {
     match label {
         "Save Query…" => Some("⌘ S"),
+        "Run All" => Some("⇧ ⌘ Enter"),
         "Select All" => Some("⌘ A"),
         "Copy Value" => Some("⌘ C"),
         "Go to Row…" => Some("⌘ G"),
@@ -263,6 +264,7 @@ impl Workspace {
                                 "Run Selection",
                                 enabled(ready && !selected.trim().is_empty(), RunSelection),
                             ),
+                            entry("Run Current Statement", enabled(ready, RunCurrent)),
                             entry("Run All", enabled(ready, RunAll)),
                             entry("Explain", enabled(ready, Explain)),
                         ],

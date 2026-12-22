@@ -1297,6 +1297,9 @@ impl Workspace {
             return self.structure(width, cx);
         }
         let mut root = col().flex_1().bg(p.bg).child(self.result_bar(width, cx));
+        if !tab.results.is_empty() {
+            root = root.child(self.result_tabs(cx));
+        }
         if let Some(f) = &tab.filter
             && !tab.messages
         {
