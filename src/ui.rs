@@ -1,0 +1,1001 @@
+use super::*;
+use std::sync::LazyLock;
+
+#[derive(Clone, Copy)]
+pub(super) struct Theme {
+    pub dark: bool,
+    pub bg: Rgba,
+    pub bar: Rgba,
+    pub strip: Rgba,
+    pub side: Rgba,
+    pub head: Rgba,
+    pub line: Rgba,
+    pub grid: Rgba,
+    pub ink: Rgba,
+    pub dim: Rgba,
+    pub blue: Rgba,
+    pub selected: Rgba,
+    pub alt: Rgba,
+    pub hover: Rgba,
+    pub input: Rgba,
+    pub green: Rgba,
+}
+impl Theme {
+    pub fn new(dark: bool) -> Self {
+        let c = |d, l| rgb(if dark { d } else { l });
+        Self {
+            dark,
+            bg: c(0x1d2028, 0xffffff),
+            bar: c(0x292d37, 0xf8f9fb),
+            strip: c(0x22252e, 0xedeff3),
+            side: c(0x262a38, 0xeff1f8),
+            head: c(0x262a34, 0xf4f5f8),
+            line: c(0x3b3e48, 0xdadce3),
+            grid: c(0x343844, 0xe6e8ee),
+            ink: c(0xe2e6ef, 0x282c35),
+            dim: c(0xa7aebf, 0x636975),
+            blue: c(0x69adff, 0x1176ed),
+            selected: c(0x23487a, 0xcddffb),
+            alt: c(0x21252e, 0xfafbfd),
+            hover: c(0x353a46, 0xe4eaf3),
+            input: c(0x1f222e, 0xffffff),
+            green: c(0x31d198, 0x179764),
+        }
+    }
+}
+pub(super) fn row() -> Div {
+    div().flex().flex_row().items_center()
+}
+pub(super) fn col() -> Div {
+    div().flex().flex_col().min_h_0().min_w_0()
+}
+pub(super) fn gap() -> Div {
+    div().flex_1().min_w_0()
+}
+pub(super) fn dot(c: Rgba, n: f32) -> Div {
+    div().flex_none().size(px(n)).rounded_full().bg(c)
+}
+static ICONS: LazyLock<HashMap<String, String>> =
+    LazyLock::new(|| serde_json::from_str(include_str!("../assets/icons.json")).unwrap());
+
+// GPUI's svg() paints a single color through an alpha mask. Keep the provider
+// artwork as full-color vector images so strokes, gradients and cutouts survive.
+pub(super) struct ProviderLogos {
+    images: HashMap<&'static str, [Arc<RenderImage>; 2]>,
+}
+impl ProviderLogos {
+    pub fn new(cx: &App) -> Self {
+        let renderer = cx.svg_renderer();
+        let images = PROVIDERS
+            .iter()
+            .map(|&(kind, _, _)| {
+                let source = &ICONS[&kind.to_lowercase()];
+                let render = |s: &str| {
+                    renderer
+                        .render_single_frame(s.as_bytes(), 0.25)
+                        .expect("valid bundled provider SVG")
+                };
+                let light = render(source);
+                // Lift the darker brand colors on the charcoal sidebar.
+                let dark = match kind {
+                    "MySQL" => render(&source.replace("#00546b", "#25afd5")),
+                    "MariaDB" => render(
+                        &source
+                            .replace("#002b64", "#2968be")
+                            .replace("#c49a6c", "#efbf88"),
+                    ),
+                    "PostgreSQL" => render(&source.replace("#336791", "#4281b3")),
+                    "SQLite" => render(
+                        &source
+                            .replace("#003956", "#165978")
+                            .replace("#0f7fcc", "#139eff"),
+                    ),
+                    _ => light.clone(),
+                };
+                (kind, [light, dark])
+            })
+            .collect();
+        Self { images }
+    }
+}
+impl Workspace {
+    pub(super) fn logo(&self, kind: &str, n: f32, online: bool) -> AnyElement {
+        let Some(images) = self.logos.images.get(kind) else {
+            return icon("database", n, self.theme.dim).into_any_element();
+        };
+        img(images[usize::from(self.theme.dark)].clone())
+            .size(px(n))
+            .flex_none()
+            .object_fit(ObjectFit::Contain)
+            .grayscale(!online)
+            .when(!online, |d| {
+                d.opacity(if self.theme.dark { 0.72 } else { 0.68 })
+            })
+            .into_any_element()
+    }
+}
+pub(super) fn icon(name: &str, n: f32, c: Rgba) -> Svg {
+    svg()
+        .data(ICONS.get(name).unwrap_or(&ICONS["database"]).as_bytes())
+        .size(px(n))
+        .flex_none()
+        .text_color(c)
+}
+pub(super) fn vline(p: Theme) -> Div {
+    div().w(px(1.)).mx(px(7.)).h(px(16.)).bg(p.line).flex_none()
+}
+pub(super) fn hit<E: InteractiveElement + Styled>(d: E, a: Action, cx: &Cx) -> E {
+    d.cursor_pointer().on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |s, _, w, cx| {
+            cx.stop_propagation();
+            s.action(a.clone(), w, cx)
+        }),
+    )
+}
+pub(super) fn context<E: InteractiveElement>(d: E, items: Vec<(String, Action)>, cx: &Cx) -> E {
+    d.on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |s, _, w, cx| {
+            cx.stop_propagation();
+            s.popup(w, items.clone());
+            cx.notify()
+        }),
+    )
+}
+pub(super) fn btn(p: Theme, name: &str, label: &str, a: Action, cx: &Cx) -> Div {
+    let text = !label.is_empty();
+    let inactive = matches!(a, Noop);
+    let d = row()
+        .flex_none()
+        .h(px(29.))
+        .rounded(px(6.))
+        .gap(px(7.))
+        .px(px(if text { 9. } else { 7. }))
+        .when(!name.is_empty(), |d| {
+            d.child(icon(name, 16., if text { p.ink } else { p.dim }))
+        })
+        .when(text, |d| d.child(label.to_owned()));
+    if inactive {
+        d.opacity(0.42)
+    } else {
+        hit(d.hover(move |s| s.bg(p.hover)), a, cx)
+    }
+}
+pub(super) fn primary(label: &str, a: Action, cx: &Cx) -> Div {
+    hit(
+        row()
+            .flex_none()
+            .justify_center()
+            .px(px(15.))
+            .h(px(30.))
+            .rounded(px(6.))
+            .bg(rgb(0x197ef4))
+            .hover(|d| d.bg(rgb(0x0869d8)))
+            .text_color(rgb(0xffffff))
+            .font_weight(FontWeight::MEDIUM)
+            .child(label.to_owned()),
+        a,
+        cx,
+    )
+}
+pub(super) fn field_box(p: Theme, input: &Input) -> Div {
+    div()
+        .h(px(32.))
+        .min_w_0()
+        .flex_1()
+        .px(px(9.))
+        .bg(p.input)
+        .border_1()
+        .border_color(p.line)
+        .rounded(px(6.))
+        .child(input.clone())
+}
+fn drag_area() -> Div {
+    gap().h_full().on_mouse_down(MouseButton::Left, |e, w, _| {
+        if e.click_count == 2 {
+            w.zoom_window()
+        } else {
+            w.start_window_move()
+        }
+    })
+}
+
+impl Workspace {
+    fn toolbar(&self, width: f32, cx: &Cx) -> Div {
+        let p = self.theme;
+        let label = |s: &'static str| if width >= 760. { s } else { "" };
+        row()
+            .h(px(54.))
+            .bg(p.bar)
+            .border_b_1()
+            .border_color(p.line)
+            .px(px(12.))
+            .flex_none()
+            .gap(px(3.))
+            .when(!self.sidebar, |d| {
+                d.when(cfg!(target_os = "macos"), |d| d.pl(px(86.)))
+                    .child(btn(p, "panel-left", "", Sidebar, cx))
+            })
+            .child(btn(p, "unplug", label("New Connection"), NewConnection, cx))
+            .child(vline(p))
+            .child(btn(p, "square-pen", label("New Query"), NewQuery, cx))
+            .child(btn(p, "table-2", label("New Table"), NewTable, cx))
+            .child(vline(p))
+            .child(btn(p, "arrow-down-to-line", label("Import"), Import, cx))
+            .child(btn(p, "arrow-up-from-line", label("Export"), Export, cx))
+            .child(drag_area())
+            .child(btn(
+                p,
+                if p.dark { "sun" } else { "moon" },
+                "",
+                ToggleTheme,
+                cx,
+            ))
+            .child(btn(p, "rotate-ccw-clock", "", History, cx))
+            .child(btn(p, "settings", "", Preferences, cx))
+    }
+    fn tabs(&self, cx: &Cx) -> Div {
+        let p = self.theme;
+        let mut strip = row()
+            .h(px(39.))
+            .bg(p.strip)
+            .border_b_1()
+            .border_color(p.line)
+            .flex_none()
+            .id("tabs")
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll);
+        for (i, t) in self.tabs.iter().enumerate() {
+            let current = i == self.active;
+            let table = t.table.is_some();
+            let name = if table {
+                "table-2"
+            } else if t.history {
+                "rotate-ccw-clock"
+            } else {
+                "square-terminal"
+            };
+            let tab = row()
+                .gap(px(8.))
+                .px(px(15.))
+                .h_full()
+                .flex_none()
+                .min_w(px(130.))
+                .max_w(px(275.))
+                .overflow_hidden()
+                .border_r_1()
+                .border_color(p.line)
+                .text_color(if current { p.ink } else { p.dim })
+                .when_else(
+                    current,
+                    |d| d.bg(p.bar),
+                    |d| d.hover(move |d| d.bg(p.hover)),
+                )
+                .child(icon(name, 15., p.blue))
+                .child(div().truncate().child(t.title.clone()))
+                .when(table || t.history, |d| {
+                    d.child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(p.dim)
+                            .child(format!("/  {}", t.target.db)),
+                    )
+                })
+                .when(
+                    self.sessions.get(&t.target).is_some_and(|s| s.transaction),
+                    |d| d.child(dot(rgb(0xf7b94c), 6.)),
+                )
+                .child(gap())
+                .child(hit(
+                    row()
+                        .size(px(17.))
+                        .justify_center()
+                        .rounded(px(4.))
+                        .hover(move |s| s.bg(p.line))
+                        .child(icon("x", 12., if current { p.dim } else { p.strip })),
+                    Close(i),
+                    cx,
+                ));
+            strip = strip.child(context(
+                hit(tab, Switch(i), cx),
+                vec![
+                    ("Close Tab".into(), Close(i)),
+                    ("New Query".into(), NewQuery),
+                ],
+                cx,
+            ));
+        }
+        div()
+            .w_full()
+            .flex_none()
+            .child(strip.child(btn(p, "plus", "", NewQuery, cx)))
+    }
+    fn querybar(&self, width: f32, cx: &Cx) -> Div {
+        let p = self.theme;
+        let profile = self.profile();
+        let t = &self.tab().target;
+        let compact = width < 870. || profile.kind == "PostgreSQL" && width < 985.;
+        let label = |s: &'static str| if compact { "" } else { s };
+        let pick = |glyph: AnyElement, title: &str, value: &str, a| {
+            hit(
+                row()
+                    .px(px(7.))
+                    .h(px(38.))
+                    .gap(px(7.))
+                    .rounded(px(6.))
+                    .hover(move |s| s.bg(p.hover))
+                    .child(glyph)
+                    .child(
+                        col()
+                            .max_w(px(if compact { 85. } else { 122. }))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(14.))
+                                    .text_color(p.dim)
+                                    .child(title.to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .line_height(px(16.))
+                                    .child(value.to_owned()),
+                            ),
+                    )
+                    .child(icon("chevron-down", 12., p.dim)),
+                a,
+                cx,
+            )
+        };
+        row()
+            .h(px(49.))
+            .flex_none()
+            .px(px(14.))
+            .bg(p.bar)
+            .border_b_1()
+            .border_color(p.line)
+            .overflow_hidden()
+            .child(
+                row()
+                    .h(px(28.))
+                    .rounded(px(6.))
+                    .bg(rgb(0x197ef4))
+                    .text_color(rgb(0xffffff))
+                    .overflow_hidden()
+                    .child(hit(
+                        row()
+                            .h_full()
+                            .px(px(12.))
+                            .gap(px(6.))
+                            .hover(|s| s.bg(rgb(0x136ee2)))
+                            .child(icon("play", 12., rgb(0xffffff)))
+                            .child("Run"),
+                        Run,
+                        cx,
+                    ))
+                    .child(hit(
+                        row()
+                            .h_full()
+                            .px(px(6.))
+                            .border_l_1()
+                            .border_color(rgba(0xffffff55))
+                            .child(icon("chevron-down", 13., rgb(0xffffff))),
+                        RunMenu,
+                        cx,
+                    )),
+            )
+            .child(btn(
+                p,
+                "square",
+                "",
+                if self.busy.is_some() { Stop } else { Noop },
+                cx,
+            ))
+            .child(vline(p))
+            .child(btn(p, "save", label("Save"), Save, cx))
+            .child(btn(p, "text-align-start", label("Format"), Format, cx))
+            .child(btn(p, "workflow", label("Explain"), Explain, cx))
+            .child(vline(p))
+            .child(self.transaction(compact, cx))
+            .child(gap())
+            .child(pick(
+                self.logo(&profile.kind, 19., profile.online),
+                &profile.kind,
+                &profile.name,
+                PickProfile,
+            ))
+            .child(vline(p))
+            .child(pick(
+                icon("database", 16., p.blue).into_any_element(),
+                "Database",
+                &t.db,
+                PickDb,
+            ))
+            .when(profile.kind == "PostgreSQL", |d| {
+                d.child(pick(
+                    icon("layers", 16., p.blue).into_any_element(),
+                    "Schema",
+                    if t.analytics { "analytics" } else { "public" },
+                    PickSchema,
+                ))
+            })
+    }
+    pub(super) fn transaction(&self, compact: bool, cx: &Cx) -> Div {
+        let tx = self.session().is_some_and(|s| s.transaction);
+        btn(
+            self.theme,
+            "git-branch",
+            if compact {
+                ""
+            } else if tx {
+                "In Transaction"
+            } else {
+                "Transaction"
+            },
+            Transaction,
+            cx,
+        )
+        .when(tx, |d| d.text_color(rgb(0xf7b64c)))
+        .child(icon("chevron-down", 12., self.theme.dim))
+    }
+    fn tree_node(
+        &self,
+        id: impl Into<ElementId>,
+        depth: usize,
+        name: &str,
+        glyph: impl IntoElement,
+        expand: Option<bool>,
+        selected: bool,
+    ) -> Stateful<Div> {
+        let p = self.theme;
+        // GPUI tracks hover transitions on identified elements, even inside a scroll view.
+        row()
+            .id(id)
+            .h(px(if depth == 0 { 35. } else { 32. }))
+            .flex_none()
+            .px(px(10.))
+            .pl(px(6. + depth as f32 * 17.))
+            .gap(px(7.))
+            .rounded(px(6.))
+            .when_else(
+                selected,
+                |d| d.bg(p.selected),
+                |d| d.hover(move |s| s.bg(p.hover)),
+            )
+            .cursor_pointer()
+            .when_else(
+                expand.is_some(),
+                |d| {
+                    d.child(icon(
+                        if expand == Some(true) {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        13.,
+                        p.dim,
+                    ))
+                },
+                |d| d.child(div().w(px(13.))),
+            )
+            .child(glyph)
+            .child(div().flex_1().truncate().child(name.to_owned()))
+    }
+    fn sidebar(&self, width: f32, cx: &Cx) -> Div {
+        let p = self.theme;
+        let filter = self.search.read(cx).value.to_lowercase();
+        let search = !filter.is_empty();
+        let mut list = col().flex_1().px(px(10.)).id("tree").overflow_y_scroll();
+        for group in std::iter::once("").chain(self.settings.groups.iter().map(String::as_str)) {
+            if !group.is_empty() {
+                let key = format!("group:{group}");
+                let open = self.opened.contains(&key) || search;
+                list = list.child(hit(
+                    self.tree_node(
+                        key.clone(),
+                        0,
+                        group,
+                        icon("folder", 18., p.blue),
+                        Some(open),
+                        false,
+                    ),
+                    Toggle(key),
+                    cx,
+                ));
+                if !open {
+                    continue;
+                }
+            }
+            for (idx, profile) in self
+                .settings
+                .profiles
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.group == group)
+            {
+                let pk = format!("p{idx}");
+                let open = profile.online && (self.opened.contains(&pk) || search);
+                if search && !profile.online && !profile.name.to_lowercase().contains(&filter) {
+                    continue;
+                }
+                let d = self
+                    .tree_node(
+                        ("profile", idx),
+                        0,
+                        &profile.name,
+                        self.logo(&profile.kind, 19., profile.online),
+                        Some(open),
+                        self.selected_node == pk,
+                    )
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(!profile.online, |d| d.text_color(p.dim))
+                    .when(profile.online, |d| {
+                        d.child(dot(rgb(0x21c488), 8.).absolute().left(px(38.)).top(px(20.)))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                            if s.settings.profiles[idx].online {
+                                s.action(Toggle(format!("p{idx}")), w, cx)
+                            } else if e.click_count >= 2 {
+                                s.action(Connect(idx), w, cx)
+                            } else {
+                                s.selected_node = format!("p{idx}");
+                                cx.notify()
+                            }
+                        }),
+                    );
+                list = list.child(context(
+                    d,
+                    vec![
+                        (
+                            if profile.online {
+                                "Disconnect"
+                            } else {
+                                "Connect"
+                            }
+                            .into(),
+                            Connect(idx),
+                        ),
+                        ("Connection Info".into(), Info(idx)),
+                        ("Edit Connection".into(), Profile(idx)),
+                        ("Duplicate Connection".into(), Duplicate(idx)),
+                        ("New Database".into(), Database(idx)),
+                        ("New Connection".into(), NewConnection),
+                    ],
+                    cx,
+                ));
+                if !open {
+                    continue;
+                }
+                for db in &profile.databases {
+                    let mut t = Target::new(idx, db);
+                    if self.tab().target.profile == idx && self.tab().target.db == *db {
+                        t.analytics = self.tab().target.analytics
+                    }
+                    let k = t.key();
+                    let opened = self.opened.contains(&k) || search;
+                    let target = t.clone();
+                    let folder = self
+                        .tree_node(
+                            k.clone(),
+                            1,
+                            db,
+                            icon("database", 15., rgb(0xf2aa21)),
+                            Some(opened),
+                            false,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, w, cx| {
+                                if let Err(e) = s.ensure_db(&target) {
+                                    s.toast(e.to_string(), cx)
+                                }
+                                s.action(Toggle(target.key()), w, cx)
+                            }),
+                        );
+                    list = list.child(context(
+                        folder,
+                        vec![
+                            ("Use Database".into(), Use(t.clone())),
+                            (
+                                "New Query".into(),
+                                TargetQuery(t.clone(), String::new(), String::new()),
+                            ),
+                            ("Dump SQL…".into(), Dump(t.clone(), None)),
+                            ("New Database".into(), Database(idx)),
+                        ],
+                        cx,
+                    ));
+                    if !opened {
+                        continue;
+                    }
+                    let Some(session) = self.sessions.get(&t) else {
+                        continue;
+                    };
+                    let saved: Vec<_> = self
+                        .settings
+                        .saved
+                        .get(&k)
+                        .map(|v| v.keys().cloned().collect())
+                        .unwrap_or_default();
+                    for (category, items, sym, color) in [
+                        ("Tables", &session.schema.tables, "table-2", p.blue),
+                        ("Views", &session.schema.views, "eye", rgb(0xca90ff)),
+                        (
+                            "Indexes",
+                            &session.schema.indexes,
+                            "key-round",
+                            rgb(0xf1ae28),
+                        ),
+                        ("Queries", &saved, "square-terminal", rgb(0x929ffc)),
+                    ] {
+                        let key = format!("{k}{category}");
+                        let show = self.opened.contains(&key) || search;
+                        let names: Vec<_> = items
+                            .iter()
+                            .filter(|n| n.to_lowercase().contains(&filter))
+                            .collect();
+                        if names.is_empty() && search {
+                            continue;
+                        }
+                        let d = self
+                            .tree_node(
+                                key.clone(),
+                                2,
+                                category,
+                                icon(if show { "folder-open" } else { "folder" }, 15., color),
+                                Some(show),
+                                false,
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.dim)
+                                    .child(names.len().to_string()),
+                            );
+                        list = list.child(hit(d, Toggle(key), cx));
+                        if !show {
+                            continue;
+                        }
+                        for name in names {
+                            let ddl = session.schema.ddl.get(name).cloned().unwrap_or_default();
+                            let action = match category {
+                                "Queries" => TargetQuery(
+                                    t.clone(),
+                                    name.clone(),
+                                    self.settings.saved[&k][name].clone(),
+                                ),
+                                "Indexes" => Copy(ddl.clone()),
+                                _ => Table(t.clone(), name.clone(), false),
+                            };
+                            let selected = self.selected_node == format!("{k}{name}");
+                            let d = self
+                                .tree_node(
+                                    format!("{k}{category}:{name}"),
+                                    3,
+                                    name,
+                                    icon(sym, 15., color),
+                                    None,
+                                    selected,
+                                )
+                                .when(selected, |d| {
+                                    d.font_weight(FontWeight::MEDIUM).text_color(if p.dark {
+                                        rgb(0xd7eaff)
+                                    } else {
+                                        p.blue
+                                    })
+                                });
+                            let mut menu = vec![("Open".into(), action.clone())];
+                            if category == "Tables" || category == "Views" {
+                                menu.extend([
+                                    ("Design Table".into(), Table(t.clone(), name.clone(), true)),
+                                    (
+                                        "New Query".into(),
+                                        TargetQuery(t.clone(), String::new(), select(name)),
+                                    ),
+                                    ("Copy DDL".into(), Copy(ddl)),
+                                ]);
+                                if category == "Tables" {
+                                    menu.push(("Rename…".into(), Rename(t.clone(), name.clone())));
+                                    menu.push((
+                                        "Duplicate Table…".into(),
+                                        TargetQuery(
+                                            t.clone(),
+                                            "Duplicate Table".into(),
+                                            format!(
+                                                "CREATE TABLE {} AS SELECT * FROM {};",
+                                                ident(&format!("{name}_copy")),
+                                                ident(name)
+                                            ),
+                                        ),
+                                    ));
+                                    menu.push((
+                                        "Dump SQL…".into(),
+                                        Dump(t.clone(), Some(name.clone())),
+                                    ));
+                                    if t == self.tab().target {
+                                        menu.extend([
+                                            (
+                                                "Empty Table…".into(),
+                                                Confirm(
+                                                    "Empty Table".into(),
+                                                    format!("DELETE FROM {};", ident(name)),
+                                                ),
+                                            ),
+                                            (
+                                                "Delete Table…".into(),
+                                                Confirm(
+                                                    "Delete Table".into(),
+                                                    format!("DROP TABLE {};", ident(name)),
+                                                ),
+                                            ),
+                                        ])
+                                    }
+                                }
+                            }
+                            list = list.child(context(hit(d, action, cx), menu, cx));
+                        }
+                    }
+                }
+            }
+        }
+        let profile = self.profile();
+        col()
+            .w(px(width))
+            .h_full()
+            .flex_none()
+            .bg(p.side)
+            .border_r_1()
+            .border_color(p.line)
+            .child(
+                row()
+                    .h(px(54.))
+                    .flex_none()
+                    .pr(px(12.))
+                    .child(drag_area())
+                    .child(btn(p, "panel-left", "", Sidebar, cx).id("hide-sidebar")),
+            )
+            .child(
+                row()
+                    .mx(px(14.))
+                    .my(px(9.))
+                    .px(px(8.))
+                    .h(px(30.))
+                    .gap(px(6.))
+                    .flex_none()
+                    .rounded(px(7.))
+                    .bg(p.input)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(icon("search", 15., p.dim))
+                    .child(gap().h_full().child(self.search.clone()))
+                    .when_else(
+                        search,
+                        |d| d.child(btn(p, "x", "", ClearSearch, cx).id("clear-search")),
+                        |d| d.child(div().text_size(px(11.)).text_color(p.dim).child("⌘ K")),
+                    ),
+            )
+            .child(
+                row()
+                    .h(px(33.))
+                    .flex_none()
+                    .pl(px(19.))
+                    .pr(px(12.))
+                    .text_size(px(12.))
+                    .text_color(p.dim)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Connections")
+                    .child(gap())
+                    .child(btn(p, "folder-plus", "", Group, cx).id("new-group"))
+                    .child(btn(p, "chevrons-down-up", "", Collapse, cx).id("collapse-tree"))
+                    .child(btn(p, "plus", "", NewConnection, cx).id("add-connection")),
+            )
+            .child(list)
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(38.))
+                    .border_t_1()
+                    .border_color(p.line)
+                    .px(px(16.))
+                    .gap(px(8.))
+                    .text_color(p.dim)
+                    .text_size(px(12.))
+                    .child(dot(if profile.online { p.green } else { p.dim }, 8.))
+                    .child(if !profile.online {
+                        "Disconnected".to_string()
+                    } else if profile.kind == "MySQL" {
+                        "MySQL 8.0.36".into()
+                    } else {
+                        profile.kind.clone()
+                    })
+                    .child(gap())
+                    .child(
+                        btn(p, "settings-2", "", Info(self.tab().target.profile), cx)
+                            .id("connection-info"),
+                    ),
+            )
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let size = w.viewport_size();
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        let side = if self.sidebar {
+            self.settings.sidebar.clamp(200., (width - 560.).max(200.))
+        } else {
+            0.
+        };
+        let avail = width - side;
+        let p = Theme::new(self.settings.dark.unwrap_or(matches!(
+            w.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        )));
+        self.theme = p;
+        let tab = self.tab();
+        let sql = tab.table.is_none() && !tab.history;
+        let editor_height = self
+            .editor_height
+            .unwrap_or((height - 142.) * 0.43)
+            .clamp(70., (height - 305.).max(70.));
+        let mut main = col()
+            .flex_1()
+            .h_full()
+            .overflow_hidden()
+            .child(self.toolbar(avail, cx))
+            .child(self.tabs(cx));
+        if tab.history {
+            main = main.child(self.history_view(cx))
+        } else {
+            if sql && !tab.expanded {
+                let editor = tab.editor.clone();
+                if editor.read(cx).size != self.settings.font {
+                    editor.update(cx, |f, cx| {
+                        f.size = self.settings.font;
+                        cx.notify()
+                    })
+                }
+                main = main
+                    .child(self.querybar(avail, cx))
+                    .child(
+                        div()
+                            .h(px(editor_height))
+                            .w_full()
+                            .flex_none()
+                            .child(editor)
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|s, _, w, cx| {
+                                    s.popup(
+                                        w,
+                                        vec![
+                                            ("Run".into(), Run),
+                                            ("Format SQL".into(), Format),
+                                            ("Explain".into(), Explain),
+                                            ("Save Query".into(), Save),
+                                        ],
+                                    );
+                                    cx.notify()
+                                }),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .h(px(1.))
+                            .w_full()
+                            .bg(p.line)
+                            .flex_none()
+                            .justify_center()
+                            .child(
+                                row()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(8.))
+                                    .justify_center()
+                                    .cursor(CursorStyle::ResizeRow)
+                                    .child(div().h(px(3.)).w(px(32.)).rounded_full().bg(p.dim))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                                            if e.click_count >= 2 {
+                                                s.editor_height = None
+                                            } else {
+                                                s.drag = Some(Drag::Split)
+                                            }
+                                            cx.notify()
+                                        }),
+                                    ),
+                            ),
+                    );
+            }
+            main = main.child(self.grid(avail, cx));
+        }
+        let mut view = row()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .track_focus(&self.focus)
+            .bg(p.bg)
+            .text_color(p.ink)
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .whitespace_nowrap()
+            .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if let Some(which) = &s.drag {
+                    let x = f32::from(e.position.x);
+                    match which {
+                        Drag::Rows => s.scroll_rows(e.position.y),
+                        Drag::Sidebar => s.settings.sidebar = x.clamp(200., 480.),
+                        Drag::Split => s.editor_height = Some(f32::from(e.position.y) - 142.),
+                        Drag::Column(k, base, start) => {
+                            s.settings
+                                .widths
+                                .insert(k.clone(), (base + x - start).clamp(65., 700.));
+                        }
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    if matches!(s.drag.take(), Some(Drag::Sidebar | Drag::Column(..))) {
+                        s.persist(cx)
+                    }
+                }),
+            )
+            .when(self.sidebar, |d| d.child(self.sidebar(side, cx)))
+            .child(main);
+        if self.sidebar {
+            view = view.child(
+                div()
+                    .absolute()
+                    .left(px(side - 4.))
+                    .top_0()
+                    .h_full()
+                    .w(px(8.))
+                    .cursor(CursorStyle::ResizeColumn)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                            if e.click_count >= 2 {
+                                s.settings.sidebar = 266.;
+                                s.persist(cx)
+                            } else {
+                                s.drag = Some(Drag::Sidebar)
+                            }
+                            cx.notify()
+                        }),
+                    ),
+            );
+        }
+        if self.dialog.is_some() && self.editing_row().is_none() {
+            view = view.child(self.dialog_view(cx))
+        }
+        if self.menu.is_some() {
+            view = view.child(self.menu_view(width, height, cx))
+        }
+        if !self.notice.is_empty() {
+            view = view.child(
+                row()
+                    .absolute()
+                    .bottom(px(46.))
+                    .left(px((width - 330.) / 2.))
+                    .max_w(px(450.))
+                    .px(px(14.))
+                    .py(px(9.))
+                    .rounded(px(8.))
+                    .bg(rgb(0x202431))
+                    .text_color(rgb(0xffffff))
+                    .shadow_lg()
+                    .child(div().whitespace_normal().child(self.notice.clone())),
+            )
+        }
+        view
+    }
+}
