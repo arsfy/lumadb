@@ -1,6 +1,171 @@
 use super::*;
 
+const GUTTER: f32 = 52.;
+const PADDING: f32 = 17.;
+
+fn fit_column(out: &Output, i: usize, w: &Window) -> f32 {
+    let style = w.text_style();
+    let measure = |text: &str, weight| {
+        let mut font = style.font();
+        font.weight = weight;
+        let run = TextRun {
+            len: text.len(),
+            font,
+            color: style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(
+            w.text_system()
+                .shape_line(text.to_owned().into(), px(13.), &[run], None)
+                .width,
+        )
+    };
+    let column = &out.cols[i];
+    let mut width = (measure(&column.name, FontWeight::SEMIBOLD) + 62.)
+        .max(measure(&column.ty, FontWeight::NORMAL) + 56.);
+    for r in 0..out.rows.len() {
+        if width >= 700. {
+            break;
+        }
+        let value = out.visible(r, i);
+        if value.chars().nth(256).is_some() {
+            return 700.;
+        }
+        for line in value.lines() {
+            width = width.max(measure(line, FontWeight::NORMAL) + 56.);
+        }
+    }
+    width.round().clamp(56., 700.)
+}
+
+pub struct GridFilter {
+    pub field: Option<usize>,
+    pub input: Input,
+    pending: Option<Task<()>>,
+}
 impl Workspace {
+    pub(super) fn open_filter(
+        &mut self,
+        field: Option<usize>,
+        value: Option<String>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let out = &self.tab().data;
+        if out.cols.is_empty() {
+            return;
+        }
+        let input = Field::new(
+            cx,
+            value.as_deref().unwrap_or(&out.page.filter),
+            "Search for a value…",
+            false,
+        );
+        let id = self.tab().id;
+        cx.observe(&input, move |s, input, cx| {
+            if let Some(filter) = s
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == id)
+                .and_then(|t| t.filter.as_mut())
+                && filter.input == input
+            {
+                filter.pending = Some(cx.spawn(async move |view, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(160))
+                        .await;
+                    let _ = view.update(cx, |s, cx| {
+                        if s.tab().id == id {
+                            s.apply_filter(cx);
+                        }
+                    });
+                }));
+            }
+            cx.notify();
+        })
+        .detach();
+        input.update(cx, |f, cx| {
+            f.select_all();
+            f.focus.focus(w, cx);
+        });
+        self.tab_mut().filter = Some(GridFilter {
+            field,
+            input,
+            pending: None,
+        });
+        self.apply_filter(cx)
+    }
+    pub(super) fn apply_filter(&mut self, cx: &mut Cx) {
+        if self.busy.is_some() || self.edit.is_some() {
+            return;
+        }
+        let mut page = self.tab().data.page.clone();
+        let (value, field) = self
+            .tab()
+            .filter
+            .as_ref()
+            .map(|f| (f.input.read(cx).value.clone(), f.field))
+            .unwrap_or_default();
+        if value == page.filter && (value.is_empty() || page.field == field) {
+            return;
+        }
+        page.field = field;
+        page.filter = value;
+        page.index = 0;
+        self.repage(page, cx);
+    }
+    fn row_height(&self) -> f32 {
+        if self.settings.dense { 28. } else { 37.5 }
+    }
+    fn widths_key(&self) -> String {
+        let t = self.tab();
+        let names = t
+            .data
+            .cols
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !t.hidden.contains(i))
+            .map(|(_, c)| c.name.as_str())
+            .collect::<Vec<_>>();
+        format!(
+            "{}:{}:{}:",
+            t.target.key(),
+            t.table.as_deref().unwrap_or("query"),
+            serde_json::to_string(&names).unwrap()
+        )
+    }
+    pub(super) fn reset_widths(&mut self, cx: &mut Cx) {
+        let key = self.widths_key();
+        self.settings.widths.retain(|k, _| !k.starts_with(&key));
+        self.persist(cx);
+    }
+    pub(super) fn reveal_cell(&self, r: usize, i: usize) {
+        let t = self.tab();
+        t.scroll.scroll_to_item(r, ScrollStrategy::Nearest);
+        let width = f32::from(t.horizontal.bounds().size.width);
+        if width <= 0. {
+            return;
+        }
+        let mut left = GUTTER;
+        let x = -f32::from(t.horizontal.offset().x);
+        for (index, _, size) in self.layout_columns(width) {
+            if i == index {
+                let next = if left < x {
+                    left
+                } else if left + size > x + width {
+                    (left + size - width).min(left)
+                } else {
+                    x
+                };
+                t.horizontal.set_offset(point(px(-next), px(0.)));
+                break;
+            }
+            left += size;
+        }
+    }
+
     fn result_bar(&self, width: f32, cx: &Cx) -> Div {
         let t = self.tab();
         let p = self.theme;
@@ -33,29 +198,65 @@ impl Workspace {
         if t.table.is_some() {
             let compact = width < 845.;
             let label = |s: &'static str| if compact { "" } else { s };
-            return bar
-                .child(section("Data", "table-2", !t.structure, Design(false)))
-                .child(section(
-                    "Structure",
-                    "table-properties",
-                    t.structure,
-                    Design(true),
-                ))
-                .child(vline(p))
-                .child(btn(p, "list-filter", label("Filter"), Filter(None), cx))
-                .child(btn(
+            let open = self.menu.as_ref().map(|m| m.kind);
+            let anchors = self.grid_menu_anchors.clone();
+            let tool = |symbol, name, action, active| {
+                btn(
                     p,
-                    "arrow-down-wide-narrow",
-                    label("Sort"),
-                    SortMenu,
+                    symbol,
+                    label(name),
+                    if out.cols.is_empty() { Noop } else { action },
                     cx,
+                )
+                .when(active, |d| d.bg(p.selected))
+            };
+            return self
+                .table_toolbar(width)
+                .child(self.view_switch(width, cx))
+                .child(vline(p))
+                .child(tool(
+                    "list-filter",
+                    "Filter",
+                    ToggleFilter,
+                    t.filter.as_ref().is_some_and(|f| f.field.is_some()),
                 ))
-                .child(btn(p, "columns-3", label("Columns"), Columns, cx))
+                .child(
+                    row()
+                        .flex_none()
+                        .child(
+                            tool(
+                                "arrow-down-wide-narrow",
+                                "Sort",
+                                SortMenu,
+                                out.page.sort.is_some() || open == Some(MenuKind::Sort),
+                            )
+                            .debug_selector(|| "sort-trigger".into()),
+                        )
+                        .child(
+                            tool(
+                                "columns-3",
+                                "Columns",
+                                Columns,
+                                !t.hidden.is_empty() || open == Some(MenuKind::Columns),
+                            )
+                            .debug_selector(|| "columns-trigger".into()),
+                        )
+                        .on_children_prepainted(move |buttons, _, _| {
+                            if let [sort, columns] = buttons.as_slice() {
+                                anchors.set([sort.bottom_left(), columns.bottom_left()]);
+                            }
+                        }),
+                )
+                .child(vline(p))
+                .child(self.transaction(compact, cx))
                 .child(btn(p, "square-terminal", label("View SQL"), ViewSql, cx))
                 .child(gap())
-                .child(self.transaction(compact, cx))
-                .child(btn(p, "scroll-text", "", Log, cx))
-                .child(btn(p, "download", "", Export, cx));
+                .child(
+                    btn(p, "search", "", ToggleSearch, cx)
+                        .when(t.filter.is_some(), |r| r.bg(p.selected)),
+                )
+                .child(btn(p, "download", "", Export, cx))
+                .child(btn(p, "scroll-text", "", Log, cx).when(t.log, |r| r.bg(p.selected)));
         }
         let label = if self.busy.is_some() {
             "Running…".into()
@@ -92,10 +293,18 @@ impl Workspace {
                     .child(label),
             )
             .child(gap())
-            .child(btn(p, "search", "", Filter(None), cx))
-            .child(btn(p, "list-filter", "", Columns, cx))
+            .child(
+                btn(p, "search", "", ToggleSearch, cx)
+                    .when(t.filter.is_some(), |r| r.bg(p.selected)),
+            )
+            .child(
+                btn(p, "list-filter", "", ToggleFilter, cx)
+                    .when(t.filter.as_ref().is_some_and(|f| f.field.is_some()), |r| {
+                        r.bg(p.selected)
+                    }),
+            )
             .child(btn(p, "download", "", Export, cx))
-            .child(btn(p, "scroll-text", "", Log, cx))
+            .child(btn(p, "scroll-text", "", Log, cx).when(t.log, |r| r.bg(p.selected)))
             .child(vline(p))
             .child(btn(
                 p,
@@ -105,25 +314,8 @@ impl Workspace {
                 cx,
             ))
     }
-    pub(super) fn editing_row(&self) -> Option<usize> {
-        let dialog = self.dialog.as_ref()?;
-        if let Form::Row(Some(r)) = dialog.kind
-            && dialog.option
-        {
-            Some(r)
-        } else {
-            None
-        }
-    }
+
     fn footer(&self, cx: &Cx) -> Div {
-        if let Some(r) = self.editing_row() {
-            let p = self.theme;
-            let d = self.dialog.as_ref().unwrap();
-            return row().h(px(38.)).px(px(14.)).flex_none().gap(px(9.)).bg(p.head).border_t_1().border_color(p.line)
-                .child(btn(p,"check","Apply",Submit,cx)).child(btn(p,"x","Cancel",Cancel,cx))
-                .child(vline(p)).child(div().truncate().text_color(if d.error.is_empty(){p.dim}else{rgb(0xef6666)})
-                .child(if d.error.is_empty(){format!("Editing row {}   ·   Tab to move    Enter to save    Esc to cancel",r+1)}else{d.error.clone()}));
-        }
         let p = self.theme;
         let t = self.tab();
         let out = &t.data;
@@ -137,34 +329,110 @@ impl Workspace {
         };
         let first = page.index * size;
         let last = first + out.rows.len();
-        let left = page.index > 0;
-        let right = page.index + 1 < count;
-        let enabled = out.table.is_some();
-        let edit = t.selected.filter(|_| enabled);
-        let button = |name: &str, action| btn(p, name, "", action, cx).px(px(6.));
-        row()
+        let left = page.index > 0 && self.busy.is_none();
+        let right = page.index + 1 < count && self.busy.is_none();
+        let button = |name: &str, action| btn(p, name, "", action, cx).px(px(5.));
+        let mut footer = row()
             .h(px(38.))
             .flex_none()
-            .px(px(11.))
-            .bg(p.head)
+            .px(px(12.))
+            .gap(px(2.))
+            .bg(if p.dark { rgb(0x242832) } else { rgb(0xf9fafb) })
             .text_color(p.dim)
             .text_size(px(12.))
             .border_t_1()
-            .border_color(p.line)
-            .child(button("plus", if enabled { Edit(None, 0) } else { Noop }))
+            .border_color(p.line);
+        if !t.messages && !out.cols.is_empty() {
+            let dirty = self.edit.as_ref().map_or(0, |d| d.changes(cx));
+            let add = out.editable.as_ref().is_some_and(|s| s.insert)
+                && self.busy.is_none()
+                && self.edit.as_ref().is_none_or(|d| d.row.is_some());
+            for (i, (symbol, enabled, action, fg, bg)) in [
+                ("plus", add, Edit(None, 0), p.blue, rgba(0)),
+                ("check", dirty != 0, Submit, rgb(0xffffff), rgb(0x168857)),
+                (
+                    "x",
+                    self.edit.is_some(),
+                    Cancel,
+                    if p.dark { rgb(0xff9795) } else { rgb(0xd54041) },
+                    rgba(0xed545428),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let b = row()
+                    .id(("row-action", i))
+                    .w(px(25.))
+                    .h(px(24.))
+                    .justify_center()
+                    .rounded(px(5.))
+                    .flex_none()
+                    .child(icon(symbol, 16., if enabled { fg } else { p.dim }));
+                footer = footer.child(if enabled {
+                    hit(
+                        b.bg(bg)
+                            .hover(move |s| s.bg(if i == 1 { rgb(0x129f64) } else { p.hover })),
+                        action,
+                        cx,
+                    )
+                } else {
+                    b.opacity(0.4)
+                });
+            }
+            footer = footer.child(vline(p));
+        }
+        footer = footer
             .child(button(
-                "check",
-                edit.map_or(Noop, |(r, c)| Edit(Some(r), c)),
+                "refresh-cw",
+                if self.busy.is_some() { Noop } else { Refresh },
             ))
-            .child(button("x", edit.map_or(Noop, |(r, _)| Delete(r))))
-            .child(vline(p))
-            .child(button("refresh-cw", Refresh))
-            .child(vline(p))
-            .child(if total > 0 {
-                format!("{} – {}  /  {} rows", first + 1, last, total)
-            } else {
-                "0 rows".into()
-            })
+            .child(vline(p));
+        if let Some(d) = &self.edit {
+            let changes = d.changes(cx);
+            let mut label = d.row.map_or("New row".to_string(), |r| {
+                format!("Editing row {}", first + r + 1)
+            });
+            if changes > 0 {
+                label += &format!(" · {changes} change{}", if changes == 1 { "" } else { "s" });
+            }
+            let linked = out.editable.as_ref().is_some_and(|s| {
+                s.fields
+                    .iter()
+                    .zip(&d.fields)
+                    .any(|(f, c)| f.linked && c.dirty(cx))
+            });
+            footer = footer.child(
+                row()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .text_color(p.blue)
+                    .child(icon("pencil", 12., p.blue))
+                    .child(div().truncate().child(label))
+                    .when(linked && d.row.is_some(), |r| {
+                        r.child(
+                            div()
+                                .truncate()
+                                .text_color(p.dim)
+                                .child("· Changes all orders for this customer"),
+                        )
+                    }),
+            );
+        } else if let Some((r, _)) = t.selected.filter(|_| !t.messages) {
+            footer = footer.child(
+                div()
+                    .truncate()
+                    .text_color(p.blue)
+                    .child(format!("Row {}  /  {total}", first + r + 1)),
+            );
+        } else {
+            footer = footer.child(div().truncate().child(format!(
+                "{} – {last}  /  {total} row{}",
+                if out.rows.is_empty() { 0 } else { first + 1 },
+                if total == 1 { "" } else { "s" }
+            )));
+        }
+        footer
             .child(gap())
             .when(!out.source.is_empty(), |d| {
                 d.child(
@@ -200,7 +468,7 @@ impl Workspace {
         let bounds = tab.scroll.0.borrow().base_handle.bounds();
         let fraction = ((y - bounds.top() - px(8.)) / (bounds.size.height - px(16.)).max(px(1.)))
             .clamp(0., 1.);
-        let row_height = if self.settings.dense { 28. } else { 37.5 };
+        let row_height = self.row_height();
         let visible = f32::from(bounds.size.height) / row_height;
         let index = (fraction * (tab.data.rows.len() as f32 - visible).max(0.)).round() as usize;
         tab.scroll.scroll_to_item_strict(index, ScrollStrategy::Top);
@@ -208,18 +476,14 @@ impl Workspace {
     fn layout_columns(&self, width: f32) -> Vec<(usize, String, f32)> {
         let t = self.tab();
         let out = &t.data;
+        let prefix = self.widths_key();
         let mut cols: Vec<_> = out
             .cols
             .iter()
             .enumerate()
             .filter(|(i, _)| !t.hidden.contains(i))
             .map(|(i, c)| {
-                let key = format!(
-                    "{}:{}:{}:{i}",
-                    t.target.key(),
-                    t.table.as_deref().unwrap_or("query"),
-                    c.name
-                );
+                let key = format!("{prefix}{i}");
                 let base = match c.name.as_str() {
                     "id" => 106.,
                     "customer_name" => 172.,
@@ -243,7 +507,13 @@ impl Workspace {
                 (i, key, size)
             })
             .collect();
-        let extra = (width - 52. - cols.iter().map(|c| c.2).sum::<f32>()).max(0.)
+        if cols
+            .iter()
+            .all(|(_, k, _)| self.settings.widths.contains_key(k))
+        {
+            return cols;
+        }
+        let extra = (width - GUTTER - cols.iter().map(|c| c.2).sum::<f32>()).max(0.)
             / cols.len().max(1) as f32;
         for (_, _, size) in &mut cols {
             *size += extra
@@ -255,14 +525,21 @@ impl Workspace {
         let tab = self.tab();
         let out = &tab.data;
         let columns = self.layout_columns(width);
-        let total = 52. + columns.iter().map(|c| c.2).sum::<f32>();
+        let total = GUTTER + columns.iter().map(|c| c.2).sum::<f32>();
         let mut header = row()
             .h(px(46.))
             .flex_none()
             .bg(p.head)
             .border_b_1()
             .border_color(p.grid)
-            .child(div().w(px(52.)).h_full().border_r_1().border_color(p.grid));
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(GUTTER))
+                    .h_full()
+                    .border_r_1()
+                    .border_color(p.grid),
+            );
         for &(i, ref key, cell_width) in &columns {
             let c = &out.cols[i];
             let mut name = row()
@@ -287,7 +564,10 @@ impl Workspace {
                 .h_full()
                 .w(px(cell_width))
                 .flex_none()
-                .px(px(17.))
+                .px(px(PADDING))
+                .overflow_hidden()
+                .id(("grid-header", i))
+                .debug_selector(|| format!("header-{i}"))
                 .border_r_1()
                 .border_color(p.grid)
                 .hover(move |s| s.bg(p.hover))
@@ -311,21 +591,17 @@ impl Workspace {
                         .cursor(CursorStyle::ResizeColumn)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                                 cx.stop_propagation();
+                                if !s.finish_edit(true, w, cx) {
+                                    return;
+                                }
+                                for (_, key, size) in s.layout_columns(width) {
+                                    s.settings.widths.insert(key, size);
+                                }
                                 if e.click_count > 1 {
-                                    let data = &s.tab().data;
-                                    let len = data
-                                        .rows
-                                        .iter()
-                                        .map(|r| r[i].as_deref().unwrap_or("NULL").chars().count())
-                                        .max()
-                                        .unwrap_or(0);
-                                    s.settings.widths.insert(
-                                        k.clone(),
-                                        (len.max(data.cols[i].name.len()) as f32 * 8. + 42.)
-                                            .clamp(80., 650.),
-                                    );
+                                    let size = fit_column(&s.tab().data, i, w);
+                                    s.settings.widths.insert(k.clone(), size);
                                     s.persist(cx);
                                 } else {
                                     s.drag = Some(Drag::Column(
@@ -341,18 +617,23 @@ impl Workspace {
             header = header.child(context(
                 hit(cell, Sort(i), cx),
                 vec![
-                    ("Sort".into(), Sort(i)),
+                    ("Sort Ascending".into(), SortBy(Some((i, false)))),
+                    ("Sort Descending".into(), SortBy(Some((i, true)))),
+                    ("Clear Sort".into(), SortBy(None)),
                     ("Filter…".into(), Filter(Some(i))),
                     ("Copy Column Name".into(), Copy(c.name.clone())),
                     ("Hide Column".into(), Hide(i)),
-                    ("Reset Columns".into(), ResetColumns),
+                    ("Show All Columns".into(), ResetColumns),
+                    ("Reset Column Widths".into(), ResetWidths),
                 ],
                 cx,
             ));
         }
+        let row_count =
+            out.rows.len() + usize::from(self.edit.as_ref().is_some_and(|d| d.row.is_none()));
         let grid = uniform_list(
             ("rows", tab.id),
-            out.rows.len(),
+            row_count,
             cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                 range.map(|r| s.record(r, &columns, cx)).collect()
             }),
@@ -362,8 +643,8 @@ impl Workspace {
         .w_full()
         .min_h_0();
         let scroll = tab.scroll.clone();
-        let count = out.rows.len() as f32;
-        let rh = if self.settings.dense { 28. } else { 37.5 };
+        let count = row_count as f32;
+        let rh = self.row_height();
         let rail = div()
             .absolute()
             .top(px(46.))
@@ -414,203 +695,541 @@ impl Workspace {
                     .size_full()
                     .id(("data", tab.id))
                     .overflow_x_scroll()
-                    .child(col().w(px(total)).h_full().child(header).child(grid)),
+                    .track_scroll(&tab.horizontal)
+                    .child(
+                        col()
+                            .flex_none()
+                            .w(px(total))
+                            .h_full()
+                            .child(header)
+                            .child(grid)
+                            .when(row_count == 0, |r| {
+                                r.child(
+                                    row()
+                                        .absolute()
+                                        .top(px(70.))
+                                        .w_full()
+                                        .justify_center()
+                                        .text_color(p.dim)
+                                        .child(if out.page.filter.is_empty() {
+                                            "No data"
+                                        } else {
+                                            "No matching rows"
+                                        }),
+                                )
+                            }),
+                    ),
             )
             .child(rail)
     }
-    fn record(&self, r: usize, cols: &[(usize, String, f32)], cx: &Cx) -> Div {
+
+    fn record(&self, index: usize, cols: &[(usize, String, f32)], cx: &Cx) -> AnyElement {
         let p = self.theme;
         let tab = self.tab();
         let out = &tab.data;
-        let mut d = row()
-            .h(px(if self.settings.dense { 28. } else { 37.5 }))
+        let adding = self.edit.as_ref().is_some_and(|d| d.row.is_none());
+        let row_index = index.checked_sub(usize::from(adding));
+        let editing = self.edit.as_ref().filter(|d| d.row == row_index);
+        let number = row_index.map(|r| out.page.index * out.page.size + r + 1);
+        let selected = tab
+            .selected
+            .filter(|(r, _)| Some(*r) == row_index && self.edit.is_none());
+        let current = editing.is_some() || selected.is_some();
+        let color = move |dark, light| rgb(if p.dark { dark } else { light });
+        let accent = color(0x59a9ff, 0x1177fa);
+        let row_fill = color(0x233d60, 0xe4f0ff);
+        let border = if editing.is_some() {
+            color(0x375a80, 0xb5d5ff)
+        } else {
+            p.grid
+        };
+        let mut line = row()
+            .id(("grid-row", index))
+            .debug_selector(|| format!("row-{index}"))
+            .h(px(self.row_height()))
+            .w_full()
+            .relative()
             .border_b_1()
-            .border_color(p.grid)
-            .bg(if r % 2 == 1 { p.alt } else { p.bg })
-            .hover(move |s| s.bg(p.hover))
-            .child(hit(
-                row()
-                    .h_full()
-                    .w(px(52.))
-                    .flex_none()
-                    .justify_center()
-                    .text_size(px(12.))
-                    .text_color(p.dim)
-                    .bg(p.alt)
-                    .border_r_1()
-                    .border_color(p.grid)
-                    .child((out.page.index * out.page.size + r + 1).to_string()),
-                Edit(Some(r), 0),
+            .border_color(border)
+            .bg(if editing.is_some() {
+                row_fill
+            } else if current {
+                color(0x253449, 0xeff6ff)
+            } else if index % 2 == 1 {
+                p.alt
+            } else {
+                p.bg
+            })
+            .when(!current, |r| {
+                r.hover(move |s| s.bg(color(0x29354a, 0xeef6ff)))
+            });
+        let mut gutter = row()
+            .relative()
+            .flex_none()
+            .w(px(GUTTER))
+            .h_full()
+            .gap(px(3.))
+            .justify_center()
+            .text_size(px(if editing.is_some() { 11. } else { 12. }))
+            .text_color(if current {
+                accent
+            } else {
+                color(0x9ca5b8, 0x9096a1)
+            })
+            .bg(if current {
+                row_fill
+            } else {
+                color(0x222630, 0xf7f8fa)
+            })
+            .border_r_1()
+            .border_color(border)
+            .when(current, |r| {
+                r.child(div().absolute().left_0().h_full().w(px(3.)).bg(accent))
+            })
+            .when(editing.is_some(), |r| {
+                r.child(icon(
+                    if number.is_none() { "plus" } else { "pencil" },
+                    12.,
+                    accent,
+                ))
+            })
+            .when_some(number, |r, n| r.child(n.to_string()));
+        if let Some(r) = row_index
+            && editing.is_none()
+        {
+            let first = cols[0].0;
+            gutter = hit(
+                gutter,
+                if out.editable.is_some() {
+                    Edit(Some(r), first)
+                } else {
+                    PickCell(r, first)
+                },
                 cx,
-            ));
+            );
+            gutter = gutter.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, _, w, cx| s.cell_menu(r, first, w, cx)),
+            );
+        }
+        line = line.child(gutter);
         for &(i, _, width) in cols {
-            if self.editing_row() == Some(r) {
-                let f = &self.dialog.as_ref().unwrap().fields[i].1;
-                let dirty = f.read(cx).value != out.rows[r][i].as_deref().unwrap_or("NULL");
-                d = d.child(
-                    row()
-                        .flex_none()
-                        .h_full()
-                        .w(px(width))
-                        .px(px(8.))
-                        .bg(p.input)
-                        .border_1()
-                        .border_color(if dirty { rgb(0xf2a644) } else { p.blue })
-                        .child(f.clone()),
-                );
-                continue;
-            }
-            let val = out.visible(r, i);
-            let cell = row()
-                .px(px(17.))
-                .h_full()
-                .w(px(width))
+            let active = editing.is_some_and(|d| d.active == i);
+            let invalid = editing.is_some_and(|d| d.error.as_ref().is_some_and(|e| e.column == i));
+            let picked = selected.is_some_and(|(_, c)| c == i);
+            let field = editing.map(|d| &d.fields[i]);
+            let changed = field.is_some_and(|f| f.dirty(cx));
+            let writable = field.is_some_and(|f| f.writable);
+            // The editor and focus ring are painted inside the same cell. Never change
+            // its padding, flex basis or grid lines as focus moves.
+            let mut cell = row()
+                .relative()
                 .flex_none()
-                .border_r_1()
-                .border_color(p.grid)
+                .w(px(width))
+                .h_full()
+                .px(px(PADDING))
                 .overflow_hidden()
-                .when(tab.selected == Some((r, i)), |d| {
-                    d.bg(p.selected).border_1().border_color(p.blue)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                        if s.editing_row().is_some() {
-                            s.action(Submit, w, cx);
-                            return;
-                        }
-                        s.focus.focus(w, cx);
-                        s.tab_mut().selected = Some((r, i));
-                        if e.click_count >= 2 {
-                            s.action(Inline(r, i), w, cx)
-                        }
-                        cx.notify()
-                    }),
-                );
-            let badge = if out.cols[i].name == "status" {
-                match val.as_str() {
-                    "paid" => Some((0x78ebc0, 0x138556, 0x193f38, 0xe2f7ed)),
-                    "pending" => Some((0xffc068, 0xb16a02, 0x45382a, 0xfff2da)),
-                    "refunded" => Some((0xcf9fff, 0x9042cc, 0x3a3150, 0xf3e8ff)),
-                    _ => None,
+                .border_r_1()
+                .border_color(border)
+                .when(picked, |r| r.bg(color(0x243f62, 0xe2efff)))
+                .when(active, |r| r.bg(color(0x192c43, 0xffffff)))
+                .when(editing.is_some() && !writable, |r| {
+                    r.text_color(color(0xa8c4e3, 0x557394))
+                });
+            if let Some(f) = field
+                && active
+            {
+                let meta = &out.editable.as_ref().unwrap().fields[i];
+                let options =
+                    matches!(meta.name.as_str(), "status" | "payment_method") || meta.linked;
+                let can_null = meta.nullable && !meta.linked;
+                cell = cell
+                    .pr(px(
+                        (if options { 20. } else { 0. }) + (if can_null { 22. } else { 5. })
+                    ))
+                    .child(gap().h_full().child(f.input.clone()));
+                if can_null {
+                    cell = cell.child(hit(
+                        row()
+                            .absolute()
+                            .right(px(if options { 21. } else { 4. }))
+                            .size(px(19.))
+                            .rounded(px(4.))
+                            .justify_center()
+                            .hover(move |r| r.bg(p.hover))
+                            .child(icon(
+                                if f.value(cx).is_none() {
+                                    "undo-2"
+                                } else {
+                                    "circle-slash"
+                                },
+                                13.,
+                                p.dim,
+                            )),
+                        CellValue(None),
+                        cx,
+                    ));
+                }
+                if options {
+                    cell = cell.child(hit(
+                        row()
+                            .absolute()
+                            .right(px(3.))
+                            .h_full()
+                            .w(px(18.))
+                            .justify_center()
+                            .child(icon("chevron-down", 13., accent)),
+                        CellChoices,
+                        cx,
+                    ));
                 }
             } else {
-                None
-            };
-            let cell = if let Some((a, b, c, e)) = badge {
-                let color = rgb(if p.dark { a } else { b });
-                cell.child(
-                    row()
-                        .gap(px(5.))
-                        .px(px(8.))
-                        .h(px(21.))
-                        .rounded_full()
-                        .text_size(px(11.8))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color)
-                        .bg(rgb(if p.dark { c } else { e }))
-                        .child(dot(color, 6.))
-                        .child(val.clone()),
-                )
-            } else {
-                cell.child(
+                let (text, null) = if let Some(f) = field
+                    && (changed || row_index.is_none())
+                {
+                    match f.value(cx) {
+                        Some(s) => (s.to_owned(), false),
+                        None => (f.input.read(cx).hint.clone(), true),
+                    }
+                } else {
+                    let r = row_index.unwrap();
+                    (out.visible(r, i), out.rows[r][i].is_none())
+                };
+                let badge = if out.cols[i].name == "status" {
+                    match text.as_str() {
+                        "paid" => Some((0x75e7b6, 0x138556, 0x1b4038, 0xe2f7ed, 0x18ad70)),
+                        "pending" => Some((0xffbf64, 0xb16a02, 0x433527, 0xfff2da, 0xf29c1c)),
+                        "refunded" => Some((0xc9a3ff, 0x8350c4, 0x39304f, 0xf0eaff, 0x9a67e8)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                cell = if let Some((a, b, c, d, e)) = badge {
+                    cell.child(
+                        row()
+                            .gap(px(5.))
+                            .px(px(8.))
+                            .h(px(21.))
+                            .rounded_full()
+                            .text_size(px(11.8))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(a, b))
+                            .bg(color(c, d))
+                            .child(dot(color(a, e), 6.))
+                            .child(text),
+                    )
+                } else {
+                    cell.child(
+                        div()
+                            .truncate()
+                            .when(null, |s| s.italic().text_color(p.dim))
+                            .child(text),
+                    )
+                };
+                if writable {
+                    cell = cell.cursor_text().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.focus_cell(i, w, cx)
+                        }),
+                    );
+                } else if let Some(r) = row_index
+                    && editing.is_none()
+                {
+                    cell = cell
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
+                                s.action(
+                                    if e.click_count >= 2 {
+                                        Inline(r, i)
+                                    } else {
+                                        PickCell(r, i)
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |s, _, w, cx| s.cell_menu(r, i, w, cx)),
+                        );
+                }
+            }
+            if picked || active || invalid {
+                cell = cell.child(
                     div()
-                        .truncate()
-                        .when(out.rows[r][i].is_none(), |d| d.italic().text_color(p.dim))
-                        .child(val.clone()),
-                )
-            };
-            d = d.child(context(
-                cell,
-                vec![
-                    ("Copy".into(), Copy(val)),
-                    ("Edit Row…".into(), Edit(Some(r), i)),
-                    ("Filter…".into(), Filter(Some(i))),
-                    ("Sort".into(), Sort(i)),
-                    ("Delete Row…".into(), Delete(r)),
-                ],
-                cx,
-            ));
+                        .absolute()
+                        .inset_0()
+                        .border(px(if picked { 1.5 } else { 2. }))
+                        .border_color(if invalid { rgb(0xed655d) } else { accent }),
+                );
+            }
+            if changed {
+                cell = cell.child(
+                    div()
+                        .absolute()
+                        .right(px(2.))
+                        .top(px(2.))
+                        .size(px(6.))
+                        .rounded(px(1.))
+                        .bg(rgb(0xec9d2a)),
+                );
+            }
+            line = line.child(
+                cell.id(("cell", i))
+                    .debug_selector(|| format!("cell-{index}-{i}"))
+                    .when(writable && !active, |r| r.hover(move |s| s.bg(p.input))),
+            );
         }
-        d
+        line.into_any_element()
+    }
+    fn cell_menu(&mut self, r: usize, i: usize, w: &mut Window, cx: &mut Cx) {
+        cx.stop_propagation();
+        if self.edit.is_some() {
+            return;
+        }
+        self.action(PickCell(r, i), w, cx);
+        let out = &self.tab().data;
+        let v = out.visible(r, i);
+        let mut entries = vec![
+            ("Copy".into(), Copy(v.clone())),
+            ("Copy Column Name".into(), Copy(out.cols[i].name.clone())),
+        ];
+        if let Some(plan) = &out.editable {
+            entries.push(("Edit Row".into(), Inline(r, i)));
+            if plan.insert {
+                entries.push(("Add Row".into(), Edit(None, 0)));
+            }
+            entries.push(("Delete Row…".into(), Delete(r)));
+        }
+        entries.extend([
+            ("Filter by Value".into(), FilterValue(i, v)),
+            ("Sort Ascending".into(), SortBy(Some((i, false)))),
+            ("Sort Descending".into(), SortBy(Some((i, true)))),
+            ("Clear Sort".into(), SortBy(None)),
+            ("Hide Column".into(), Hide(i)),
+            ("Show All Columns".into(), ResetColumns),
+            ("Reset Column Widths".into(), ResetWidths),
+            ("Export Results…".into(), Export),
+            ("Refresh".into(), Refresh),
+        ]);
+        self.popup(w, entries);
+        cx.notify();
     }
     pub(super) fn grid(&self, width: f32, cx: &Cx) -> Div {
         let tab = self.tab();
         let out = &tab.data;
         let p = self.theme;
-        let mut root = col().flex_1().bg(p.bg).child(self.result_bar(width, cx));
         if tab.structure {
-            return root.child(self.structure(cx));
+            return self.structure(width, cx);
         }
-        if !out.page.filter.is_empty() {
+        let mut root = col().flex_1().bg(p.bg).child(self.result_bar(width, cx));
+        if let Some(f) = &tab.filter
+            && !tab.messages
+        {
+            let label = f
+                .field
+                .and_then(|i| out.cols.get(i))
+                .map_or("All columns", |c| c.name.as_str());
             root = root.child(
                 row()
-                    .px(px(12.))
-                    .bg(p.selected)
-                    .child(format!("Filter   {}", out.page.filter))
+                    .h(px(46.))
+                    .flex_none()
+                    .px(px(16.))
+                    .gap(px(8.))
+                    .border_b_1()
+                    .border_color(p.grid)
+                    .child(icon("search", 14., p.dim))
+                    .child(
+                        btn(p, "", label, FilterMenu, cx)
+                            .max_w(px(165.))
+                            .overflow_hidden()
+                            .bg(p.input)
+                            .border_1()
+                            .border_color(p.line)
+                            .child(icon("chevron-down", 13., p.dim)),
+                    )
+                    .child(gap().h(px(28.)).child(f.input.clone()))
                     .child(btn(p, "x", "", ClearFilter, cx)),
-            )
+            );
         }
-        if tab.messages || out.cols.is_empty() {
-            let message = if !tab.error.is_empty() {
-                tab.error.clone()
-            } else if out.info.is_empty() {
-                "Run a query to see the results.".into()
+        if tab.error.is_empty() && out.executed.is_empty() {
+            root = root.child(
+                col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .text_color(p.dim)
+                    .child(icon("square-terminal", 26., p.dim))
+                    .child("Run a query to see results here"),
+            );
+        } else if tab.messages || out.cols.is_empty() {
+            let (message, sql, color) = if !tab.error.is_empty() {
+                (tab.error.clone(), tab.error_sql.as_str(), rgb(0xe75463))
             } else {
-                out.info.clone()
+                (
+                    format!("Query completed. {} in {:.1} ms", out.info, out.elapsed),
+                    out.executed.as_str(),
+                    p.green,
+                )
             };
             root = root.child(
-                div()
+                col()
                     .flex_1()
-                    .min_h_0()
-                    .p(px(22.))
+                    .id("result-messages")
+                    .overflow_y_scroll()
+                    .px(px(20.))
+                    .py(px(16.))
+                    .gap(px(12.))
                     .whitespace_normal()
-                    .text_color(if tab.error.is_empty() {
-                        p.dim
-                    } else {
-                        rgb(0xe75463)
-                    })
-                    .child(message),
+                    .child(div().flex_none().text_color(color).child(message))
+                    .child(ui::sql_code(p, sql, 12.)),
             );
         } else {
             root = root.child(self.records(width, cx))
         }
-        if tab.log {
-            let mut log = col()
-                .flex_none()
-                .h(px(117.))
-                .bg(p.bar)
-                .border_t_1()
-                .border_color(p.line)
-                .px(px(14.));
-            let mut list = col().flex_1().id("log").overflow_y_scroll();
-            if let Some(session) = self.session() {
-                for entry in session.history.iter().take(16) {
-                    list = list.child(hit(
+        if let Some(error) = self.edit.as_ref().and_then(|e| e.error.as_ref()) {
+            let c = if p.dark { rgb(0xffafab) } else { rgb(0xc92f3c) };
+            root = root.child(
+                row()
+                    .flex_none()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .text_color(c)
+                    .bg(if p.dark { rgb(0x412a31) } else { rgb(0xffeded) })
+                    .child(icon("circle-exclamation-point", 14., c))
+                    .debug_selector(|| "cell-error".into())
+                    .child(
                         div()
+                            .flex_1()
                             .whitespace_normal()
-                            .py(px(5.))
-                            .text_color(p.dim)
-                            .font_family("Menlo")
-                            .text_size(px(12.))
-                            .child(entry.sql.clone()),
-                        Copy(entry.sql.clone()),
-                        cx,
-                    ));
-                }
-            }
-            log = log
-                .child(
-                    row()
-                        .child("Executed SQL")
-                        .child(gap())
-                        .child(btn(p, "rotate-ccw-clock", "", History, cx))
-                        .child(btn(p, "x", "", Log, cx)),
-                )
-                .child(list);
-            root = root.child(log);
+                            .child(error.message.clone()),
+                    ),
+            );
+        }
+        if tab.log {
+            root = root.child(self.sql_log(cx));
         }
         root.child(self.footer(cx))
+    }
+    fn sql_log(&self, cx: &Cx) -> Div {
+        let p = self.theme;
+        let expanded = self.tab().log_expanded;
+        let history = self
+            .session()
+            .map(|s| s.history.as_slice())
+            .unwrap_or_default();
+        let mut header = row()
+            .flex_none()
+            .h(px(32.))
+            .gap(px(8.))
+            .child(icon("scroll-text", 15., p.blue))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(if expanded {
+                "SQL Log"
+            } else {
+                "Executed SQL"
+            }));
+        let mut list = col()
+            .flex_1()
+            .id(if expanded {
+                "log-history"
+            } else {
+                "log-latest"
+            })
+            .overflow_y_scroll();
+        if history.is_empty() {
+            list = list.child("No SQL recorded for this database yet.");
+        }
+        for entry in history
+            .iter()
+            .take(if expanded { history.len() } else { 1 })
+        {
+            let meta = row()
+                .gap(px(6.))
+                .min_w_0()
+                .text_size(px(11.5))
+                .text_color(p.dim)
+                .child(if entry.error {
+                    icon("circle-exclamation-point", 13., rgb(0xeb5963))
+                } else {
+                    icon("circle-check", 13., p.green)
+                })
+                .child(div().truncate().child(if entry.error {
+                    "Failed".to_owned()
+                } else {
+                    entry.info.clone()
+                }));
+            let copy = btn(p, "copy", "", Copy(entry.sql.clone()), cx);
+            if expanded {
+                list = list.child(
+                    row()
+                        .flex_none()
+                        .h(px(34.))
+                        .gap(px(8.))
+                        .border_t_1()
+                        .border_color(p.line)
+                        .child(meta)
+                        .child(copy),
+                );
+            } else {
+                header = header.child(meta).child(gap()).child(copy);
+            }
+            list = list.child(
+                ui::sql_code(p, &entry.sql, 12.)
+                    .whitespace_normal()
+                    .pb(px(4.)),
+            );
+            if entry.error {
+                list = list.child(
+                    div()
+                        .flex_none()
+                        .whitespace_normal()
+                        .text_color(rgb(0xeb5963))
+                        .child(entry.info.clone()),
+                );
+            }
+        }
+        if expanded || history.is_empty() {
+            header = header.child(gap());
+        }
+        col()
+            .flex_none()
+            .h(px(if expanded { 260. } else { 126. }))
+            .max_h(relative(if expanded { 0.55 } else { 0.36 }))
+            .debug_selector(|| "sql-log".into())
+            .text_size(px(12.))
+            .bg(p.bar)
+            .border_t_1()
+            .border_color(p.line)
+            .pl(px(16.))
+            .pr(px(10.))
+            .pt(px(3.))
+            .pb(px(6.))
+            .child(
+                header.child(
+                    row()
+                        .child(btn(
+                            p,
+                            if expanded {
+                                "chevron-down"
+                            } else {
+                                "chevron-up"
+                            },
+                            "",
+                            ExpandLog,
+                            cx,
+                        ))
+                        .child(btn(p, "x", "", Log, cx)),
+                ),
+            )
+            .child(list)
     }
     pub(super) fn history_view(&self, cx: &Cx) -> Div {
         let p = self.theme;
@@ -668,151 +1287,5 @@ impl Workspace {
                     .child(field_box(p, &self.history_search)),
             )
             .child(list)
-    }
-    fn structure(&self, cx: &Cx) -> Div {
-        let p = self.theme;
-        let name = self.tab().table.as_deref().unwrap_or_default();
-        let session = self.session();
-        let ddl = session
-            .and_then(|s| s.schema.ddl.get(name))
-            .cloned()
-            .unwrap_or_default();
-        let editable = session.is_some_and(|s| s.schema.tables.iter().any(|t| t == name));
-        let mut list = col().flex_1().id("structure").overflow_y_scroll();
-        if editable {
-            list=list.child(row().h(px(42.)).px(px(10.)).flex_none().gap(px(4.))
-                .child(btn(p,"plus","Add Column",Alter(Change::Add),cx))
-                .child(btn(p,"key-round","New Index",Alter(Change::Index),cx))
-                .child(btn(p,"zap","New Trigger",Open("Create Trigger".into(),format!("CREATE TRIGGER {} AFTER INSERT ON {}\nBEGIN\n    SELECT NEW.rowid;\nEND;",ident(&format!("trg_{name}")),ident(name))),cx))
-                .child(gap()).child(btn(p,"file-down","Dump SQL",Dump(self.tab().target.clone(),Some(name.into())),cx)));
-        }
-        let line = |items: Vec<String>| {
-            row()
-                .h(px(38.))
-                .flex_none()
-                .px(px(20.))
-                .border_b_1()
-                .border_color(p.grid)
-                .children(
-                    items
-                        .into_iter()
-                        .map(|text| div().flex_1().truncate().child(text)),
-                )
-        };
-        list = list.child(
-            line(
-                ["Name", "Type", "Not Null", "Key", "Default"]
-                    .map(String::from)
-                    .to_vec(),
-            )
-            .bg(p.head)
-            .font_weight(FontWeight::SEMIBOLD),
-        );
-        if let Some(db) = session.and_then(|s| s.db.as_ref()) {
-            for (heading, sql) in [
-                (
-                    "Columns",
-                    "SELECT name,type,CASE WHEN \"notnull\" OR pk THEN '✓' ELSE '' END,CASE WHEN pk THEN 'PK '||pk ELSE '' END,coalesce(dflt_value,'') FROM pragma_table_info(?)",
-                ),
-                (
-                    "Indexes",
-                    "SELECT name,origin,CASE WHEN \"unique\" THEN 'UNIQUE' ELSE '' END FROM pragma_index_list(?)",
-                ),
-                (
-                    "Foreign Keys",
-                    "SELECT \"from\",\"table\",\"to\",on_update,on_delete FROM pragma_foreign_key_list(?)",
-                ),
-                (
-                    "Triggers",
-                    "SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND tbl_name=?",
-                ),
-            ] {
-                if heading != "Columns" {
-                    list = list.child(
-                        row()
-                            .h(px(36.))
-                            .px(px(20.))
-                            .flex_none()
-                            .bg(p.bar)
-                            .child(heading),
-                    )
-                }
-                if let Ok(mut stmt) = db.prepare(sql) {
-                    let n = stmt.column_count();
-                    if let Ok(rows) = stmt.query_map([name], |r| {
-                        (0..n)
-                            .map(|i| r.get::<_, String>(i))
-                            .collect::<rusqlite::Result<Vec<String>>>()
-                    }) {
-                        for values in rows.flatten() {
-                            let item = values[0].clone();
-                            let mut d = line(values);
-                            if editable && heading == "Columns" {
-                                d = d
-                                    .child(btn(
-                                        p,
-                                        "pencil",
-                                        "",
-                                        Alter(Change::Rename(item.clone())),
-                                        cx,
-                                    ))
-                                    .child(btn(
-                                        p,
-                                        "trash",
-                                        "",
-                                        Confirm(
-                                            "Drop Column".into(),
-                                            format!(
-                                                "ALTER TABLE {} DROP COLUMN {};",
-                                                ident(name),
-                                                ident(&item)
-                                            ),
-                                        ),
-                                        cx,
-                                    ));
-                            } else if matches!(heading, "Indexes" | "Triggers")
-                                && !item.starts_with("sqlite_")
-                            {
-                                let kind = if heading == "Indexes" {
-                                    "INDEX"
-                                } else {
-                                    "TRIGGER"
-                                };
-                                d = d.child(btn(
-                                    p,
-                                    "trash",
-                                    "",
-                                    Confirm(
-                                        format!("Drop {kind}"),
-                                        format!("DROP {kind} {};", ident(&item)),
-                                    ),
-                                    cx,
-                                ));
-                            }
-                            list = list.child(d)
-                        }
-                    }
-                }
-            }
-        }
-        list = list
-            .child(
-                row()
-                    .px(px(12.))
-                    .h(px(42.))
-                    .bg(p.bar)
-                    .flex_none()
-                    .child("SQL Preview")
-                    .child(gap())
-                    .child(btn(p, "copy", "Copy SQL", Copy(ddl.clone()), cx)),
-            )
-            .child(
-                div()
-                    .p(px(18.))
-                    .font_family("Menlo")
-                    .whitespace_normal()
-                    .child(ddl),
-            );
-        col().flex_1().child(list)
     }
 }

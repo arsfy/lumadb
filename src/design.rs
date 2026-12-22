@@ -1,0 +1,1319 @@
+use super::*;
+use crate::schema::Prop::Columns;
+use crate::schema::{Prop::*, *};
+use anyhow::{Context as _, Result, ensure};
+
+const SECTIONS: [(&str, &str, &str); 6] = [
+    ("Columns", "Column", "columns-3"),
+    ("Indexes", "Index", "layers"),
+    ("Foreign Keys", "Foreign Key", "link-horizontal"),
+    ("Unique", "Unique", "fingerprint-pattern"),
+    ("Triggers", "Trigger", "zap"),
+    ("SQL Preview", "SQL", "square-terminal"),
+];
+const HEADERS: [&[&str]; 5] = [
+    &[
+        "Name", "Type", "Length", "Decimals", "Not Null", "Key", "Comment",
+    ],
+    &["Name", "Columns", "Order", "Method"],
+    &["Name", "Columns", "References", "On Update", "On Delete"],
+    &["Name", "Columns", "Order", "Source"],
+    &["Name", "Timing", "Event", "Body"],
+];
+type Entry = Item<Input>;
+#[derive(Clone)]
+pub enum Cmd {
+    Section(usize),
+    Select(Option<usize>),
+    Add,
+    Remove,
+    Discard,
+    Reload,
+    Apply,
+    Move(isize),
+    Reset,
+    Primary(usize),
+    Required(usize),
+    Auto,
+    Choose(usize, Prop),
+    Set(usize, Prop, String),
+    Include(String),
+    PairMenu(usize, Prop),
+    PairCount(Option<usize>),
+}
+use Cmd::Remove;
+use Cmd::*;
+pub struct Designer {
+    base: Model,
+    name: Input,
+    rows: [Vec<Entry>; 5],
+    section: usize,
+    selected: Option<usize>,
+    widths: HashMap<(usize, usize), f32>,
+    error: String,
+    scroll: ScrollHandle,
+}
+fn field(cx: &mut Cx, value: &str, hint: &str) -> Input {
+    let f = Field::new(cx, value, hint, false);
+    cx.observe(&f, |_, _, cx| cx.notify()).detach();
+    f
+}
+fn entry(r: &Record, cx: &mut Cx) -> Entry {
+    r.map(|k, v| {
+        let f = field(
+            cx,
+            v,
+            match k {
+                Name => "Name",
+                Comment => "Add comment",
+                Condition => "Optional SQL condition",
+                Body => "SQL statements inside BEGIN … END",
+                DefaultValue => "Enter a value",
+                Expression => "e.g. quantity * price",
+                Columns => "Column names",
+                RefColumns => "Referenced columns",
+                _ => "—",
+            },
+        );
+        if k == Body {
+            f.update(cx, |f, _| f.multiline = true);
+        }
+        f
+    })
+}
+fn value<'a>(e: &'a Entry, k: Prop, cx: &'a App) -> &'a str {
+    &e.fields[&k].read(cx).value
+}
+fn set(e: &Entry, k: Prop, v: &str, cx: &mut App) {
+    e.fields[&k].update(cx, |f, cx| f.set(v.into(), cx));
+}
+impl Designer {
+    fn new(base: Model, cx: &mut Cx) -> Self {
+        Self {
+            name: field(cx, &base.name, "Table name"),
+            rows: std::array::from_fn(|i| base.rows[i].iter().map(|r| entry(r, cx)).collect()),
+            base,
+            section: 0,
+            selected: None,
+            widths: Default::default(),
+            error: String::new(),
+            scroll: Default::default(),
+        }
+    }
+    fn snapshot(&self, cx: &App) -> Model {
+        Model {
+            name: self.name.read(cx).value.trim().into(),
+            rows: std::array::from_fn(|i| {
+                self.rows[i]
+                    .iter()
+                    .map(|r| r.map(|_, v| v.read(cx).value.trim().to_string()))
+                    .collect()
+            }),
+            ..self.base.clone()
+        }
+    }
+    pub fn title(&self, cx: &App) -> String {
+        let s = self.name.read(cx).value.trim();
+        if s.is_empty() {
+            "New Table".into()
+        } else {
+            s.into()
+        }
+    }
+    pub fn dirty(&self, cx: &App) -> bool {
+        self.snapshot(cx) != self.base
+    }
+    fn creating(&self) -> bool {
+        self.base.name.is_empty()
+    }
+    fn move_to(&mut self, i: usize, j: usize) {
+        if self.section == COL && self.base.reason.is_empty() && i != j && j < self.rows[COL].len()
+        {
+            let item = self.rows[COL].remove(i);
+            self.rows[COL].insert(j, item);
+            self.selected = Some(j);
+        }
+    }
+    fn normalize_keys(&mut self, cx: &App) {
+        let mut keys = self.rows[COL]
+            .iter_mut()
+            .filter(|e| e.key > 0)
+            .collect::<Vec<_>>();
+        keys.sort_by_key(|e| e.key);
+        let single = keys.len() == 1;
+        for (i, e) in keys.into_iter().enumerate() {
+            e.key = i + 1;
+            e.required = true;
+            e.auto &= single && value(e, Type, cx) == "INTEGER";
+        }
+    }
+    fn choices(&self, k: Prop, s: &Workspace) -> Vec<String> {
+        let items: &[_] = match k {
+            Type => &[
+                "INTEGER",
+                "TEXT",
+                "REAL",
+                "BLOB",
+                "NUMERIC",
+                "VARCHAR",
+                "CHAR",
+                "DECIMAL",
+                "BOOLEAN",
+                "DATE",
+                "DATETIME",
+                "TIMESTAMP",
+                "BIGINT",
+                "SMALLINT",
+                "FLOAT",
+                "DOUBLE",
+                "JSON",
+            ],
+            Mode => &["None", "Value", "Expression", "NULL"],
+            Collation => &["BINARY", "NOCASE", "RTRIM"],
+            Generated => &["None", "Virtual", "Stored"],
+            Order => &["ASC", "DESC"],
+            Timing => &["BEFORE", "AFTER"],
+            Event => &["INSERT", "UPDATE", "DELETE"],
+            References => {
+                return s
+                    .session()
+                    .map(|sess| sess.schema.tables.clone())
+                    .unwrap_or_default();
+            }
+            OnUpdate | OnDelete => &[
+                "NO ACTION",
+                "CASCADE",
+                "RESTRICT",
+                "SET NULL",
+                "SET DEFAULT",
+            ],
+            _ => &[],
+        };
+        items.iter().map(|s| s.to_string()).collect()
+    }
+}
+impl Workspace {
+    fn first_column(&self, table: &str) -> Option<String> {
+        self.session()?
+            .db
+            .as_ref()?
+            .query_row(
+                "SELECT name FROM pragma_table_info(?1) ORDER BY cid LIMIT 1",
+                [table],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+    pub(super) fn new_design(&mut self, w: &mut Window, cx: &mut Cx) {
+        let t = self.tab().target.clone();
+        self.serial += 1;
+        let mut tab = Tab::new(self.serial, t, "New Table", "", Some(String::new()), cx);
+        let d = Designer::new(Model::blank(), cx);
+        d.name.read(cx).focus.clone().focus(w, cx);
+        tab.structure = true;
+        tab.designer = Some(d);
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, cx);
+    }
+    pub(super) fn load_design(&mut self, cx: &mut Cx) {
+        if !self.tab().structure || self.tab().designer.is_some() || self.busy.is_some() {
+            return;
+        }
+        let Some(table) = self.tab().table.clone() else {
+            return;
+        };
+        let Some(db) = self.session().and_then(|s| s.db.as_ref()) else {
+            return;
+        };
+        match Model::read(db, &table) {
+            Ok(m) => self.tab_mut().designer = Some(Designer::new(m, cx)),
+            Err(e) => self.tab_mut().error = e.to_string(),
+        }
+    }
+    pub(super) fn drag_design(&mut self, pos: Point<Pixels>) {
+        let Some(d) = self.tabs[self.active].designer.as_mut() else {
+            return;
+        };
+        match self.drag {
+            Some(Drag::DesignerWidth(i, base, x)) => {
+                d.widths.insert(
+                    (d.section, i),
+                    (base + f32::from(pos.x) - x).clamp(54., 700.),
+                );
+            }
+            Some(Drag::DesignerRow(i, y)) => {
+                let by = ((f32::from(pos.y) - y) / 38.).round() as isize;
+                let j = i
+                    .saturating_add_signed(by)
+                    .min(d.rows[COL].len().saturating_sub(1));
+                if j != i {
+                    d.move_to(i, j);
+                    self.drag = Some(Drag::DesignerRow(j, y + (j as f32 - i as f32) * 38.));
+                }
+            }
+            _ => {}
+        }
+    }
+    fn apply_design(&mut self, d: &Designer, cx: &mut Cx) -> Result<()> {
+        let m = d.snapshot(cx);
+        let target = self.tab().target.clone();
+        ensure!(self.profile().online, "Connect first");
+        self.ensure_db(&target)?;
+        let session = self.sessions.get_mut(&target).unwrap();
+        let db = session.db.as_mut().context("Database busy")?;
+        let sql = m.apply(db, &d.base)?;
+        session.schema = db::catalog(db)?;
+        session.history.insert(
+            0,
+            Log {
+                sql,
+                info: "Applied".into(),
+                error: false,
+            },
+        );
+        self.opened.insert(format!("{}Tables", target.key()));
+        self.selected_node = format!("{}{}", target.key(), m.name);
+        let tab = self.tab_mut();
+        tab.title = m.name.clone();
+        tab.table = Some(m.name.clone());
+        tab.structure = !d.creating();
+        tab.selected = None;
+        tab.hidden.clear();
+        self.run(select(&m.name), self.first(), false, cx);
+        self.toast(
+            if d.creating() {
+                "Table created"
+            } else {
+                "Changes applied"
+            },
+            cx,
+        );
+        Ok(())
+    }
+    pub(super) fn schema_edit(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Cx) {
+        let Some(mut d) = self.tab_mut().designer.take() else {
+            return;
+        };
+        let section = d.section;
+        let writable = d.base.reason.is_empty() && self.busy.is_none();
+        d.error.clear();
+        match cmd {
+            Section(i) => {
+                d.section = i;
+                d.selected = None;
+                self.focus.focus(w, cx);
+                d.scroll = Default::default();
+            }
+            Select(i) => {
+                d.selected = i;
+                if i.is_none() {
+                    self.focus.focus(w, cx);
+                }
+            }
+            Reset => d.widths.retain(|(s, _), _| *s != section),
+            Reload if !d.dirty(cx) => return,
+            Discard => {
+                d = Designer::new(d.base, cx);
+                d.section = section;
+                self.focus.focus(w, cx);
+            }
+            Apply if writable && d.dirty(cx) => {
+                self.focus.focus(w, cx);
+                if !d.creating() && section != PREVIEW {
+                    d.section = PREVIEW;
+                    d.selected = None;
+                } else {
+                    match self.apply_design(&d, cx) {
+                        Ok(()) => return,
+                        Err(e) => d.error = e.to_string(),
+                    }
+                }
+            }
+            _ if !writable || section == PREVIEW => {}
+            Add => {
+                let table = if d.name.read(cx).value.trim().is_empty() {
+                    "new_table"
+                } else {
+                    d.name.read(cx).value.trim()
+                };
+                let n = d.rows[section].len() + 1;
+                let first = value(&d.rows[COL][0], Name, cx);
+                let local = d.rows[COL]
+                    .iter()
+                    .map(|c| value(c, Name, cx))
+                    .find(|n| n.ends_with("_id"))
+                    .unwrap_or(first);
+                let name = match section {
+                    IDX => format!("idx_{table}_{n}"),
+                    UNIQUE => format!("uq_{table}_{n}"),
+                    TRIGGER => format!("trg_{table}_insert"),
+                    FK => format!("fk_{table}_{local}"),
+                    _ => String::new(),
+                };
+                let mut r = Record::new(section, &name);
+                if section == FK {
+                    let tables = d.choices(References, self);
+                    let expected = format!("{}s", local.trim_end_matches("_id"));
+                    let other = tables
+                        .iter()
+                        .find(|t| **t == expected)
+                        .or_else(|| tables.iter().find(|t| *t != table))
+                        .map_or(table, String::as_str);
+                    r.put(Columns, local);
+                    r.put(References, other);
+                    r.put(RefColumns, self.first_column(other).unwrap_or_default());
+                }
+                let e = entry(&r, cx);
+                e.fields[&Name].update(cx, |f, _| f.select_all());
+                e.fields[&Name].read(cx).focus.clone().focus(w, cx);
+                d.selected = Some(d.rows[section].len());
+                d.rows[section].push(e);
+                d.scroll.scroll_to_bottom();
+            }
+            Remove => {
+                if let Some(i) = d.selected
+                    && (section != COL || d.rows[section].len() > 1)
+                {
+                    d.rows[section].remove(i);
+                    d.selected = None;
+                    d.normalize_keys(cx);
+                    self.focus.focus(w, cx);
+                }
+            }
+            Move(by) => {
+                if let Some(i) = d.selected {
+                    d.move_to(i, i.saturating_add_signed(by));
+                }
+            }
+            Required(i) => {
+                let e = &mut d.rows[COL][i];
+                if e.key == 0 {
+                    e.required = !e.required;
+                }
+                d.selected = Some(i);
+            }
+            Primary(i) => {
+                let e = &mut d.rows[COL][i];
+                if value(e, Generated, cx) == "None" {
+                    e.key = if e.key == 0 { usize::MAX } else { 0 };
+                    e.auto = false;
+                    d.normalize_keys(cx);
+                }
+                d.selected = Some(i);
+            }
+            Auto => {
+                if let Some(i) = d.selected {
+                    let e = &mut d.rows[COL][i];
+                    e.auto = !e.auto;
+                }
+            }
+            Choose(i, k) => {
+                d.selected = Some(i);
+                let items = d
+                    .choices(k, self)
+                    .into_iter()
+                    .map(|v| (v.clone(), SchemaEdit(Set(i, k, v))))
+                    .collect();
+                self.popup(w, items)
+            }
+            Set(i, k, v) => {
+                let e = &d.rows[section][i];
+                set(e, k, &v, cx);
+                if k == References {
+                    set(
+                        e,
+                        RefColumns,
+                        &vec![
+                            self.first_column(&v).unwrap_or_default();
+                            value(e, Columns, cx).split(',').count()
+                        ]
+                        .join(", "),
+                        cx,
+                    );
+                }
+                if k == Mode || k == Generated {
+                    set(e, DefaultValue, "", cx);
+                }
+                if k == Generated {
+                    set(e, Mode, "None", cx);
+                    set(e, Expression, "", cx);
+                }
+                if k == Type {
+                    set(e, Length, "", cx);
+                    set(e, Decimals, "", cx);
+                    d.normalize_keys(cx);
+                }
+            }
+            PairMenu(index, k) => {
+                if let Some(i) = d.selected {
+                    let e = &d.rows[FK][i];
+                    let options: Vec<String> = if k == Columns {
+                        d.rows[COL]
+                            .iter()
+                            .map(|r| value(r, Name, cx).to_owned())
+                            .collect()
+                    } else {
+                        self.session()
+                            .and_then(|s| s.db.as_ref())
+                            .and_then(|db| {
+                                let mut stmt = db
+                                    .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+                                    .ok()?;
+                                stmt.query_map([value(e, References, cx)], |r| r.get(0))
+                                    .ok()?
+                                    .collect::<rusqlite::Result<Vec<String>>>()
+                                    .ok()
+                            })
+                            .unwrap_or_default()
+                    };
+                    self.popup(
+                        w,
+                        options
+                            .into_iter()
+                            .map(|name| {
+                                let mut names = value(e, k, cx)
+                                    .split(',')
+                                    .map(str::trim)
+                                    .collect::<Vec<_>>();
+                                names.resize(names.len().max(index + 1), "");
+                                names[index] = &name;
+                                (name.clone(), SchemaEdit(Set(i, k, names.join(", "))))
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            PairCount(remove) => {
+                if let Some(i) = d.selected {
+                    let e = &d.rows[FK][i];
+                    let reference = self
+                        .first_column(value(e, References, cx))
+                        .unwrap_or_default();
+                    for (k, default) in [
+                        (Columns, value(&d.rows[COL][0], Name, cx).to_owned()),
+                        (RefColumns, reference),
+                    ] {
+                        let mut fields = value(e, k, cx)
+                            .split(',')
+                            .map(str::trim)
+                            .collect::<Vec<_>>();
+                        if let Some(index) = remove {
+                            if index < fields.len() {
+                                fields.remove(index);
+                            }
+                        } else {
+                            fields.push(&default);
+                        }
+                        let joined = fields.join(", ");
+                        set(e, k, &joined, cx);
+                    }
+                }
+            }
+            Include(n) => {
+                if let Some(i) = d.selected {
+                    let e = &d.rows[section][i];
+                    let mut cols = value(e, Columns, cx)
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    if cols.contains(&n) {
+                        cols.retain(|v| v != &n)
+                    } else {
+                        cols.push(n)
+                    }
+                    set(e, Columns, &cols.join(", "), cx)
+                }
+            }
+            _ => {}
+        }
+        self.tab_mut().designer = Some(d);
+    }
+    pub(super) fn table_toolbar(&self, width: f32) -> Div {
+        let p = self.theme;
+        row()
+            .h(px(49.))
+            .flex_none()
+            .bg(p.bar)
+            .border_b_1()
+            .border_color(p.line)
+            .px(px(if width <= 620. {
+                5.
+            } else if width <= 960. {
+                10.
+            } else {
+                12.
+            }))
+            .text_size(px(12.5))
+            .overflow_hidden()
+    }
+    pub(super) fn view_switch(&self, width: f32, cx: &Cx) -> Div {
+        let p = self.theme;
+        let compact = width <= 620.;
+        let mut switch = row()
+            .debug_selector(|| "view-switch".into())
+            .h(px(30.))
+            .overflow_hidden()
+            .flex_none()
+            .p(px(2.))
+            .gap(px(1.))
+            .mr(px(3.))
+            .bg(p.hover)
+            .rounded(px(8.))
+            .font_weight(FontWeight::MEDIUM);
+        for (design, label, symbol, size) in [
+            (false, "Data", "table-2", 72.),
+            (true, "Structure", "table-properties", 101.),
+        ] {
+            let active = design == self.tab().structure;
+            let color = if active { p.blue } else { p.dim };
+            switch = switch.child(hit(
+                row()
+                    .id(label)
+                    .debug_selector(|| format!("view-{label}"))
+                    .flex_none()
+                    .h(px(26.))
+                    .w(px(if compact { 29. } else { size }))
+                    .justify_center()
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .text_color(color)
+                    .when_else(
+                        active,
+                        |r| r.bg(p.bg).shadow_sm(),
+                        |r| r.hover(move |s| s.text_color(p.blue)),
+                    )
+                    .child(icon(symbol, 15., color))
+                    .when(!compact, |r| r.child(label)),
+                Design(design),
+                cx,
+            ));
+        }
+        switch
+    }
+
+    pub(super) fn structure(&self, width: f32, cx: &Cx) -> Div {
+        let p = self.theme;
+        let mut root = col().flex_1().bg(p.bg).text_size(px(12.5));
+        let mut bar = self.table_toolbar(width);
+        let Some(d) = self.tab().designer.as_ref() else {
+            return root.child(bar.child(self.view_switch(width, cx))).child(
+                div().p(px(22.)).child(if self.tab().error.is_empty() {
+                    "Loading structure…".to_string()
+                } else {
+                    self.tab().error.clone()
+                }),
+            );
+        };
+        let m = d.snapshot(cx);
+        let section = d.section;
+        let preview = section == PREVIEW;
+        let creating = d.creating();
+        let dirty = m != d.base;
+        let editable = d.base.reason.is_empty() && self.busy.is_none();
+        let compact = width < 800.;
+        let act = |ok, cmd| if ok { SchemaEdit(cmd) } else { Noop };
+        let sql = if preview {
+            if !dirty && !creating {
+                Ok(std::iter::once(format!("{};", m.ddl))
+                    .chain([IDX, UNIQUE, TRIGGER].into_iter().flat_map(|s| {
+                        m.rows[s]
+                            .iter()
+                            .filter(|r| !r.raw.is_empty())
+                            .map(|r| format!("{};", r.raw))
+                    }))
+                    .collect::<Vec<_>>()
+                    .join("\n\n"))
+            } else {
+                m.plan(&d.base).map(|s| s.join("\n\n"))
+            }
+        } else {
+            Ok(String::new())
+        };
+        bar = bar
+            .child(if creating {
+                row()
+                    .w(px(if compact { 165. } else { 243. }))
+                    .h(px(30.))
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .bg(p.input)
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(p.line)
+                    .child(icon("table-2", 15., p.blue))
+                    .child(gap().h_full().child(d.name.clone()))
+            } else {
+                self.view_switch(width, cx)
+            })
+            .child(vline(p));
+        let one = SECTIONS[section].1;
+        if preview {
+            bar = bar.child(btn(
+                p,
+                "copy",
+                "Copy SQL",
+                sql.as_ref().map_or(Noop, |s| Copy(s.clone())),
+                cx,
+            ));
+        } else {
+            bar = bar
+                .child(btn(
+                    p,
+                    "plus",
+                    &format!("Add {one}"),
+                    act(editable, Add),
+                    cx,
+                ))
+                .child(btn(
+                    p,
+                    "trash",
+                    if compact { "" } else { "Remove" },
+                    act(
+                        editable
+                            && d.selected.is_some()
+                            && (section != COL || d.rows[COL].len() > 1),
+                        Remove,
+                    ),
+                    cx,
+                ))
+                .child(btn(p, "move-horizontal", "", SchemaEdit(Reset), cx));
+        }
+        if !creating {
+            bar = bar.child(btn(
+                p,
+                "refresh-cw",
+                "",
+                act(!dirty && self.busy.is_none(), Reload),
+                cx,
+            ));
+        }
+        root = root.child(bar.child(gap()).child(self.transaction(compact, cx)));
+        let mut tabs = row()
+            .id("design-tabs")
+            .overflow_x_scroll()
+            .h(px(42.))
+            .flex_none()
+            .px(px(14.))
+            .gap(px(9.))
+            .border_b_1()
+            .border_color(p.line);
+        for (i, (title, _, symbol)) in SECTIONS.iter().enumerate() {
+            let current = i == section;
+            let c = if current { p.blue } else { p.dim };
+            tabs = tabs.child(hit(
+                row()
+                    .id(("schema-tab", i))
+                    .h_full()
+                    .flex_none()
+                    .gap(px(6.))
+                    .px(px(5.))
+                    .text_color(c)
+                    .font_weight(FontWeight::MEDIUM)
+                    .border_b_2()
+                    .border_color(if current { c } else { p.bg })
+                    .hover(move |s| s.text_color(p.blue))
+                    .child(icon(symbol, 15., c))
+                    .child(*title)
+                    .when(i != PREVIEW, |r| {
+                        r.child(
+                            row()
+                                .h(px(16.))
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .bg(if current { p.selected } else { p.head })
+                                .text_size(px(11.))
+                                .child(d.rows[i].len().to_string()),
+                        )
+                    }),
+                SchemaEdit(Section(i)),
+                cx,
+            ));
+        }
+        root = root.child(tabs);
+        if preview {
+            let mut code = col()
+                .flex_1()
+                .id("sql-preview")
+                .overflow_y_scroll()
+                .overflow_x_scroll()
+                .p(px(20.))
+                .gap(px(12.));
+            if let Ok(script) = &sql {
+                let removed = d.base.rows[COL]
+                    .iter()
+                    .filter(|r| !m.rows[COL].iter().any(|c| c.original == r.original))
+                    .map(|r| r.val(Name))
+                    .collect::<Vec<_>>();
+                if !removed.is_empty() {
+                    code = code.child(div().text_color(rgb(0xef6852)).child(format!(
+                        "Columns and their data will be removed: {}",
+                        removed.join(", ")
+                    )));
+                }
+                code = code.child(ui::sql_code(p, script, self.settings.font));
+            }
+            root = root.child(code);
+        } else {
+            let mut grid = col()
+                .flex_1()
+                .id(("design-grid", section))
+                .overflow_y_scroll()
+                .overflow_x_scroll()
+                .track_scroll(&d.scroll);
+            let available = width.max(800.);
+            let mut sizes = match section {
+                COL => vec![
+                    available * 0.21,
+                    available * 0.17,
+                    available * 0.10,
+                    available * 0.11,
+                    76.,
+                    60.,
+                    available * 0.41 - 136.,
+                ],
+                FK => vec![available / 5.; 5],
+                _ => vec![
+                    available * 0.25,
+                    available * 0.3,
+                    available * 0.17,
+                    available * 0.28,
+                ],
+            };
+            for (j, v) in sizes.iter_mut().enumerate() {
+                if let Some(n) = d.widths.get(&(section, j)) {
+                    *v = *n;
+                }
+            }
+            let total = sizes.iter().sum::<f32>();
+            let mut header = row()
+                .h(px(33.))
+                .flex_none()
+                .w(px(total))
+                .bg(p.head)
+                .text_color(p.dim)
+                .border_b_1()
+                .border_color(p.line)
+                .font_weight(FontWeight::MEDIUM);
+            for (i, &label) in HEADERS[section].iter().enumerate() {
+                let size = sizes[i];
+                header = header.child(
+                    row()
+                        .relative()
+                        .flex_none()
+                        .h_full()
+                        .w(px(size))
+                        .border_r_1()
+                        .border_color(p.grid)
+                        .when_else(
+                            section == COL && matches!(i, 4 | 5),
+                            |r| r.justify_center(),
+                            |r| r.pl(px(if i == 0 && section == COL { 32. } else { 14. })),
+                        )
+                        .child(label)
+                        .child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .w(px(7.))
+                                .h_full()
+                                .cursor(CursorStyle::ResizeColumn)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        s.drag = Some(Drag::DesignerWidth(
+                                            i,
+                                            size,
+                                            f32::from(e.position.x),
+                                        ));
+                                    }),
+                                ),
+                        ),
+                );
+            }
+            grid = grid.child(header);
+            for (i, r) in d.rows[section].iter().enumerate() {
+                let active = d.selected == Some(i);
+                let mut line = row()
+                    .id(("design-row", i))
+                    .h(px(38.))
+                    .w(px(total))
+                    .flex_none()
+                    .bg(if active {
+                        p.selected
+                    } else if i % 2 == 0 {
+                        p.bg
+                    } else {
+                        p.alt
+                    })
+                    .when(!active, |r| r.hover(move |s| s.bg(p.hover)))
+                    .border_b_1()
+                    .border_color(p.grid)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, _, cx| {
+                            if let Some(d) = s.tab_mut().designer.as_mut() {
+                                d.selected = Some(i);
+                                cx.notify();
+                            }
+                        }),
+                    );
+                for (j, &size) in sizes.iter().enumerate() {
+                    let mut cell = row()
+                        .w(px(size))
+                        .h_full()
+                        .flex_none()
+                        .overflow_hidden()
+                        .border_r_1()
+                        .border_color(p.grid);
+                    if section == COL && editable {
+                        cell = match j {
+                            4 => hit(
+                                cell.justify_center().child(ui::checkbox(
+                                    p,
+                                    r.required,
+                                    r.key != 0,
+                                )),
+                                SchemaEdit(Required(i)),
+                                cx,
+                            ),
+                            5 => hit(
+                                cell.justify_center().when(r.key > 0, |c| {
+                                    c.child(icon("key-round", 15., rgb(0xffb800))).when(
+                                        m.keys().len() > 1,
+                                        |c| {
+                                            c.child(
+                                                div()
+                                                    .mt(px(10.))
+                                                    .text_size(px(10.))
+                                                    .child(r.key.to_string()),
+                                            )
+                                        },
+                                    )
+                                }),
+                                SchemaEdit(Primary(i)),
+                                cx,
+                            ),
+                            1 => hit(
+                                cell.px(px(14.))
+                                    .text_color(p.blue)
+                                    .child(value(r, Type, cx).to_owned())
+                                    .child(gap())
+                                    .child(icon("chevron-down", 12., p.dim)),
+                                SchemaEdit(Choose(i, Type)),
+                                cx,
+                            ),
+                            _ => {
+                                let prop = match j {
+                                    0 => Name,
+                                    2 => Length,
+                                    3 => Decimals,
+                                    _ => Comment,
+                                };
+                                let enabled = match prop {
+                                    Length => matches!(
+                                        value(r, Type, cx),
+                                        "DECIMAL"
+                                            | "NUMERIC"
+                                            | "VARCHAR"
+                                            | "CHAR"
+                                            | "FLOAT"
+                                            | "DOUBLE"
+                                    ),
+                                    Decimals => matches!(
+                                        value(r, Type, cx),
+                                        "DECIMAL" | "NUMERIC" | "FLOAT" | "DOUBLE"
+                                    ),
+                                    _ => true,
+                                };
+                                if j == 0 {
+                                    cell = cell.child(
+                                        row()
+                                            .w(px(32.))
+                                            .h_full()
+                                            .justify_center()
+                                            .cursor(CursorStyle::OpenHand)
+                                            .child(icon("grip-vertical", 13., p.dim))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                                                    s.focus.focus(w, cx);
+                                                    s.drag = Some(Drag::DesignerRow(
+                                                        i,
+                                                        f32::from(e.position.y),
+                                                    ));
+                                                }),
+                                            ),
+                                    );
+                                } else {
+                                    cell = cell.pl(px(14.));
+                                }
+                                cell.pr(px(8.))
+                                    .when(j == 6, |d| d.text_color(p.dim))
+                                    .when_else(
+                                        enabled,
+                                        |c| c.child(gap().h_full().child(r.fields[&prop].clone())),
+                                        |c| c.text_color(p.dim).child("—"),
+                                    )
+                            }
+                        };
+                    } else {
+                        let v = |k| value(r, k, cx).to_string();
+                        let text = match section {
+                            COL => [
+                                v(Name),
+                                v(Type),
+                                v(Length),
+                                v(Decimals),
+                                if r.required { "✓" } else { "" }.into(),
+                                if r.key > 0 { "PK" } else { "" }.into(),
+                                v(Comment),
+                            ][j]
+                                .clone(),
+                            FK => [
+                                v(Name),
+                                v(Columns),
+                                format!("{} ({})", v(References), v(RefColumns)),
+                                v(OnUpdate),
+                                v(OnDelete),
+                            ][j]
+                                .clone(),
+                            TRIGGER => [v(Name), v(Timing), v(Event), v(Body)][j].clone(),
+                            _ => [
+                                v(Name),
+                                v(Columns),
+                                v(Order),
+                                if section == IDX {
+                                    "B-tree"
+                                } else {
+                                    "Unique index"
+                                }
+                                .into(),
+                            ][j]
+                                .clone(),
+                        };
+                        cell = cell.px(px(14.)).child(div().truncate().child(text));
+                    }
+                    line = line.child(cell);
+                }
+                grid = grid.child(line);
+            }
+            if d.rows[section].is_empty() {
+                grid = grid.child(
+                    col()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(12.))
+                        .text_color(p.dim)
+                        .child(icon(SECTIONS[section].2, 28., p.dim))
+                        .child(format!("No {}", SECTIONS[section].0.to_lowercase()))
+                        .child(
+                            btn(p, "plus", &format!("Create {one}"), act(editable, Add), cx)
+                                .text_color(p.blue),
+                        ),
+                );
+            } else {
+                grid = grid.child(
+                    hit(div().flex_1().w_full(), SchemaEdit(Select(None)), cx).cursor_default(),
+                );
+            }
+            root = root.child(grid);
+            if let Some(i) = d.selected
+                && editable
+            {
+                root = root.child(d.details(i, p, cx));
+            }
+        }
+        let error = sql
+            .as_ref()
+            .err()
+            .map_or_else(|| d.error.clone(), |e| e.to_string());
+        if !error.is_empty() {
+            root = root.child(
+                row()
+                    .flex_none()
+                    .p(px(8.))
+                    .text_color(rgb(0xe95362))
+                    .child(error),
+            );
+        }
+        let count = m.rows[COL].len();
+        let keys = m.keys();
+        let status = if creating {
+            format!(
+                "{count} columns · {}",
+                if dirty { "Unsaved table" } else { "New table" }
+            )
+        } else if !m.reason.is_empty() {
+            m.reason.clone()
+        } else if dirty {
+            let n = m
+                .rows
+                .iter()
+                .zip(&d.base.rows)
+                .filter(|(a, b)| a != b)
+                .count();
+            format!(
+                "Unsaved changes in {n} section{}",
+                if n == 1 { "" } else { "s" }
+            )
+        } else if keys.is_empty() {
+            format!("{count} columns · No primary key")
+        } else {
+            format!("{count} columns · Primary key · {}", keys.join(", "))
+        };
+        let review = !creating && !preview;
+        let enabled = dirty && editable && !m.name.is_empty() && sql.is_ok();
+        let label = if creating {
+            "Create Table"
+        } else if review {
+            "Review Changes"
+        } else {
+            "Apply Changes"
+        };
+        root.child(
+            row()
+                .flex_none()
+                .h(px(47.))
+                .px(px(16.))
+                .gap(px(8.))
+                .bg(p.bar)
+                .border_t_1()
+                .border_color(p.line)
+                .text_size(px(12.))
+                .child(gap().truncate().text_color(p.dim).child(status))
+                .when(m.reason.is_empty(), |r| {
+                    r.child(btn(p, "undo-2", "Discard", act(dirty, Discard), cx))
+                        .child(hit(
+                            row()
+                                .h(px(29.))
+                                .rounded(px(7.))
+                                .gap(px(6.))
+                                .px(px(15.))
+                                .text_color(rgb(0xffffff))
+                                .bg(rgb(0x1878ed))
+                                .when(!enabled, |r| r.opacity(0.45))
+                                .child(icon(
+                                    if review { "arrow-right" } else { "check" },
+                                    15.,
+                                    rgb(0xffffff),
+                                ))
+                                .child(label),
+                            act(enabled, Apply),
+                            cx,
+                        ))
+                }),
+        )
+    }
+}
+
+impl Designer {
+    fn details(&self, i: usize, p: Theme, cx: &Cx) -> Div {
+        let r = &self.rows[self.section][i];
+        let v = |k| value(r, k, cx);
+        let label = |text: &'static str, body: Div| {
+            col()
+                .gap(px(6.))
+                .flex_1()
+                .child(div().text_color(p.dim).text_size(px(12.)).child(text))
+                .child(body)
+        };
+        let input = |k| row().child(field_box(p, &r.fields[&k]));
+        let choice = |k| {
+            hit(
+                row()
+                    .bg(p.input)
+                    .border_1()
+                    .border_color(p.line)
+                    .rounded(px(6.))
+                    .px(px(9.))
+                    .h(px(32.))
+                    .gap(px(8.))
+                    .child(div().truncate().child(v(k).to_owned()))
+                    .child(gap())
+                    .child(icon("chevron-down", 13., p.dim)),
+                if (k == Generated && r.key > 0) || (k == Mode && v(Generated) != "None") {
+                    Noop
+                } else {
+                    SchemaEdit(Choose(i, k))
+                },
+                cx,
+            )
+        };
+        let line = || row().gap(px(14.)).w_full();
+        let detail =
+            col()
+                .flex_none()
+                .p(px(16.))
+                .gap(px(10.))
+                .bg(p.alt)
+                .border_t_1()
+                .border_color(p.line)
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(icon(SECTIONS[self.section].2, 15., p.blue))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                            if v(Name).is_empty() {
+                                format!("New {}", SECTIONS[self.section].1)
+                            } else {
+                                v(Name).into()
+                            },
+                        ))
+                        .child(gap())
+                        .child(btn(p, "x", "", SchemaEdit(Select(None)), cx)),
+                );
+        match self.section {
+            COL => {
+                let generated = v(Generated) != "None";
+                let auto = r.key == 1
+                    && v(Type) == "INTEGER"
+                    && self.rows[COL].iter().filter(|c| c.key > 0).count() == 1;
+                detail.child(
+                    line()
+                        .child(
+                            label(
+                                "Default value",
+                                row().gap(px(6.)).child(choice(Mode).flex_none()).child(
+                                    if generated {
+                                        div().flex_1().text_color(p.dim).child("—")
+                                    } else if v(Mode) == "NULL" {
+                                        div().child("NULL")
+                                    } else {
+                                        input(DefaultValue).flex_1()
+                                    },
+                                ),
+                            )
+                            .flex_grow(2.)
+                            .when(generated, |s| s.opacity(0.4)),
+                        )
+                        .child(label("Collation", choice(Collation)))
+                        .child(
+                            label("Generated type", choice(Generated))
+                                .when(r.key > 0, |s| s.opacity(0.4)),
+                        )
+                        .child(if generated {
+                            label("Generation expression", input(Expression))
+                        } else {
+                            hit(
+                                row()
+                                    .mt(px(24.))
+                                    .gap(px(7.))
+                                    .when(!auto, |s| s.opacity(0.5))
+                                    .child(ui::checkbox(p, r.auto, !auto))
+                                    .child("Auto Increment"),
+                                if auto { SchemaEdit(Auto) } else { Noop },
+                                cx,
+                            )
+                        }),
+                )
+            }
+            IDX | UNIQUE => {
+                let mut chips = row().gap(px(6.)).id("key-order").overflow_x_scroll();
+                for field in &self.rows[COL] {
+                    let name = value(field, Name, cx);
+                    let order = v(Columns).split(',').position(|x| x.trim() == name);
+                    chips = chips.child(hit(
+                        row()
+                            .flex_none()
+                            .h(px(27.))
+                            .rounded(px(6.))
+                            .px(px(10.))
+                            .bg(p.head)
+                            .border_1()
+                            .border_color(p.line)
+                            .when_some(order, |d, n| {
+                                d.bg(p.selected)
+                                    .text_color(p.blue)
+                                    .child(format!("{}  ", n + 1))
+                            })
+                            .child(name.to_string()),
+                        SchemaEdit(Include(name.into())),
+                        cx,
+                    ));
+                }
+                detail
+                    .child(
+                        line()
+                            .child(label("Name", input(Name)))
+                            .child(label("Order", choice(Order))),
+                    )
+                    .child(div().text_color(p.dim).child("Columns in key order"))
+                    .child(chips)
+            }
+            FK => {
+                let mut pairs = col()
+                    .max_h(px(125.))
+                    .gap(px(8.))
+                    .id("foreign-key-pairs")
+                    .overflow_y_scroll();
+                let count = v(Columns).split(',').count();
+                for index in 0..count {
+                    let choice_at = |k| {
+                        hit(
+                            row()
+                                .h(px(32.))
+                                .bg(p.input)
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(p.line)
+                                .px(px(9.))
+                                .child(div().truncate().child(
+                                    v(k).split(',').nth(index).unwrap_or("—").trim().to_owned(),
+                                ))
+                                .child(gap())
+                                .child(icon("chevron-down", 13., p.dim)),
+                            SchemaEdit(PairMenu(index, k)),
+                            cx,
+                        )
+                    };
+                    pairs = pairs.child(
+                        line()
+                            .flex_none()
+                            .child(label("Column", choice_at(Columns)))
+                            .child(div().mt(px(22.)).child(icon("chevron-right", 16., p.dim)))
+                            .child(label("Referenced column", choice_at(RefColumns)))
+                            .child(btn(p, "plus", "", SchemaEdit(PairCount(None)), cx).mt(px(22.)))
+                            .when(count > 1, |r| {
+                                r.child(
+                                    btn(p, "trash", "", SchemaEdit(PairCount(Some(index))), cx)
+                                        .mt(px(22.)),
+                                )
+                            })
+                            .child(if index == 0 {
+                                label("On Delete", choice(OnDelete))
+                            } else {
+                                gap()
+                            }),
+                    );
+                }
+                detail
+                    .child(
+                        line()
+                            .child(label("Name", input(Name)))
+                            .child(label("Referenced table", choice(References)))
+                            .child(label("On Update", choice(OnUpdate))),
+                    )
+                    .child(pairs)
+            }
+            _ => detail
+                .child(
+                    line()
+                        .child(label("Name", input(Name)))
+                        .child(label("Timing", choice(Timing)))
+                        .child(label("Event", choice(Event)))
+                        .child(label("When", input(Condition))),
+                )
+                .child(
+                    label(
+                        "Body",
+                        row().child(field_box(p, &r.fields[&Body]).h(px(55.))),
+                    )
+                    .flex_none(),
+                ),
+        }
+    }
+}

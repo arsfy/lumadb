@@ -163,6 +163,9 @@ pub(super) fn btn(p: Theme, name: &str, label: &str, a: Action, cx: &Cx) -> Div 
     }
 }
 pub(super) fn primary(label: &str, a: Action, cx: &Cx) -> Div {
+    submit_button(label, a, false, cx)
+}
+pub(super) fn submit_button(label: &str, a: Action, danger: bool, cx: &Cx) -> Div {
     hit(
         row()
             .flex_none()
@@ -170,8 +173,8 @@ pub(super) fn primary(label: &str, a: Action, cx: &Cx) -> Div {
             .px(px(15.))
             .h(px(30.))
             .rounded(px(6.))
-            .bg(rgb(0x197ef4))
-            .hover(|d| d.bg(rgb(0x0869d8)))
+            .bg(rgb(if danger { 0xe33643 } else { 0x197ef4 }))
+            .hover(move |d| d.bg(rgb(if danger { 0xc82b39 } else { 0x0869d8 })))
             .text_color(rgb(0xffffff))
             .font_weight(FontWeight::MEDIUM)
             .child(label.to_owned()),
@@ -190,6 +193,41 @@ pub(super) fn field_box(p: Theme, input: &Input) -> Div {
         .border_color(p.line)
         .rounded(px(6.))
         .child(input.clone())
+}
+pub(super) fn checkbox(p: Theme, checked: bool, disabled: bool) -> Div {
+    row()
+        .justify_center()
+        .size(px(15.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(if checked && !disabled { p.blue } else { p.dim })
+        .when(checked, |r| {
+            r.bg(if disabled { p.hover } else { rgb(0x1485ff) })
+                .child(icon(
+                    "check",
+                    13.,
+                    if disabled { p.dim } else { rgb(0xffffff) },
+                ))
+        })
+}
+pub(super) fn sql_code(p: Theme, sql: &str, size: f32) -> Div {
+    let base = TextRun {
+        len: 0,
+        font: font("Menlo"),
+        color: p.ink.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    col()
+        .flex_none()
+        .text_size(px(size))
+        .line_height(px(size * 1.6))
+        .children(sql.lines().map(|line| {
+            div().flex_none().min_h(px(size * 1.6)).child(
+                StyledText::new(line.to_owned()).with_runs(input::highlight(line, &base, p.dark)),
+            )
+        }))
 }
 fn drag_area() -> Div {
     gap().h_full().on_mouse_down(MouseButton::Left, |e, w, _| {
@@ -273,7 +311,16 @@ impl Workspace {
                     |d| d.hover(move |d| d.bg(p.hover)),
                 )
                 .child(icon(name, 15., p.blue))
-                .child(div().truncate().child(t.title.clone()))
+                .child(
+                    div().truncate().child(
+                        t.designer
+                            .as_ref()
+                            .map_or_else(|| t.title.clone(), |d| d.title(cx)),
+                    ),
+                )
+                .when(t.designer.as_ref().is_some_and(|d| d.dirty(cx)), |d| {
+                    d.child(dot(p.blue, 6.))
+                })
                 .when(table || t.history, |d| {
                     d.child(
                         div()
@@ -492,16 +539,23 @@ impl Workspace {
             if !group.is_empty() {
                 let key = format!("group:{group}");
                 let open = self.opened.contains(&key) || search;
-                list = list.child(hit(
-                    self.tree_node(
-                        key.clone(),
-                        0,
-                        group,
-                        icon("folder", 18., p.blue),
-                        Some(open),
-                        false,
+                list = list.child(context(
+                    hit(
+                        self.tree_node(
+                            key.clone(),
+                            0,
+                            group,
+                            icon("folder", 18., p.blue),
+                            Some(open),
+                            false,
+                        ),
+                        Toggle(key),
+                        cx,
                     ),
-                    Toggle(key),
+                    vec![(
+                        "Remove Group…".into(),
+                        Remove(Removal::Group(group.to_string())),
+                    )],
                     cx,
                 ));
                 if !open {
@@ -564,6 +618,10 @@ impl Workspace {
                         ("Duplicate Connection".into(), Duplicate(idx)),
                         ("New Database".into(), Database(idx)),
                         ("New Connection".into(), NewConnection),
+                        (
+                            "Remove Connection…".into(),
+                            Remove(Removal::Connection(idx)),
+                        ),
                     ],
                     cx,
                 ));
@@ -606,6 +664,10 @@ impl Workspace {
                             ),
                             ("Dump SQL…".into(), Dump(t.clone(), None)),
                             ("New Database".into(), Database(idx)),
+                            (
+                                "Delete Database…".into(),
+                                Remove(Removal::Database(t.clone())),
+                            ),
                         ],
                         cx,
                     ));
@@ -702,40 +764,25 @@ impl Workspace {
                                     menu.push(("Rename…".into(), Rename(t.clone(), name.clone())));
                                     menu.push((
                                         "Duplicate Table…".into(),
-                                        TargetQuery(
-                                            t.clone(),
-                                            "Duplicate Table".into(),
-                                            format!(
-                                                "CREATE TABLE {} AS SELECT * FROM {};",
-                                                ident(&format!("{name}_copy")),
-                                                ident(name)
-                                            ),
-                                        ),
+                                        DuplicateTable(t.clone(), name.clone()),
                                     ));
                                     menu.push((
                                         "Dump SQL…".into(),
                                         Dump(t.clone(), Some(name.clone())),
                                     ));
-                                    if t == self.tab().target {
-                                        menu.extend([
-                                            (
-                                                "Empty Table…".into(),
-                                                Confirm(
-                                                    "Empty Table".into(),
-                                                    format!("DELETE FROM {};", ident(name)),
-                                                ),
-                                            ),
-                                            (
-                                                "Delete Table…".into(),
-                                                Confirm(
-                                                    "Delete Table".into(),
-                                                    format!("DROP TABLE {};", ident(name)),
-                                                ),
-                                            ),
-                                        ])
-                                    }
+                                    menu.push((
+                                        "Empty Table…".into(),
+                                        Remove(Removal::Empty(t.clone(), name.clone())),
+                                    ));
                                 }
                             }
+                            let removal = match category {
+                                "Queries" => Removal::Query(t.clone(), name.clone()),
+                                "Views" => Removal::View(t.clone(), name.clone()),
+                                "Indexes" => Removal::Index(t.clone(), name.clone()),
+                                _ => Removal::Table(t.clone(), name.clone()),
+                            };
+                            menu.push((format!("{}…", removal.title()), Remove(removal)));
                             list = list.child(context(hit(d, action, cx), menu, cx));
                         }
                     }
@@ -836,6 +883,13 @@ impl Render for Workspace {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         )));
         self.theme = p;
+        if let Some(d) = self.dialog.as_mut() {
+            d.focused = d
+                .fields
+                .iter()
+                .position(|(_, f)| f.read(cx).focus.is_focused(w));
+        }
+        self.load_design(cx);
         let tab = self.tab();
         let sql = tab.table.is_none() && !tab.history;
         let editor_height = self
@@ -925,17 +979,38 @@ impl Render for Workspace {
             .line_height(px(18.))
             .whitespace_nowrap()
             .on_key_down(cx.listener(Self::key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, cx| {
+                    // Text inputs receive focus directly, without dispatching a workspace action.
+                    if let Some(edit) = &s.edit
+                        && !edit.fields[edit.active].input.read(cx).focus.is_focused(w)
+                        && let Some(next) = w.focused(cx)
+                        && s.finish_edit(true, w, cx)
+                    {
+                        next.focus(w, cx);
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if let Some(which) = &s.drag {
                     let x = f32::from(e.position.x);
                     match which {
+                        Drag::Dialog(delta) => {
+                            if let Some(d) = s.dialog.as_mut() {
+                                d.offset = e.position - *delta;
+                            }
+                        }
+                        Drag::DesignerWidth(..) | Drag::DesignerRow(..) => {
+                            s.drag_design(e.position)
+                        }
                         Drag::Rows => s.scroll_rows(e.position.y),
                         Drag::Sidebar => s.settings.sidebar = x.clamp(200., 480.),
                         Drag::Split => s.editor_height = Some(f32::from(e.position.y) - 142.),
                         Drag::Column(k, base, start) => {
                             s.settings
                                 .widths
-                                .insert(k.clone(), (base + x - start).clamp(65., 700.));
+                                .insert(k.clone(), (base + x - start).clamp(56., 1400.));
                         }
                     }
                     cx.notify();
@@ -974,8 +1049,8 @@ impl Render for Workspace {
                     ),
             );
         }
-        if self.dialog.is_some() && self.editing_row().is_none() {
-            view = view.child(self.dialog_view(cx))
+        if self.dialog.is_some() {
+            view = view.child(self.dialog_view(width, height, cx))
         }
         if self.menu.is_some() {
             view = view.child(self.menu_view(width, height, cx))

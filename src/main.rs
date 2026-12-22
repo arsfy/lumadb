@@ -1,9 +1,16 @@
 mod db;
+mod design;
+mod dialogs;
 mod grid;
 mod input;
 mod panels;
+mod removal;
+mod row_edit;
+use removal::Removal;
+mod schema;
 #[cfg(test)]
 mod tests;
+mod transfer;
 mod ui;
 mod workspace;
 use db::{Output, Page, Schema, ident, literal, select};
@@ -51,6 +58,8 @@ struct Profile {
     user: String,
     databases: Vec<String>,
     group: String,
+    #[serde(default)]
+    options: HashMap<String, String>,
     #[serde(skip)]
     online: bool,
 }
@@ -72,6 +81,7 @@ impl Profile {
             port: port.into(),
             user: user.into(),
             group: String::new(),
+            options: Default::default(),
             databases: dbs.iter().map(|s| s.to_string()).collect(),
             online: false,
         }
@@ -168,13 +178,18 @@ struct Tab {
     editor: Input,
     history: bool,
     structure: bool,
+    designer: Option<design::Designer>,
     data: Output,
     error: String,
+    error_sql: String,
     messages: bool,
     selected: Option<(usize, usize)>,
     hidden: HashSet<usize>,
     scroll: UniformListScrollHandle,
+    horizontal: ScrollHandle,
+    filter: Option<grid::GridFilter>,
     log: bool,
+    log_expanded: bool,
     expanded: bool,
 }
 impl Tab {
@@ -194,13 +209,18 @@ impl Tab {
             editor: Field::new(cx, sql, "Enter SQL and press ⌘ Enter to run", true),
             history: false,
             structure: false,
+            designer: None,
             data: Output::default(),
             error: String::new(),
+            error_sql: String::new(),
             messages: false,
             selected: None,
             hidden: HashSet::new(),
             scroll: Default::default(),
+            horizontal: Default::default(),
+            filter: None,
             log: false,
+            log_expanded: false,
             expanded: false,
         }
     }
@@ -222,7 +242,9 @@ struct Workspace {
     editor_height: Option<f32>,
     drag: Option<Drag>,
     menu: Option<Menu>,
+    grid_menu_anchors: std::rc::Rc<std::cell::Cell<[Point<Pixels>; 2]>>,
     dialog: Option<Dialog>,
+    edit: Option<row_edit::Draft>,
     busy: Option<Arc<AtomicBool>>,
     notice: String,
     notice_id: usize,
@@ -234,17 +256,15 @@ enum Drag {
     Sidebar,
     Split,
     Rows,
+    DesignerWidth(usize, f32, f32),
+    DesignerRow(usize, f32),
+    Dialog(Point<Pixels>),
     Column(String, f32, f32),
 }
 #[derive(Clone)]
-enum Change {
-    Add,
-    Rename(String),
-    Index,
-}
-#[derive(Clone)]
 enum Action {
-    Alter(Change),
+    SchemaEdit(design::Cmd),
+    Panel(dialogs::Cmd),
     TargetQuery(Target, String, String),
     ClearSearch,
     NewQuery,
@@ -275,7 +295,7 @@ enum Action {
     Group,
     Info(usize),
     Rename(Target, String),
-    Confirm(String, String),
+    Remove(Removal),
     Copy(String),
     Filter(Option<usize>),
     ClearFilter,
@@ -287,10 +307,22 @@ enum Action {
     ResetColumns,
     Edit(Option<usize>, usize),
     Inline(usize, usize),
+    PickCell(usize, usize),
+    CellChoices,
+    CellValue(Option<String>),
+    ToggleSearch,
+    ToggleFilter,
+    FilterMenu,
+    FilterField(Option<usize>),
+    FilterValue(usize, String),
+    ApplyFilter,
+    SortBy(Option<(usize, bool)>),
+    ResetWidths,
     Delete(usize),
     Refresh,
     Design(bool),
     Log,
+    ExpandLog,
     Full,
     Messages(bool),
     Sidebar,
@@ -303,7 +335,7 @@ enum Action {
     PageMenu,
     ViewSql,
     Dump(Target, Option<String>),
-    ExportAs(bool, bool),
+    DuplicateTable(Target, String),
     Provider(usize),
     Submit,
     Cancel,
@@ -311,13 +343,17 @@ enum Action {
     FontSize(i32),
     Dense,
     OptionToggle,
-    AddColumn,
-    DropColumn(usize),
-    Preview,
     Noop,
 }
 use crate::Action::*;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuKind {
+    Plain,
+    Sort,
+    Columns,
+}
 struct Menu {
+    kind: MenuKind,
     pos: Point<Pixels>,
     entries: Vec<(String, Action)>,
     index: usize,
@@ -330,24 +366,30 @@ struct Dialog {
     info: String,
     error: String,
     option: bool,
+    page: usize,
+    advanced: bool,
+    offset: Point<Pixels>,
+    focused: Option<usize>,
+    transfer: Option<transfer::Transfer>,
 }
 #[derive(Clone)]
 enum Form {
-    Alter(String, Change),
+    CloseDraft(usize),
     Providers,
     Profile(Option<usize>, String),
     Database(usize),
     Group,
     Prefs,
     Save,
-    Filter(Option<usize>),
     PageSize,
-    Confirm(String),
+    Confirm(usize, String),
+    Remove(Removal),
     Rename(Target, String),
-    Row(Option<usize>),
-    NewTable,
-    Info,
+
+    Info(usize),
     Export,
+    Import,
+    DuplicateTable(Target, String),
 }
 fn main() {
     gpui_platform::application()

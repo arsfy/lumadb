@@ -1,0 +1,1303 @@
+use super::*;
+use anyhow::{Context as _, Result, ensure};
+
+#[derive(Clone)]
+pub enum Cmd {
+    Category(usize),
+    Appearance(Option<bool>),
+    FontMenu,
+    Density,
+    Advanced,
+    Password,
+    GroupInput,
+    Options(usize, Vec<String>),
+    Set(usize, String),
+    ChooseFile,
+    Include(Option<usize>),
+}
+use Cmd::*;
+pub fn database_options(p: &Profile) -> Vec<(&'static str, &str)> {
+    match p.kind.as_str() {
+        "PostgreSQL" => vec![
+            ("Owner", &p.user),
+            ("Collation Order", "C.UTF-8"),
+            ("Character Classification", "C.UTF-8"),
+            ("Template", "template1"),
+            ("Tablespace", "pg_default"),
+            ("Encoding", "UTF8"),
+            ("Connection Limit", "-1"),
+        ],
+        "MySQL" | "MariaDB" => vec![
+            ("Character Set", "utf8mb4"),
+            ("Collation", "utf8mb4_unicode_ci"),
+        ],
+        "SQLite" => vec![("Encoding", "UTF-8")],
+        "Redis" => vec![("Database index", "0")],
+        _ => vec![("Collection", "documents")],
+    }
+}
+pub fn secondary(p: Theme, label: &str, a: Action, cx: &Cx) -> Div {
+    btn(p, "", label, a, cx)
+        .justify_center()
+        .min_w(px(66.))
+        .px(px(14.))
+        .border_1()
+        .border_color(p.line)
+        .bg(p.input)
+        .h(px(31.))
+        .font_weight(FontWeight::MEDIUM)
+}
+pub fn muted(p: Theme, s: impl Into<String>) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(p.dim)
+        .whitespace_normal()
+        .child(s.into())
+}
+pub fn box_view(p: Theme) -> Div {
+    col()
+        .bg(p.alt)
+        .border_1()
+        .border_color(p.line)
+        .rounded(px(9.))
+        .overflow_hidden()
+}
+fn drag(d: Div, cx: &Cx) -> Div {
+    d.on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|s, e: &MouseDownEvent, _, _| {
+            if let Some(d) = &s.dialog {
+                s.drag = Some(Drag::Dialog(e.position - d.offset));
+            }
+        }),
+    )
+}
+fn control(p: Theme, label: &str, a: Action, cx: &Cx) -> Div {
+    hit(
+        row()
+            .h(px(30.))
+            .min_w(px(92.))
+            .gap(px(6.))
+            .px(px(10.))
+            .bg(p.input)
+            .border_1()
+            .border_color(p.line)
+            .rounded(px(6.))
+            .child(div().truncate().child(label.to_string()))
+            .child(gap())
+            .child(icon("chevron-down", 14., p.dim)),
+        a,
+        cx,
+    )
+}
+pub fn steps(p: Theme, names: &[&str], current: usize, wide: bool) -> Div {
+    let mut r = row()
+        .gap(px(8.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM);
+    for (i, name) in names.iter().enumerate() {
+        let c = if current == i { p.blue } else { p.dim };
+        if i > 0 {
+            r = r.child(if wide {
+                div().mx(px(5.)).w(px(30.)).h(px(1.)).bg(p.line)
+            } else {
+                div().mx(px(4.)).child(icon("chevron-right", 12., p.dim))
+            });
+        }
+        r = r
+            .child(
+                row()
+                    .justify_center()
+                    .rounded_full()
+                    .size(px(21.))
+                    .bg(if current == i { rgb(0x127bf4) } else { p.strip })
+                    .text_size(px(11.))
+                    .text_color(if current == i { rgb(0xffffff) } else { p.dim })
+                    .when_else(
+                        i < current,
+                        |r| r.child(icon("check", 12., p.blue)),
+                        |r| r.child((i + 1).to_string()),
+                    ),
+            )
+            .child(div().text_color(c).child(name.to_string()));
+    }
+    r
+}
+impl Dialog {
+    pub fn tab_order(&self) -> Vec<usize> {
+        match &self.kind {
+            Form::Profile(_, kind) => {
+                let mut order = vec![0];
+                if self.fields[2].0 == "New group name" {
+                    order.push(2);
+                }
+                if kind != "SQLite" {
+                    order.extend([3, 4, 5, 6]);
+                }
+                order.push(1);
+                if kind == "PostgreSQL" {
+                    order.push(7);
+                }
+                if self.advanced && kind != "SQLite" {
+                    order.push(9);
+                }
+                order
+            }
+            Form::Info(_) => vec![],
+            Form::Database(_) => self
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    matches!(
+                        f.0.as_str(),
+                        "Database Name" | "Connection Limit" | "Database index" | "Collection"
+                    )
+                })
+                .map(|(i, _)| i)
+                .collect(),
+            Form::Export | Form::Import => match self.page {
+                0 => vec![0],
+                1 => (4..self.fields.len()).collect(),
+                _ => vec![],
+            },
+            _ => (0..self.fields.len()).collect(),
+        }
+    }
+    pub fn val<'a>(&'a self, i: usize, cx: &'a App) -> &'a str {
+        &self.fields[i].1.read(cx).value
+    }
+    pub fn labeled(&self, i: usize, body: Div) -> Div {
+        col()
+            .flex_1()
+            .gap(px(5.))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(self.fields[i].0.clone()),
+            )
+            .child(body)
+    }
+    pub fn input(&self, i: usize, p: Theme, cx: &Cx) -> Div {
+        let f = &self.fields[i].1;
+        let password = matches!(self.kind, Form::Profile(..)) && i == 6;
+        let box_element = row()
+            .h(px(32.))
+            .px(px(9.))
+            .bg(p.input)
+            .border_1()
+            .border_color(p.line)
+            .rounded(px(7.))
+            .id(("dialog-field", i))
+            .when(self.focused == Some(i), |s| {
+                s.border_color(p.blue).shadow(vec![BoxShadow {
+                    inset: false,
+                    color: p.selected.into(),
+                    offset: Default::default(),
+                    blur_radius: px(0.),
+                    spread_radius: px(3.),
+                }])
+            })
+            .child(gap().h_full().child(f.clone()))
+            .when(password, |r| {
+                r.child(btn(
+                    p,
+                    if f.read(cx).masked { "eye" } else { "eye-off" },
+                    "",
+                    Panel(Password),
+                    cx,
+                ))
+            });
+        self.labeled(i, div().child(box_element))
+    }
+    pub fn combo(&self, i: usize, options: &[&str], p: Theme, cx: &Cx) -> Div {
+        self.labeled(
+            i,
+            control(
+                p,
+                self.val(i, cx),
+                Panel(Options(i, options.iter().map(|s| s.to_string()).collect())),
+                cx,
+            ),
+        )
+    }
+}
+impl Workspace {
+    pub(super) fn panel_edit(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Cx) {
+        let Some(d) = self.dialog.as_mut() else {
+            return;
+        };
+        match cmd {
+            Category(i) => {
+                d.page = i;
+                d.error.clear();
+                self.focus.focus(w, cx);
+            }
+            Appearance(a) => {
+                self.settings.dark = a;
+                self.persist(cx);
+            }
+            FontMenu => self.popup(
+                w,
+                [12, 13, 14, 15, 16, 18]
+                    .into_iter()
+                    .map(|n| (format!("{n} px"), FontSize(n - self.settings.font as i32)))
+                    .collect(),
+            ),
+            Density => self.popup(
+                w,
+                vec![
+                    (
+                        "Standard".into(),
+                        if self.settings.dense { Dense } else { Noop },
+                    ),
+                    (
+                        "Compact".into(),
+                        if self.settings.dense { Noop } else { Dense },
+                    ),
+                ],
+            ),
+            Advanced => d.advanced = !d.advanced,
+            GroupInput => {
+                let adding = d.fields[2].0 != "New group name";
+                d.fields[2].0 = if adding {
+                    "New group name"
+                } else {
+                    "Connection group"
+                }
+                .into();
+                d.fields[2].1.update(cx, |f, cx| {
+                    f.set(String::new(), cx);
+                    if adding {
+                        f.focus.focus(w, cx);
+                    }
+                });
+            }
+            Password => d.fields[6].1.update(cx, |f, cx| {
+                f.masked = !f.masked;
+                cx.notify();
+            }),
+            Options(i, opts) => self.popup(
+                w,
+                opts.into_iter()
+                    .map(|v| (v.clone(), Panel(Set(i, v))))
+                    .collect(),
+            ),
+            Set(i, v) => {
+                let v = if matches!(d.kind, Form::Profile(..)) && i == 2 && v == "Ungrouped" {
+                    String::new()
+                } else {
+                    v
+                };
+                d.fields[i].1.update(cx, |f, cx| f.set(v.clone(), cx));
+                if d.fields[i].0 == "Character Set" {
+                    d.fields[2]
+                        .1
+                        .update(cx, |f, cx| f.set(format!("{v}_unicode_ci"), cx));
+                }
+                if let Some(t) = d.transfer.as_mut() {
+                    t.changed = true;
+                }
+            }
+            ChooseFile => self.choose_file(cx),
+            Include(i) => {
+                if let Some(t) = &mut d.transfer {
+                    if let Some(i) = i {
+                        if !t.skip.remove(&i) {
+                            t.skip.insert(i);
+                        }
+                    } else {
+                        t.skip.clear();
+                    }
+                }
+            }
+        }
+    }
+    pub(super) fn duplicate_sql(
+        &self,
+        t: &Target,
+        old: &str,
+        name: &str,
+        rows: bool,
+    ) -> Result<String> {
+        let session = self.sessions.get(t).context("Connect first")?;
+        let ddl = session.schema.ddl.get(old).context("Table missing")?;
+        let start = ddl.find('(').context("No column definitions")?;
+        ensure!(
+            !ddl.to_uppercase().contains("VIRTUAL TABLE"),
+            "Cannot duplicate a virtual table"
+        );
+        let mut sql = format!("CREATE TABLE {} {};", ident(name), &ddl[start..]);
+        if rows {
+            let db = session.db.as_ref().context("Database busy")?;
+            let fields = db
+                .prepare("SELECT name FROM pragma_table_info(?1)")?
+                .query_map([old], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let names = fields
+                .iter()
+                .map(|s| ident(s))
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.push_str(&format!(
+                "\nINSERT INTO {} ({names}) SELECT {names} FROM {};",
+                ident(name),
+                ident(old)
+            ));
+        }
+        Ok(sql)
+    }
+    fn preferences(&self, d: &Dialog, cx: &Cx) -> Div {
+        let p = self.theme;
+        let categories = [
+            ("Appearance", "palette", 0x8960d9),
+            ("SQL Editor", "square-terminal", 0x2181ee),
+            ("Data Grid", "table-2", 0x13a58d),
+            ("Shortcuts", "keyboard", 0x788190),
+        ];
+        let mut side = col()
+            .w(px(180.))
+            .rounded_l(px(16.))
+            .h_full()
+            .flex_none()
+            .bg(p.head)
+            .border_r_1()
+            .border_color(p.line)
+            .px(px(10.))
+            .gap(px(2.))
+            .child(drag(
+                row()
+                    .h(px(50.))
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .child(hit(dot(rgb(0xff6059), 12.), Cancel, cx))
+                    .child(dot(p.line, 12.))
+                    .child(dot(p.line, 12.)),
+                cx,
+            ))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.dim)
+                    .mt(px(8.))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .child("Preferences"),
+            );
+        for (i, (name, symbol, color)) in categories.iter().enumerate() {
+            side = side.child(hit(
+                row()
+                    .id(("pref", i))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .h(px(33.))
+                    .rounded(px(7.))
+                    .when_else(
+                        d.page == i,
+                        |r| {
+                            r.bg(if p.dark { p.selected } else { rgb(0xe6f0ff) })
+                                .text_color(p.blue)
+                                .font_weight(FontWeight::MEDIUM)
+                        },
+                        |r| r.hover(move |s| s.bg(p.hover)),
+                    )
+                    .child(
+                        row()
+                            .size(px(21.))
+                            .justify_center()
+                            .rounded(px(5.))
+                            .bg(rgb(*color))
+                            .child(icon(symbol, 14., rgb(0xffffff))),
+                    )
+                    .child(*name),
+                Panel(Category(i)),
+                cx,
+            ));
+        }
+        let mut body = col().flex_1().p(px(22.)).gap(px(14.));
+        let setting = |name: &'static str, control: Div| {
+            box_view(p).bg(p.bg).child(
+                row()
+                    .h(px(44.))
+                    .px(px(13.))
+                    .child(name)
+                    .child(gap())
+                    .child(control),
+            )
+        };
+        match d.page {
+            0 => {
+                let mut cards = row().gap(px(7.));
+                for (theme, label, symbol) in [
+                    (None, "System", "monitor"),
+                    (Some(false), "Light", "sun"),
+                    (Some(true), "Dark", "moon"),
+                ] {
+                    let selected = self.settings.dark == theme;
+                    let color = if selected { p.blue } else { p.ink };
+                    let dark = theme == Some(true);
+                    let light = theme == Some(false);
+                    let edge = if dark {
+                        (0x975399, 0x173e94)
+                    } else {
+                        (0xfbb0d4, 0x377dff)
+                    };
+                    let mut mini = row()
+                        .w_full()
+                        .h(px(80.))
+                        .rounded(px(8.))
+                        .pt(px(13.))
+                        .px(px(13.))
+                        .bg(linear_gradient(
+                            135.,
+                            linear_color_stop(rgb(edge.0), 0.),
+                            linear_color_stop(rgb(edge.1), 1.),
+                        ))
+                        .child(
+                            row()
+                                .items_start()
+                                .justify_center()
+                                .h_full()
+                                .w(px(37.))
+                                .rounded_tl(px(5.))
+                                .pt(px(6.))
+                                .gap(px(2.))
+                                .bg(rgb(if dark { 0x2b3045 } else { 0xe1e6f4 }))
+                                .child(dot(rgb(0xff675f), 4.))
+                                .child(dot(rgb(0xffb01e), 4.))
+                                .child(dot(rgb(0x21c789), 4.)),
+                        );
+                    let mut content = col()
+                        .flex_1()
+                        .h_full()
+                        .rounded_tr(px(5.))
+                        .p(px(8.))
+                        .pt(px(10.))
+                        .gap(px(6.))
+                        .bg(rgb(if light { 0xffffff } else { 0x1e2130 }));
+                    for size in [48., 67., 55.] {
+                        content = content.child(div().w(px(size)).h(px(4.)).rounded_full().bg(
+                            rgb(if size == 48. {
+                                0x6597f1
+                            } else if light {
+                                0xd3dae6
+                            } else {
+                                0x5d6476
+                            }),
+                        ));
+                    }
+                    mini = mini.child(content);
+                    cards = cards.child(hit(
+                        col()
+                            .flex_1()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p(px(2.))
+                                    .border_2()
+                                    .border_color(if selected { p.blue } else { p.bar })
+                                    .rounded(px(12.))
+                                    .child(mini),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .text_color(color)
+                                    .text_size(px(12.))
+                                    .child(icon(symbol, 14., color))
+                                    .child(label)
+                                    .when(selected, |r| r.child(icon("check", 14., color))),
+                            ),
+                        Panel(Appearance(theme)),
+                        cx,
+                    ));
+                }
+                let system = self.settings.dark.is_none();
+                let toggle = hit(
+                    row()
+                        .w(px(31.))
+                        .h(px(18.))
+                        .p(px(2.))
+                        .rounded_full()
+                        .bg(if system { rgb(0x137cff) } else { p.dim })
+                        .when(system, |r| r.justify_end())
+                        .child(dot(rgb(0xffffff), 14.)),
+                    Panel(Appearance(system.then_some(p.dark))),
+                    cx,
+                );
+                body = body
+                    .child("Color scheme")
+                    .child(cards)
+                    .child(setting("Follow system appearance", toggle).mt(px(8.)))
+                    .child(muted(
+                        p,
+                        "System follows the light or dark appearance of your device.",
+                    ));
+            }
+            1 => {
+                body = body
+                    .child(setting(
+                        "Editor font size",
+                        control(
+                            p,
+                            &format!("{} px", self.settings.font),
+                            Panel(FontMenu),
+                            cx,
+                        ),
+                    ))
+                    .child("Preview")
+                    .child(box_view(p).bg(p.bg).p(px(16.)).child(ui::sql_code(
+                        p,
+                        "SELECT id, name\nFROM customers\nORDER BY name ASC\nLIMIT 50;",
+                        self.settings.font,
+                    )))
+                    .child(muted(p, "Applies to the editor and SQL previews."));
+            }
+            2 => {
+                let dense = self.settings.dense;
+                let mut grid = box_view(p);
+                for (i, name) in ["Customer", "Olivia Martin", "Jackson Lee", "Sophia Brown"]
+                    .iter()
+                    .enumerate()
+                {
+                    grid = grid.child(
+                        row()
+                            .h(px(if dense { 25. } else { 35. }))
+                            .border_b_1()
+                            .border_color(p.grid)
+                            .bg(if i == 0 { p.head } else { p.bg })
+                            .child(
+                                row()
+                                    .w(px(72.))
+                                    .h_full()
+                                    .pl(px(12.))
+                                    .mr(px(14.))
+                                    .border_r_1()
+                                    .border_color(p.grid)
+                                    .child(if i == 0 { "ID".into() } else { i.to_string() }),
+                            )
+                            .child(*name),
+                    );
+                }
+                body = body
+                    .child(setting(
+                        "Row height",
+                        control(
+                            p,
+                            if dense { "Compact" } else { "Standard" },
+                            Panel(Density),
+                            cx,
+                        ),
+                    ))
+                    .child("Preview")
+                    .child(grid);
+            }
+            _ => {
+                let mut list = box_view(p).bg(p.bg);
+                for (label, key) in [
+                    ("Run query", "⌘ Enter"),
+                    ("New query", "⌘ J"),
+                    ("Save query or review changes", "⌘ S"),
+                    ("Search objects", "⌘ K"),
+                    ("Preferences", "⌘ ,"),
+                    ("Move focused column grip", "⌥ ↑ / ↓"),
+                    ("Cancel editing", "Esc"),
+                ] {
+                    list = list.child(
+                        row()
+                            .px(px(14.))
+                            .h(px(40.))
+                            .border_b_1()
+                            .border_color(p.grid)
+                            .child(label)
+                            .child(gap())
+                            .child(
+                                div()
+                                    .rounded(px(4.))
+                                    .px(px(6.))
+                                    .bg(p.head)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .text_size(px(12.))
+                                    .child(key),
+                            ),
+                    );
+                }
+                body = body.child(list);
+            }
+        }
+        row()
+            .w(px(692.))
+            .h(px(446.))
+            .bg(p.bar)
+            .rounded(px(16.))
+            .child(side)
+            .child(
+                col()
+                    .h_full()
+                    .flex_1()
+                    .child(drag(
+                        row()
+                            .h(px(50.))
+                            .border_b_1()
+                            .border_color(p.line)
+                            .px(px(22.))
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(categories[d.page].0),
+                        cx,
+                    ))
+                    .child(body)
+                    .child(
+                        row()
+                            .h(px(54.))
+                            .border_t_1()
+                            .border_color(p.line)
+                            .px(px(22.))
+                            .gap(px(8.))
+                            .child(icon("settings-2", 14., p.dim))
+                            .child(muted(p, "Changes apply immediately"))
+                            .child(gap())
+                            .child(primary("Done", Submit, cx).min_w(px(66.))),
+                    ),
+            )
+    }
+
+    fn connection(&self, d: &Dialog, height: f32, cx: &Cx) -> Div {
+        let p = self.theme;
+        let details = matches!(d.kind, Form::Profile(..));
+        let edit = matches!(d.kind, Form::Profile(Some(_), _));
+        let header = drag(
+            row()
+                .h(px(62.))
+                .rounded_t(px(16.))
+                .flex_none()
+                .px(px(28.))
+                .gap(px(9.))
+                .bg(p.bar)
+                .border_b_1()
+                .border_color(p.line)
+                .child(icon("plug", 17., p.blue))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if edit {
+                            "Edit Connection"
+                        } else {
+                            "New Connection"
+                        }),
+                )
+                .child(gap())
+                .when(!edit, |r| {
+                    r.child(steps(
+                        p,
+                        &["Database", "Details"],
+                        usize::from(details),
+                        true,
+                    ))
+                    .child(vline(p))
+                })
+                .child(btn(p, "x", "", Cancel, cx)),
+            cx,
+        );
+        let mut footer = row()
+            .flex_none()
+            .h(px(65.))
+            .rounded_b(px(16.))
+            .bg(p.bar)
+            .border_t_1()
+            .border_color(p.line)
+            .px(px(28.))
+            .gap(px(9.));
+        let mut body = col().flex_none().px(px(26.)).py(px(18.)).gap(px(12.));
+        if let Form::Profile(_, kind) = &d.kind {
+            let v = |i| d.val(i, cx);
+            let file = kind == "SQLite";
+            let endpoint = if file {
+                v(1).to_string()
+            } else {
+                format!("{}@{}:{}", v(5), v(3), v(4))
+            };
+            let section = |name: &'static str| {
+                row()
+                    .gap(px(12.))
+                    .mt(px(3.))
+                    .text_color(p.dim)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name)
+                    .child(gap().h(px(1.)).bg(p.grid))
+            };
+            let pair = || row().gap(px(20.));
+            body = body
+                .child(
+                    row()
+                        .pb(px(15.))
+                        .border_b_1()
+                        .border_color(p.grid)
+                        .gap(px(12.))
+                        .child(self.logo(kind, 32., true))
+                        .child(
+                            col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(16.))
+                                        .child(kind.clone()),
+                                )
+                                .child(muted(p, endpoint).font_family("Menlo").text_size(px(11.5))),
+                        )
+                        .child(gap())
+                        .when(!edit, |r| {
+                            r.child(
+                                btn(p, "", "Change engine", NewConnection, cx).text_color(p.blue),
+                            )
+                        }),
+                )
+                .child(pair().child(d.input(0, p, cx)).child({
+                    let adding = d.fields[2].0 == "New group name";
+                    let options = std::iter::once("Ungrouped".to_string())
+                        .chain(self.settings.groups.iter().cloned())
+                        .collect();
+                    row()
+                        .flex_1()
+                        .gap(px(4.))
+                        .child(if adding {
+                            d.input(2, p, cx)
+                        } else {
+                            d.labeled(
+                                2,
+                                control(
+                                    p,
+                                    if v(2).is_empty() { "Ungrouped" } else { v(2) },
+                                    Panel(Options(2, options)),
+                                    cx,
+                                ),
+                            )
+                        })
+                        .child(
+                            btn(
+                                p,
+                                if adding { "x" } else { "folder-plus" },
+                                "",
+                                Panel(GroupInput),
+                                cx,
+                            )
+                            .mt(px(22.)),
+                        )
+                }));
+            if file {
+                body = body
+                    .child(section("Local database"))
+                    .child(d.input(1, p, cx));
+            } else {
+                body = body
+                    .child(section("Server and authentication"))
+                    .child(
+                        pair()
+                            .child(d.input(3, p, cx).flex_grow(3.))
+                            .child(d.input(4, p, cx)),
+                    )
+                    .child(pair().child(d.input(5, p, cx)).child(d.input(6, p, cx)))
+                    .child(
+                        pair()
+                            .child(d.input(1, p, cx))
+                            .when(kind == "PostgreSQL", |r| r.child(d.input(7, p, cx))),
+                    )
+                    .child(hit(
+                        row()
+                            .gap(px(8.))
+                            .border_t_1()
+                            .border_color(p.grid)
+                            .pt(px(11.))
+                            .mt(px(2.))
+                            .text_color(p.blue)
+                            .child(icon("sliders-horizontal", 14., p.blue))
+                            .child("Advanced")
+                            .child(gap())
+                            .child(muted(p, format!("SSL {} · Timeout {}s", v(8), v(9))))
+                            .child(icon(
+                                if d.advanced {
+                                    "chevron-up"
+                                } else {
+                                    "chevron-down"
+                                },
+                                13.,
+                                p.blue,
+                            )),
+                        Panel(Advanced),
+                        cx,
+                    ));
+                if d.advanced {
+                    body = body.child(
+                        pair()
+                            .child(d.combo(
+                                8,
+                                &[
+                                    "Disabled",
+                                    "Preferred",
+                                    "Required",
+                                    "Verify CA",
+                                    "Verify Full",
+                                ],
+                                p,
+                                cx,
+                            ))
+                            .child(d.input(9, p, cx)),
+                    );
+                }
+            }
+            body = body.child(
+                row()
+                    .gap(px(9.))
+                    .child(icon("info", 14., p.dim))
+                    .child(muted(p, &d.info)),
+            );
+            footer = footer
+                .child(
+                    btn(p, "plug", "Check Settings", Check, cx)
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.input)
+                        .px(px(14.))
+                        .h(px(31.)),
+                )
+                .child(hit(
+                    row()
+                        .gap(px(7.))
+                        .ml(px(7.))
+                        .text_size(px(12.))
+                        .child(ui::checkbox(p, d.option, false))
+                        .child("Connect after saving"),
+                    OptionToggle,
+                    cx,
+                ))
+                .child(gap())
+                .child(secondary(
+                    p,
+                    if edit { "Cancel" } else { "‹  Back" },
+                    if edit { Cancel } else { NewConnection },
+                    cx,
+                ))
+                .child(primary(&d.button, Submit, cx).h(px(32.)));
+        } else {
+            let mut cards = row().gap(px(12.)).mt(px(15.));
+            for (i, (engine, port, _)) in PROVIDERS.iter().enumerate() {
+                cards = cards.child(hit(
+                    col()
+                        .id(("provider", i))
+                        .flex_1()
+                        .h(px(129.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(p.line)
+                        .hover(move |s| s.border_color(p.blue).bg(p.alt))
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.))
+                        .child(self.logo(engine, 40., true))
+                        .child(
+                            div()
+                                .mt(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(*engine),
+                        )
+                        .child(
+                            muted(
+                                p,
+                                if port.is_empty() {
+                                    "Local file".into()
+                                } else {
+                                    format!("Port {port}")
+                                },
+                            )
+                            .text_size(px(11.5)),
+                        ),
+                    Provider(i),
+                    cx,
+                ));
+            }
+            body = body
+                .p(px(30.))
+                .gap(px(7.))
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .line_height(px(25.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Choose a database engine"),
+                )
+                .child(
+                    muted(
+                        p,
+                        "Select an engine to configure its connection and sidebar group.",
+                    )
+                    .text_size(px(13.)),
+                )
+                .child(cards);
+            footer = footer
+                .child(icon("info", 14., p.dim))
+                .child(muted(p, "Demo mode uses local sample data."))
+                .child(gap())
+                .child(secondary(p, "Cancel", Cancel, cx));
+        }
+        col()
+            .w(px(780.))
+            .child(header)
+            .child(
+                col()
+                    .max_h(px(height - 150.))
+                    .id("profile-form")
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .child(error(d))
+            .child(footer)
+    }
+    fn database(&self, d: &Dialog, i: usize, cx: &Cx) -> Div {
+        let p = self.theme;
+        let profile = &self.settings.profiles[i];
+        let mut body = col().gap(px(13.)).px(px(22.)).pb(px(18.)).child(
+            row()
+                .gap(px(9.))
+                .child(self.logo(&profile.kind, 23., profile.online))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(profile.name.clone()),
+                )
+                .child(icon("chevron-right", 12., p.dim))
+                .child(muted(p, &profile.kind))
+                .child(gap())
+                .child(
+                    div()
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .text_color(p.blue)
+                        .bg(p.selected)
+                        .text_size(px(11.))
+                        .child("Demo"),
+                ),
+        );
+        let info = matches!(d.kind, Form::Info(_));
+        let footer = footer(p)
+            .when_else(
+                info,
+                |r| {
+                    r.child(muted(p, "Session settings · No remote server"))
+                        .child(gap())
+                },
+                |r| r.child(gap()).child(secondary(p, "Cancel", Cancel, cx)),
+            )
+            .child(primary(&d.button, Submit, cx).min_w(px(66.)));
+        if info {
+            let pairs = |values: Vec<(&str, String)>| {
+                let mut grid = box_view(p);
+                for (i, pair) in values.chunks(2).enumerate() {
+                    let mut line = row()
+                        .h(px(34.))
+                        .when(i > 0, |r| r.border_t_1().border_color(p.line));
+                    for (j, (k, val)) in pair.iter().enumerate() {
+                        line = line.child(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .px(px(10.))
+                                .when(j > 0, |r| r.border_l_1().border_color(p.line))
+                                .child(muted(p, *k))
+                                .child(gap())
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(val.clone()),
+                                ),
+                        );
+                    }
+                    grid = grid.child(line);
+                }
+                grid
+            };
+            let opt = |label: &str, fallback: &str| {
+                profile
+                    .options
+                    .get(label)
+                    .map_or_else(|| fallback.to_owned(), Clone::clone)
+            };
+            let db = d.val(0, cx);
+            let connection = if profile.kind == "SQLite" {
+                vec![("File", db.into()), ("Engine", "SQLite · Local".into())]
+            } else {
+                vec![
+                    ("Host", profile.host.clone()),
+                    ("Port", profile.port.clone()),
+                    ("User", profile.user.clone()),
+                    ("SSL mode", opt("SSL mode", "Preferred")),
+                    ("Timeout", format!("{} s", opt("Timeout", "30"))),
+                    ("Engine", "SQLite · Local".into()),
+                ]
+            };
+            let mut options = database_options(profile)
+                .into_iter()
+                .map(|(k, v)| (k, opt(&format!("{db}/{k}"), v)))
+                .collect::<Vec<_>>();
+            if profile.kind == "PostgreSQL" {
+                options.insert(0, ("Schema", opt("Schema", "public")));
+            }
+            body = body
+                .child(pairs(connection))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(icon("database", 15., p.blue))
+                        .child("Database")
+                        .child(gap())
+                        .child(
+                            control(p, db, Panel(Options(0, profile.databases.clone())), cx)
+                                .w(px(307.)),
+                        ),
+                )
+                .child(pairs(options));
+        } else {
+            let field = |i: usize| {
+                let choices: &[&str] = match d.fields[i].0.as_str() {
+                    "Owner" => &[&profile.user, "postgres", "admin"],
+                    "Collation Order" | "Character Classification" => {
+                        &["C.UTF-8", "C", "en_US.UTF-8"]
+                    }
+                    "Template" => &["template1", "template0"],
+                    "Tablespace" => &["pg_default", "pg_global"],
+                    "Encoding" => &["UTF8", "UTF-8", "LATIN1"],
+                    "Character Set" => &["utf8mb4", "utf8", "latin1"],
+                    "Collation" => &[
+                        "utf8mb4_unicode_ci",
+                        "utf8mb4_general_ci",
+                        "utf8mb4_bin",
+                        "utf8_general_ci",
+                        "latin1_swedish_ci",
+                    ],
+                    _ => &[],
+                };
+                if choices.is_empty() {
+                    d.input(i, p, cx)
+                } else {
+                    d.combo(i, choices, p, cx)
+                }
+            };
+            let mut i = 0;
+            if d.fields.len() % 2 == 1 {
+                body = body.child(field(0).flex_none());
+                i += 1;
+            }
+            while i < d.fields.len() {
+                body = body.child(row().gap(px(14.)).child(field(i)).child(field(i + 1)));
+                i += 2;
+            }
+            body=body.child(row().gap(px(8.)).child(icon("info",14.,p.dim)).child(muted(p,"Creates an empty local database. Server options are stored with this profile.")));
+        }
+        col()
+            .w(px(596.))
+            .child(heading(p, d, cx))
+            .child(body)
+            .child(error(d))
+            .child(footer)
+    }
+    fn small_dialog(&self, d: &Dialog, height: f32, cx: &Cx) -> Div {
+        let p = self.theme;
+        let mut body = col()
+            .gap(px(13.))
+            .px(px(24.))
+            .pt(px(6.))
+            .pb(px(6.))
+            .flex_none();
+        let danger;
+        let mut button = d.button.clone();
+        let preview = |sql: &str| {
+            box_view(p).bg(p.head).p(px(10.)).child(
+                col()
+                    .max_h(px(150.))
+                    .id("change-preview")
+                    .overflow_y_scroll()
+                    .overflow_x_scroll()
+                    .child(ui::sql_code(p, sql, 12.)),
+            )
+        };
+        match &d.kind {
+            Form::Remove(object) => {
+                let (context, message) = object.description(self);
+                danger = !matches!(object, Removal::Group(_));
+                if !context.is_empty() {
+                    body = body.child(muted(p, context));
+                }
+                body = body.child(div().whitespace_normal().child(message));
+                if let Some((_, sql)) = object.sql() {
+                    body = body.child(preview(&sql));
+                }
+            }
+            Form::CloseDraft(_) => {
+                danger = true;
+                body = body.child(div().whitespace_normal().child(d.info.clone()));
+            }
+            Form::Confirm(_, sql) => {
+                danger = true;
+                button = d.title.clone();
+                body = body
+                    .child(muted(
+                        p,
+                        format!(
+                            "{} / {}",
+                            self.tab().target.db,
+                            self.tab()
+                                .data
+                                .editable
+                                .as_ref()
+                                .map_or("", |s| s.table.as_str())
+                        ),
+                    ))
+                    .child("Delete this row from the table?")
+                    .child(preview(sql));
+            }
+            Form::Rename(t, old) | Form::DuplicateTable(t, old) => {
+                danger = false;
+                let dup = matches!(d.kind, Form::DuplicateTable(..));
+                let name = d.val(0, cx);
+                body = body.child(muted(p, format!("{} / {old}", t.db)));
+                if dup {
+                    body=body.child(div().whitespace_normal().child("Copies columns and table constraints. Separate indexes and triggers stay on the original."));
+                }
+                body = body.child(d.input(0, p, cx).flex_none());
+                if dup {
+                    body = body.child(hit(
+                        row()
+                            .gap(px(8.))
+                            .child(ui::checkbox(p, d.option, false))
+                            .child("Copy rows with table structure"),
+                        OptionToggle,
+                        cx,
+                    ));
+                }
+                let sql = if dup {
+                    self.duplicate_sql(t, old, name, d.option)
+                        .unwrap_or_default()
+                } else {
+                    format!("ALTER TABLE {} RENAME TO {};", ident(old), ident(name))
+                };
+                body = body.child(preview(&sql));
+            }
+            _ => {
+                for i in 0..d.fields.len() {
+                    body = body.child(d.input(i, p, cx).flex_none());
+                }
+                if !d.info.is_empty() {
+                    body = body.child(muted(p, &d.info).line_height(px(22.)));
+                }
+                danger = false;
+            }
+        }
+        col()
+            .w(px(422.))
+            .child(heading(p, d, cx))
+            .child(
+                col()
+                    .max_h(px(height - 175.))
+                    .id("dialog-body")
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .child(error(d))
+            .child(
+                row()
+                    .gap(px(9.))
+                    .px(px(24.))
+                    .pt(px(12.))
+                    .pb(px(24.))
+                    .justify_end()
+                    .child(secondary(p, "Cancel", Cancel, cx))
+                    .child(
+                        ui::submit_button(&button, Submit, danger, cx)
+                            .min_w(px(66.))
+                            .h(px(33.)),
+                    ),
+            )
+    }
+    pub(super) fn dialog_view(&self, width: f32, height: f32, cx: &Cx) -> Div {
+        let p = self.theme;
+        let d = self.dialog.as_ref().unwrap();
+        let content = match d.kind {
+            Form::Prefs => self.preferences(d, cx),
+            Form::Providers | Form::Profile(..) => self.connection(d, height, cx),
+            Form::Info(i) | Form::Database(i) => self.database(d, i, cx),
+            Form::Export | Form::Import => self.transfer_view(d, height, cx),
+            _ => self.small_dialog(d, height, cx),
+        };
+        let dx = f32::from(d.offset.x).clamp(-width * 0.22, width * 0.22);
+        let dy = f32::from(d.offset.y).clamp(-height * 0.18, height * 0.18);
+        let frame = col()
+            .relative()
+            .left(px(dx))
+            .top(px(dy))
+            .max_h(px(height - 12.))
+            .bg(p.bg)
+            .rounded(px(16.))
+            .shadow_xl()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(content);
+        row()
+            .absolute()
+            .inset_0()
+            .justify_center()
+            .bg(rgba(0x0a112356))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, cx| s.action(Cancel, w, cx)),
+            )
+            .child(frame)
+    }
+}
+pub fn heading(p: Theme, d: &Dialog, cx: &Cx) -> Div {
+    drag(
+        row()
+            .flex_none()
+            .h(px(56.))
+            .pt(px(6.))
+            .px(px(23.))
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(d.title.clone()),
+            )
+            .child(gap())
+            .child(btn(p, "x", "", Cancel, cx)),
+        cx,
+    )
+}
+pub fn footer(p: Theme) -> Div {
+    row()
+        .flex_none()
+        .h(px(55.))
+        .rounded_b(px(16.))
+        .border_t_1()
+        .border_color(p.line)
+        .bg(p.bar)
+        .px(px(22.))
+        .gap(px(8.))
+}
+pub fn error(d: &Dialog) -> Div {
+    div().when(!d.error.is_empty(), |r| {
+        r.px(px(23.))
+            .py(px(5.))
+            .whitespace_normal()
+            .text_color(rgb(0xe34853))
+            .child(d.error.clone())
+    })
+}

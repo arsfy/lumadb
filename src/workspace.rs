@@ -44,7 +44,9 @@ impl Workspace {
             editor_height: None,
             drag: None,
             menu: None,
+            grid_menu_anchors: Default::default(),
             dialog: None,
+            edit: None,
             busy: None,
             notice: String::new(),
             notice_id: 0,
@@ -172,27 +174,46 @@ impl Workspace {
                     match result {
                         Ok(data) => {
                             tab.error.clear();
+                            tab.error_sql.clear();
                             if !keep {
-                                if tab.data.source != data.source
-                                    || tab.data.cols.len() != data.cols.len()
-                                {
-                                    tab.hidden.clear()
+                                let same_grid = tab.data.source == data.source
+                                    && tab
+                                        .data
+                                        .cols
+                                        .iter()
+                                        .map(|c| &c.name)
+                                        .eq(data.cols.iter().map(|c| &c.name));
+                                if !same_grid {
+                                    tab.filter = None;
+                                    tab.hidden.clear();
+                                    tab.horizontal.set_offset(Point::default());
                                 }
+                                if !same_grid || tab.data.page != data.page {
+                                    tab.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                                }
+                                tab.selected =
+                                    tab.selected.filter(|_| same_grid).and_then(|(r, c)| {
+                                        let previous = tab.data.editable.as_ref()?;
+                                        let id = previous.ids.get(r)?;
+                                        let current = data.editable.as_ref()?;
+                                        current.ids.iter().position(|k| k == id).map(|row| (row, c))
+                                    });
                                 tab.messages = data.cols.is_empty();
                                 tab.data = data;
-                                tab.selected = None;
-                                tab.scroll.scroll_to_item(0, ScrollStrategy::Top);
                             } else {
                                 tab.log = true;
                             }
                         }
                         Err(e) => {
                             tab.error = e.to_string();
+                            tab.error_sql = session.history[0].sql.clone();
                             tab.messages = true;
                         }
                     }
                 }
-                if s.tab().id != id && s.tab().table.is_some() {
+                if s.tab().id == id && !keep && s.tab().error.is_empty() {
+                    s.apply_filter(cx);
+                } else if s.tab().id != id && s.tab().table.is_some() {
                     s.refresh(cx);
                 } else if keep && s.tab().id == id && s.tab().target == target {
                     if !s.tab().error.is_empty() {
@@ -213,7 +234,9 @@ impl Workspace {
         let tab = self.tab();
         if !tab.data.source.is_empty() {
             self.run(tab.data.source.clone(), tab.data.page.clone(), false, cx)
-        } else if let Some(t) = &tab.table {
+        } else if let Some(t) = &tab.table
+            && !t.is_empty()
+        {
             self.run(select(t), self.first(), false, cx)
         }
     }
@@ -225,7 +248,7 @@ impl Workspace {
     pub(super) fn activate(&mut self, i: usize, cx: &mut Cx) {
         self.active = i;
         self.tab_scroll.scroll_to_item(i);
-        if let Some(name) = self.tab().table.clone() {
+        if let Some(name) = self.tab().table.clone().filter(|n| !n.is_empty()) {
             self.selected_node = format!("{}{name}", self.tab().target.key());
             if self.busy.is_none() {
                 self.refresh(cx)
@@ -247,17 +270,16 @@ impl Workspace {
     pub(super) fn popup(&mut self, w: &Window, entries: Vec<(String, Action)>) {
         if !entries.is_empty() {
             self.menu = Some(Menu {
+                kind: MenuKind::Plain,
                 pos: w.mouse_position(),
                 entries,
                 index: 0,
             })
         }
     }
-    pub(super) fn action(&mut self, action: Action, w: &mut Window, cx: &mut Cx) {
-        self.menu = None;
-        if self.editing_row().is_some() && !matches!(action, Submit | Cancel) {
-            self.panel_action(Submit, w, cx);
-            cx.notify();
+    pub(super) fn action(&mut self, mut action: Action, w: &mut Window, cx: &mut Cx) {
+        let previous_menu = self.menu.take();
+        if !self.before_grid_action(&mut action, w, cx) {
             return;
         }
         let target = self.tab().target.clone();
@@ -271,7 +293,7 @@ impl Workspace {
                     | Edit(..)
                     | Delete(_)
                     | Filter(_)
-                    | Confirm(..)
+                    | Remove(_)
                     | SortMenu
                     | Columns
                     | PageMenu
@@ -290,16 +312,13 @@ impl Workspace {
         }
         let mut page = out.page.clone();
         match action {
-            Inline(r, c) => {
-                self.panel_action(Edit(Some(r), c), w, cx);
-                if let Some(d) = self.dialog.as_mut()
-                    && self.tabs[self.active].hidden.is_empty()
-                {
-                    d.option = true;
-                    for (_, f) in &d.fields {
-                        cx.observe(f, |_, _, cx| cx.notify()).detach()
-                    }
-                }
+            Inline(r, c) => self.begin_edit(Some(r), c, w, cx),
+            Edit(r, c) => self.begin_edit(r, c, w, cx),
+            CellChoices => self.cell_choices(w),
+            CellValue(value) => self.set_cell(value, w, cx),
+            PickCell(r, c) => {
+                self.focus.focus(w, cx);
+                self.tab_mut().selected = Some((r, c));
             }
             TargetQuery(t, name, sql) => self.query(t, name, sql, cx),
             ClearSearch => self.search.update(cx, |f, cx| f.set(String::new(), cx)),
@@ -335,7 +354,17 @@ impl Workspace {
                 }
                 self.tab_mut().structure = structure;
             }
-            Design(v) => self.tab_mut().structure = v,
+            Design(v) => {
+                self.focus.focus(w, cx);
+                if v && self.tab().designer.as_ref().is_some_and(|d| !d.dirty(cx)) {
+                    self.tab_mut().designer = None;
+                }
+                self.tab_mut().structure = v;
+            }
+            NewTable => self.new_design(w, cx),
+            SchemaEdit(cmd) => self.schema_edit(cmd, w, cx),
+            Panel(cmd) => self.panel_edit(cmd, w, cx),
+            Save if self.tab().structure => self.schema_edit(design::Cmd::Apply, w, cx),
             ViewSql => {
                 let sql = if let Some(t) = &self.tab().table {
                     select(t)
@@ -346,6 +375,13 @@ impl Workspace {
             }
             Switch(i) => self.activate(i, cx),
             Close(i) => {
+                if self.tabs[i].designer.as_ref().is_some_and(|d| d.dirty(cx)) {
+                    let mut d = Dialog::new(Form::CloseDraft(i), "Close Tab", "Discard");
+                    d.info = "Discard unsaved structure changes and close this tab?".into();
+                    self.dialog = Some(d);
+                    cx.notify();
+                    return;
+                }
                 if self.tabs.len() == 1 {
                     self.query(target, String::new(), String::new(), cx);
                 }
@@ -400,7 +436,9 @@ impl Workspace {
                     let tab = self.tab_mut();
                     tab.target = t;
                     tab.data = Output::default();
+                    tab.filter = None;
                     tab.error.clear();
+                    tab.error_sql.clear();
                     tab.selected = None;
                     tab.hidden.clear();
                     tab.messages = false;
@@ -514,68 +552,124 @@ impl Workspace {
                 items.push(("Custom…".into(), Limit(0)));
                 self.popup(w, items)
             }
-            ClearFilter => {
-                page.filter.clear();
-                page.field = None;
-                page.index = 0;
-                self.repage(page, cx)
+            Filter(field) => self.open_filter(field, None, w, cx),
+            FilterValue(i, value) => self.open_filter(Some(i), Some(value), w, cx),
+            FilterMenu => {
+                let mut items = vec![("All columns".to_string(), FilterField(None))];
+                items.extend(
+                    out.cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (c.name.clone(), FilterField(Some(i)))),
+                );
+                self.popup(w, items)
             }
-            SortMenu => self.popup(
-                w,
-                out.cols
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| (c.name.clone(), Sort(i)))
-                    .collect(),
-            ),
+            FilterField(field) => {
+                if let Some(f) = self.tab_mut().filter.as_mut() {
+                    f.field = field;
+                    f.input.read(cx).focus.clone().focus(w, cx);
+                    self.apply_filter(cx)
+                }
+            }
+            ToggleSearch | ToggleFilter => {
+                let by_column = matches!(action, ToggleFilter);
+                if self
+                    .tab()
+                    .filter
+                    .as_ref()
+                    .is_some_and(|f| !by_column || f.field.is_some())
+                {
+                    self.action(ClearFilter, w, cx);
+                } else {
+                    let first = (0..out.cols.len()).find(|i| !self.tab().hidden.contains(i));
+                    self.open_filter(if by_column { first } else { None }, None, w, cx);
+                }
+            }
+            ApplyFilter => self.apply_filter(cx),
+            ClearFilter => {
+                self.focus.focus(w, cx);
+                self.tab_mut().filter = None;
+                self.apply_filter(cx)
+            }
+            SortMenu => {
+                let mut items = Vec::new();
+                for (i, col) in out.cols.iter().enumerate() {
+                    for desc in [false, true] {
+                        items.push((col.name.clone(), SortBy(Some((i, desc)))));
+                    }
+                }
+                items.push(("Clear Sort".into(), SortBy(None)));
+                self.popup(w, items);
+                if let Some(menu) = &mut self.menu {
+                    menu.kind = MenuKind::Sort;
+                    menu.pos = self.grid_menu_anchors.get()[0];
+                    menu.index = page.sort.map_or(0, |(i, desc)| 2 * i + usize::from(desc));
+                }
+            }
             Sort(i) => {
-                page.sort = Some((i, page.sort == Some((i, false))));
+                let sort = match page.sort {
+                    Some((c, true)) if c == i => None,
+                    Some((c, false)) if c == i => Some((i, true)),
+                    _ => Some((i, false)),
+                };
+                self.action(SortBy(sort), w, cx);
+            }
+            SortBy(sort) => {
+                page.sort = sort;
                 page.index = 0;
-                self.repage(page, cx)
+                self.repage(page, cx);
             }
             Columns => {
                 let mut items: Vec<_> = out
                     .cols
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| {
-                        (
-                            format!(
-                                "{} {}",
-                                if self.tab().hidden.contains(&i) {
-                                    "  "
-                                } else {
-                                    "✓"
-                                },
-                                c.name
-                            ),
-                            Hide(i),
-                        )
-                    })
+                    .map(|(i, c)| (c.name.clone(), Hide(i)))
                     .collect();
-                items.push(("Reset Columns".into(), ResetColumns));
+                items.push(("Show All".into(), ResetColumns));
+                items.push(("Reset Column Widths".into(), ResetWidths));
                 self.popup(w, items);
+                if let Some(menu) = &mut self.menu {
+                    menu.kind = MenuKind::Columns;
+                    menu.pos = self.grid_menu_anchors.get()[1];
+                }
             }
             Hide(i) => {
                 let tab = self.tab_mut();
                 if !tab.hidden.remove(&i) && tab.hidden.len() + 1 < tab.data.cols.len() {
                     tab.hidden.insert(i);
+                    if let Some((r, c)) = tab.selected
+                        && c == i
+                    {
+                        tab.selected = (0..tab.data.cols.len())
+                            .find(|n| !tab.hidden.contains(n))
+                            .map(|n| (r, n));
+                    }
+                }
+                if let Some(mut menu) = previous_menu.filter(|m| m.kind == MenuKind::Columns) {
+                    menu.index = i;
+                    self.menu = Some(menu);
                 }
             }
-            ResetColumns => {
-                self.tab_mut().hidden.clear();
-                self.settings.widths.clear();
-                self.persist(cx)
+            ResetColumns => self.tab_mut().hidden.clear(),
+            ResetWidths => self.reset_widths(cx),
+            Log => {
+                self.tab_mut().log = !self.tab().log;
+                self.tab_mut().log_expanded = false;
             }
-            Log => self.tab_mut().log = !self.tab().log,
-            Full => self.tab_mut().expanded = !self.tab().expanded,
+            ExpandLog => self.tab_mut().log_expanded = !self.tab().log_expanded,
+            Full => {
+                self.tab_mut().expanded = !self.tab().expanded;
+                if self.tab().table.is_some() {
+                    self.sidebar = !self.tab().expanded;
+                }
+            }
             Messages(v) => self.tab_mut().messages = v,
             Copy(v) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(v));
                 self.toast("Copied", cx)
             }
-            Import => self.import(cx),
-            ExportAs(json, all) => self.export(json, all, cx),
+
             Noop => {}
             other => self.panel_action(other, w, cx),
         }
@@ -584,9 +678,24 @@ impl Workspace {
     pub(super) fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx) {
         let k = &e.keystroke;
         let cmd = k.modifiers.platform || k.modifiers.control;
+        let selected = self
+            .tab()
+            .selected
+            .filter(|_| self.focus.is_focused(w) && !self.tab().messages && !self.tab().structure);
         let action = if let Some(menu) = &mut self.menu {
             let n = menu.entries.len();
             match k.key.as_str() {
+                "left" | "right" if menu.kind == MenuKind::Sort && menu.index < n - 1 => {
+                    menu.index = menu.index / 2 * 2 + usize::from(k.key == "right");
+                    Noop
+                }
+                "up" | "down" if menu.kind == MenuKind::Sort => {
+                    let rows = n / 2 + 1;
+                    let delta = if k.key == "up" { rows - 1 } else { 1 };
+                    let row = (menu.index / 2 + delta) % rows;
+                    menu.index = (2 * row + menu.index % 2).min(n - 1);
+                    Noop
+                }
                 "up" => {
                     menu.index = (menu.index + n - 1) % n;
                     Noop
@@ -596,21 +705,40 @@ impl Workspace {
                     Noop
                 }
                 "enter" => menu.entries[menu.index].1.clone(),
-                _ => Cancel,
+                _ => {
+                    self.menu = None;
+                    Noop
+                }
+            }
+        } else if let Some(edit) = &self.edit {
+            match k.key.as_str() {
+                "escape" => Cancel,
+                "enter" => Submit,
+                "s" if cmd => Submit,
+                "tab" => {
+                    let next = edit.move_focus(k.modifiers.shift);
+                    self.focus_cell(next, w, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "j" | "t" if cmd => NewQuery,
+                "w" if cmd => Close(self.active),
+                _ => return,
             }
         } else if let Some(dialog) = &self.dialog {
             match k.key.as_str() {
                 "escape" => Cancel,
                 "enter" | "s" if k.key == "enter" || cmd => Submit,
                 "tab" => {
-                    let fields = &dialog.fields;
-                    if !fields.is_empty() {
-                        let n = fields.len();
-                        let idx = fields
+                    let order = dialog.tab_order();
+                    let n = order.len();
+                    if n > 0 {
+                        let idx = order
                             .iter()
-                            .position(|(_, f)| f.read(cx).focus.is_focused(w))
-                            .unwrap_or(0);
-                        fields[(idx + if k.modifiers.shift { n - 1 } else { 1 }) % n]
+                            .position(|&i| dialog.fields[i].1.read(cx).focus.is_focused(w));
+                        let next =
+                            idx.map_or(0, |i| (i + if k.modifiers.shift { n - 1 } else { 1 }) % n);
+                        dialog.fields[order[next]]
                             .1
                             .read(cx)
                             .focus
@@ -623,8 +751,26 @@ impl Workspace {
                 }
                 _ => return,
             }
+        } else if self
+            .tab()
+            .filter
+            .as_ref()
+            .is_some_and(|f| f.input.read(cx).focus.is_focused(w))
+            && matches!(k.key.as_str(), "enter" | "escape")
+        {
+            if k.key == "escape" {
+                ClearFilter
+            } else {
+                ApplyFilter
+            }
+        } else if self.tab().structure && k.key == "escape" {
+            SchemaEdit(design::Cmd::Select(None))
+        } else if self.tab().structure && k.modifiers.alt && matches!(k.key.as_str(), "up" | "down")
+        {
+            SchemaEdit(design::Cmd::Move(if k.key == "up" { -1 } else { 1 }))
         } else if cmd {
             match k.key.as_str() {
+                "f" if !self.tab().structure && !self.tab().data.cols.is_empty() => Filter(None),
                 "j" | "t" => NewQuery,
                 "enter" if self.tab().table.is_none() && !self.tab().history => Run,
                 "s" => Save,
@@ -637,8 +783,8 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
-                "c" if self.tab().selected.is_some() => {
-                    let (r, c) = self.tab().selected.unwrap();
+                "c" if selected.is_some() => {
+                    let (r, c) = selected.unwrap();
                     Copy(self.tab().data.visible(r, c))
                 }
                 "q" => {
@@ -663,8 +809,28 @@ impl Workspace {
                 {
                     Connect(self.selected_node[1..].parse().unwrap())
                 }
-                "enter" if self.tab().selected.is_some() => {
-                    let (r, c) = self.tab().selected.unwrap();
+                "up" | "down" | "left" | "right" if selected.is_some() => {
+                    let tab = self.tab();
+                    let (r, c) = selected.unwrap();
+                    let cell = match k.key.as_str() {
+                        "up" => (r.saturating_sub(1), c),
+                        "down" => ((r + 1).min(tab.data.rows.len() - 1), c),
+                        "left" => (
+                            r,
+                            (0..c).rev().find(|i| !tab.hidden.contains(i)).unwrap_or(c),
+                        ),
+                        _ => (
+                            r,
+                            (c + 1..tab.data.cols.len())
+                                .find(|i| !tab.hidden.contains(i))
+                                .unwrap_or(c),
+                        ),
+                    };
+                    self.reveal_cell(cell.0, cell.1);
+                    PickCell(cell.0, cell.1)
+                }
+                "enter" if selected.is_some() => {
+                    let (r, c) = selected.unwrap();
                     Inline(r, c)
                 }
                 _ => return,

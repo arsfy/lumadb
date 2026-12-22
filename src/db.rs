@@ -32,7 +32,7 @@ pub struct Schema {
     pub ddl: std::collections::HashMap<String, String>,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct Page {
     pub index: usize,
     pub size: usize,
@@ -48,6 +48,181 @@ pub struct Column {
     pub key: bool,
 }
 
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct FieldInfo {
+    pub name: String,
+    pub key: bool,
+    pub automatic: bool,
+    pub readonly: bool,
+    pub nullable: bool,
+    pub has_default: bool,
+    pub linked: bool,
+}
+#[derive(Default, PartialEq, Eq)]
+pub struct RowSource {
+    pub table: String,
+    pub rowid: String,
+    pub fields: Vec<FieldInfo>,
+    pub ids: Vec<i64>,
+    pub linked_ids: Vec<i64>,
+    pub insert: bool,
+}
+
+// Only plain projections have an unambiguous write target. Keep the backing
+// row IDs out of the visible projection, including search, sorting and export.
+fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSource, String)> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static SELECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)^select\s+(.+?)\s+from\s+((?:"(?:[^"]|"")*"|[[:word:]]+))(.*)$"#)
+            .unwrap()
+    });
+    static TAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?is)^(?:(?:as\s+)?([[:word:]]+)\s*)?(?:(?:where\b|order\s+by\b|limit\b).*)?$"#,
+        )
+        .unwrap()
+    });
+    static FORBIDDEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i);|--|/\*|\b(union|except|intersect|distinct|group|having|window|returning|join|select)\b").unwrap()
+    });
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^(?:([[:word:]]+)\.)?("(?:[^"]|"")*"|[[:word:]]+)(?:\s+as\s+(?:"(?:[^"]|"")*"|[[:word:]]+))?$"#).unwrap()
+    });
+    let joined = base == RECENT.trim().trim_end_matches(';');
+    let statement = base
+        .lines()
+        .skip_while(|l| l.trim().is_empty() || l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let select = SELECT.captures(&statement)?;
+    let parse_ident = |s: &str| {
+        s.strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(s)
+            .replace("\"\"", "\"")
+    };
+    let requested = parse_ident(&select[2]);
+    let tail = select[3].trim();
+    let mut alias = requested.clone();
+    if joined {
+        alias = "o".into();
+    } else {
+        if FORBIDDEN.is_match(&statement[6..]) {
+            return None;
+        }
+        let rest = TAIL.captures(tail)?;
+        if let Some(a) = rest.get(1)
+            && !matches!(
+                a.as_str().to_ascii_uppercase().as_str(),
+                "WHERE" | "ORDER" | "LIMIT"
+            )
+        {
+            alias = a.as_str().into();
+        }
+    }
+    let table: String = db
+        .query_row(
+            "SELECT name FROM pragma_table_list
+         WHERE schema='main' AND type='table' AND wr=0
+           AND name=?1 COLLATE NOCASE AND name NOT GLOB 'sqlite_*'
+           AND NOT EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE name=?1 COLLATE NOCASE)",
+            [requested],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let mut fields = db
+        .prepare(
+            r#"SELECT name,type,pk,hidden,"notnull",dflt_value IS NOT NULL
+           FROM pragma_table_xinfo(?1,'main') ORDER BY cid"#,
+        )
+        .ok()?
+        .query_map([&table], |r| {
+            let key = r.get::<_, usize>(2)? > 0;
+            Ok(FieldInfo {
+                name: r.get(0)?,
+                key,
+                automatic: key && r.get::<_, String>(1)?.eq_ignore_ascii_case("integer"),
+                readonly: r.get::<_, usize>(3)? != 0,
+                nullable: !key && !r.get::<_, bool>(4)?,
+                has_default: r.get(5)?,
+                linked: false,
+            })
+        })
+        .ok()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ok()?;
+    let rowid = ["rowid", "_rowid_", "oid"]
+        .into_iter()
+        .find(|n| fields.iter().all(|f| !f.name.eq_ignore_ascii_case(n)))?;
+    let pk_index: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1) WHERE origin='pk')",
+            [&table],
+            |r| r.get(0),
+        )
+        .ok()?;
+    for f in &mut fields {
+        f.automatic &= !pk_index;
+    }
+    let mut projected = vec![];
+    if select[1].trim() == "*" || select[1].trim().eq_ignore_ascii_case(&format!("{alias}.*")) {
+        projected = fields.clone();
+    } else {
+        for item in select[1].split(',') {
+            let col = FIELD.captures(item.trim())?;
+            if joined && col.get(1)?.as_str() == "c" {
+                projected.push(FieldInfo {
+                    name: "name".into(),
+                    linked: true,
+                    ..Default::default()
+                });
+                continue;
+            }
+            if col
+                .get(1)
+                .is_some_and(|a| !a.as_str().eq_ignore_ascii_case(&alias))
+            {
+                return None;
+            }
+            let n = parse_ident(&col[2]);
+            let f = fields.iter().find(|f| f.name.eq_ignore_ascii_case(&n))?;
+            if projected.contains(f) {
+                return None;
+            }
+            projected.push(f.clone());
+        }
+    }
+    if projected.len() != names.len() {
+        return None;
+    }
+    let insert = fields.iter().all(|f| {
+        f.nullable
+            || f.has_default
+            || f.automatic
+            || f.readonly
+            || projected.contains(f)
+            || (joined && f.name == "customer_id")
+    });
+    let hidden = if joined { ", c.rowid" } else { "" };
+    let augmented = format!(
+        "SELECT {}, {}.{rowid}{hidden} FROM {}",
+        &select[1],
+        ident(&alias),
+        &statement[select.get(2)?.start()..]
+    );
+    Some((
+        RowSource {
+            table,
+            rowid: rowid.into(),
+            fields: projected,
+            insert,
+            ..Default::default()
+        },
+        augmented,
+    ))
+}
+
 #[derive(Default)]
 pub struct Output {
     pub cols: Vec<Column>,
@@ -58,10 +233,11 @@ pub struct Output {
     pub executed: String,
     pub info: String,
     pub elapsed: f64,
-    pub table: Option<String>,
+    pub editable: Option<RowSource>,
 }
 
 impl Output {
+    #[cfg(test)]
     pub fn key(&self) -> Option<usize> {
         self.cols.iter().position(|c| c.key)
     }
@@ -267,7 +443,11 @@ fn paged(db: &Connection, sql: &str, mut page: Page) -> Result<Output> {
         .into_iter()
         .map(String::from)
         .collect();
-    let mut source = from;
+    let plan = row_source(db, base, &names).filter(|(_, stmt)| db.prepare(stmt).is_ok());
+    let mut source = plan.as_ref().map_or(from.clone(), |(_, stmt)| {
+        format!(" FROM (\n{stmt}\n) AS result")
+    });
+    let prefix = source.len();
     if !page.filter.is_empty() {
         let tests: Vec<_> = names
             .iter()
@@ -301,36 +481,36 @@ fn paged(db: &Connection, sql: &str, mut page: Page) -> Result<Output> {
         page.size * page.index
     );
     let mut out = read(&mut db.prepare(&executed)?, page.size)?;
+    if let Some((mut edit, _)) = plan {
+        let joined = edit.fields.iter().any(|f| f.linked);
+        for row in &mut out.rows {
+            let mut pop_id = || -> Result<i64> {
+                Ok(row
+                    .pop()
+                    .flatten()
+                    .ok_or_else(|| anyhow::anyhow!("Missing row identity"))?
+                    .parse()?)
+            };
+            if joined {
+                edit.linked_ids.push(pop_id()?);
+            }
+            edit.ids.push(pop_id()?);
+        }
+        out.cols.truncate(names.len());
+        for (col, f) in out.cols.iter_mut().zip(&edit.fields) {
+            col.key = f.key;
+        }
+        out.editable = Some(edit);
+    }
     out.source = sql.into();
-    out.executed = executed;
+    out.executed = format!(
+        "SELECT *{from}{} LIMIT {} OFFSET {}",
+        &source[prefix..],
+        page.size,
+        page.size * page.index
+    );
     out.total = total;
     out.page = page;
-    let recent = base == RECENT.trim().trim_end_matches(';');
-    let table = if recent {
-        Some("orders".to_string())
-    } else {
-        db.prepare(
-            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-        )?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .flatten()
-        .find(|n| {
-            base == select(n).trim_end_matches(';')
-                || base.eq_ignore_ascii_case(&format!("SELECT * FROM {n}"))
-        })
-    };
-    if let Some(name) = table {
-        let mut stmt = db.prepare("SELECT name FROM pragma_table_info(?) WHERE pk>0")?;
-        let keys: Vec<String> = stmt
-            .query_map([&name], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if keys.len() == 1
-            && let Some(col) = out.cols.iter_mut().find(|c| c.name == keys[0])
-        {
-            col.key = true;
-            out.table = Some(name);
-        }
-    }
     Ok(out)
 }
 
@@ -479,6 +659,46 @@ mod tests {
             },
             Default::default(),
         )
+    }
+    #[test]
+    fn editing_metadata_stays_out_of_results_and_exports() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE items(label TEXT, uppercase TEXT AS (upper(label)));
+            INSERT INTO items(label) VALUES ('red'), ('blue');
+            CREATE VIEW colors AS SELECT * FROM items;
+            CREATE TABLE pairs(a INTEGER,b INTEGER, PRIMARY KEY(a,b));
+            CREATE TABLE keyed(k TEXT PRIMARY KEY) WITHOUT   ROWID;",
+        )?;
+        let out = run(
+            &db,
+            "SELECT i.label AS color FROM items AS i ORDER BY label",
+            0,
+        )?;
+        let edit = out.editable.as_ref().unwrap();
+        assert_eq!(edit.fields[0].name, "label");
+        assert_eq!(edit.ids, [2, 1]);
+        assert_eq!(out.cols.len(), 1);
+        assert_eq!(out.rows[0].len(), 1);
+        assert!(!out.executed.contains("rowid"));
+        assert_eq!(
+            String::from_utf8(out.export(false, &[0])?)?,
+            "color\nblue\nred\n"
+        );
+        assert!(run(&db, "SELECT * FROM items", 0)?.editable.unwrap().fields[1].readonly);
+        let pairs = run(&db, "SELECT * FROM pairs", 0)?.editable.unwrap();
+        assert!(pairs.fields.iter().all(|f| f.key && !f.automatic));
+        for query in [
+            "SELECT * FROM colors",
+            "SELECT * FROM keyed",
+            "SELECT DISTINCT label FROM items",
+            "SELECT label, count(*) FROM items GROUP BY label",
+            "SELECT a.label FROM items a JOIN items b ON a.label=b.label",
+            "SELECT label FROM items UNION SELECT label FROM items",
+        ] {
+            assert!(run(&db, query, 0)?.editable.is_none(), "{query}");
+        }
+        Ok(())
     }
     #[test]
     fn matches_prototype() -> Result<()> {

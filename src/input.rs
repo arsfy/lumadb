@@ -8,8 +8,11 @@ pub struct Field {
     pub value: String,
     pub focus: FocusHandle,
     pub size: f32,
-    hint: String,
+    pub hint: String,
+    pub masked: bool,
     sql: bool,
+    pub multiline: bool,
+    pub grid_cell: bool,
     anchor: usize,
     cursor: usize,
     marked: Option<Range<usize>>,
@@ -28,7 +31,10 @@ impl Field {
             focus: cx.focus_handle(),
             size: if sql { 14. } else { 13. },
             hint: hint.into(),
+            masked: false,
             sql,
+            multiline: sql,
+            grid_cell: false,
             cursor: 0,
             anchor: 0,
             marked: None,
@@ -42,6 +48,10 @@ impl Field {
     }
     fn range(&self) -> Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
+    }
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.value.len();
     }
     pub fn selection(&self) -> &str {
         &self.value[self.range()]
@@ -98,7 +108,7 @@ impl Field {
             .map(|r| self.byte(r.start)..self.byte(r.end))
             .or(self.marked.take())
             .unwrap_or(self.range());
-        let s = if self.sql {
+        let s = if self.multiline {
             s.replace("\r\n", "\n")
         } else {
             s.replace(['\n', '\r'], " ")
@@ -133,12 +143,9 @@ impl Field {
         let r = self.range();
         let mut dest = None;
         match key {
-            "a" if cmd => {
-                self.anchor = 0;
-                self.cursor = self.value.len()
-            }
+            "a" if cmd => self.select_all(),
             "c" | "x" if cmd => {
-                if !r.is_empty() {
+                if !r.is_empty() && !self.masked {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.selection().into()));
                     if key == "x" {
                         self.edit(None, "", w, cx);
@@ -181,7 +188,7 @@ impl Field {
                     next()
                 })
             }
-            "up" | "down" if self.sql => {
+            "up" | "down" if self.multiline => {
                 let col = self.value[start..pos].chars().count();
                 let base = if key == "up" {
                     if cmd || start == 0 {
@@ -215,7 +222,9 @@ impl Field {
                 }
                 self.edit(None, "", w, cx);
             }
-            "enter" | "tab" if self.sql && !cmd => {
+            "enter" | "tab"
+                if self.multiline && !cmd && (!self.grid_cell || (key == "enter" && m.shift)) =>
+            {
                 self.edit(None, if key == "tab" { "    " } else { "\n" }, w, cx);
             }
             _ => return,
@@ -238,9 +247,17 @@ impl Field {
         let style = w.text_style();
         let dark = style.color.l > 0.55;
         let lead = self.leading();
-        let gutter = if self.sql { px(66.) } else { px(1.) };
+        let gutter = if self.sql {
+            px(66.)
+        } else if self.grid_cell {
+            px(0.)
+        } else {
+            px(1.)
+        };
         let pad = if self.sql {
             px(16.)
+        } else if self.multiline {
+            px(5.)
         } else {
             (b.size.height - lead) / 2.
         };
@@ -276,7 +293,15 @@ impl Field {
             }
             let end = starts.get(i + 1).map_or(self.value.len(), |n| n - 1);
             let s = &self.value[start..end];
-            let text = if self.value.is_empty() { &self.hint } else { s };
+            let mask;
+            let text = if self.value.is_empty() {
+                &self.hint
+            } else if self.masked {
+                mask = "*".repeat(s.len());
+                &mask
+            } else {
+                s
+            };
             let runs = if self.value.is_empty() {
                 vec![TextRun {
                     len: text.len(),
@@ -369,7 +394,7 @@ impl Field {
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"--.*|/\*.*?\*/|'(?:''|[^'])*'|"[^"]*"|\d+(?:\.\d+)?|[a-zA-Z_]\w*"#).unwrap()
 });
-fn highlight(line: &str, base: &TextRun, dark: bool) -> Vec<TextRun> {
+pub(super) fn highlight(line: &str, base: &TextRun, dark: bool) -> Vec<TextRun> {
     let mut runs = vec![];
     let mut last = 0;
     let mut table = false;
@@ -467,7 +492,7 @@ impl Render for Field {
                 MouseButton::Left,
                 cx.listener(|s, _, _, _| s.selecting = false),
             )
-            .when(self.sql, |d| {
+            .when(self.multiline, |d| {
                 d.on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
                     s.scroll -= e.delta.pixel_delta(s.leading());
                     cx.notify()

@@ -1,0 +1,643 @@
+use super::*;
+use anyhow::{Context as _, Result, ensure};
+use dialogs::{Cmd::*, box_view, error, footer, heading, muted, secondary, steps};
+
+#[derive(Default)]
+pub struct Transfer {
+    pub skip: HashSet<usize>,
+    pub changed: bool,
+    file: String,
+    bytes: Vec<u8>,
+    source: Output,
+    preview: String,
+}
+const FIRST: usize = 4;
+impl Transfer {
+    fn delimiter(&self, choice: &str) -> u8 {
+        match choice {
+            "Tab" => b'\t',
+            "Semicolon" => b';',
+            "Pipe" => b'|',
+            "Auto detect" => {
+                let line = self.bytes.split(|c| *c == b'\n').next().unwrap_or_default();
+                (*b"\t;|,")
+                    .into_iter()
+                    .max_by_key(|c| line.iter().filter(|x| *x == c).count())
+                    .unwrap()
+            }
+            _ => b',',
+        }
+    }
+    fn parse(&mut self, choice: &str, headers: bool) -> Result<()> {
+        let mut rdr = csv::ReaderBuilder::new()
+            .delimiter(self.delimiter(choice))
+            .has_headers(headers)
+            .from_reader(self.bytes.as_slice());
+        let mut data = Output::default();
+        for (i, s) in rdr.headers()?.iter().enumerate() {
+            let name = if headers && !s.trim().is_empty() {
+                s.trim().trim_start_matches('\u{feff}').to_owned()
+            } else {
+                format!("column_{}", i + 1)
+            };
+            data.cols.push(db::Column {
+                name,
+                ..Default::default()
+            });
+        }
+        ensure!(
+            !data.cols.is_empty() && data.cols.len() <= 512,
+            "Choose a CSV file with 1–512 columns"
+        );
+        for row in rdr.records() {
+            let record = row?;
+            ensure!(
+                (data.rows.len() + 1) * data.cols.len() <= 500000,
+                "Import up to 500,000 cells at once"
+            );
+            data.rows
+                .push(record.into_iter().map(|s| Some(s.to_owned())).collect());
+        }
+        data.total = data.rows.len();
+        self.source = data;
+        self.skip.clear();
+        self.changed = false;
+        Ok(())
+    }
+}
+impl Dialog {
+    pub(super) fn transfer_bytes(&self, limit: usize, cx: &App) -> Result<Vec<u8>> {
+        let t = self.transfer.as_ref().unwrap();
+        let indices: Vec<_> = (0..t.source.cols.len())
+            .filter(|i| !t.skip.contains(i))
+            .collect();
+        ensure!(!indices.is_empty(), "Include at least one column");
+        let mut names = HashSet::new();
+        let mut out = Output::default();
+        for &i in &indices {
+            let name = self.val(FIRST + i, cx).trim();
+            ensure!(
+                !name.is_empty() && names.insert(name.to_lowercase()),
+                "Give each included column a distinct name"
+            );
+            out.cols.push(db::Column {
+                name: name.to_owned(),
+                ..t.source.cols[i].clone()
+            });
+        }
+        let importing = matches!(self.kind, Form::Import);
+        if !importing && self.val(1, cx) == "JSON" {
+            out.rows = t
+                .source
+                .rows
+                .iter()
+                .take(limit)
+                .map(|row| indices.iter().map(|&i| row[i].clone()).collect())
+                .collect();
+            return out.export(true, &(0..indices.len()).collect::<Vec<_>>());
+        }
+        let mut writer = csv::WriterBuilder::new()
+            .delimiter(if importing {
+                b','
+            } else {
+                t.delimiter(self.val(2, cx))
+            })
+            .from_writer(Vec::new());
+        if self.option || importing {
+            writer.write_record(out.cols.iter().map(|c| &c.name))?;
+        }
+        for row in t.source.rows.iter().take(limit) {
+            writer.write_record(indices.iter().map(|&i| row[i].as_deref().unwrap_or("")))?;
+        }
+        Ok(writer.into_inner()?)
+    }
+}
+impl Workspace {
+    pub(super) fn transfer_dialog(&self, importing: bool, cx: &mut App) -> Dialog {
+        let mut d = if importing {
+            Dialog::new(Form::Import, "Import File", "Import")
+        } else {
+            Dialog::new(Form::Export, "Export Data", "Export")
+        };
+        let tab = self.tab();
+        d.option = true;
+        d.field(
+            if importing {
+                "Target table name"
+            } else {
+                "File name"
+            },
+            if importing {
+                ""
+            } else {
+                tab.table.as_deref().unwrap_or("results")
+            },
+            cx,
+        );
+        d.field("Format", "CSV", cx);
+        d.field(
+            "Delimiter",
+            if importing { "Auto detect" } else { "Comma" },
+            cx,
+        );
+        d.field(
+            "Rows",
+            &format!("Current page ({})", tab.data.rows.len()),
+            cx,
+        );
+        d.transfer = Some(Transfer {
+            changed: true,
+            ..Default::default()
+        });
+        d
+    }
+    pub(super) fn choose_file(&mut self, cx: &mut Cx) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open CSV or SQL".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result: Result<_> = async {
+                let Some(paths) = picker.await?? else {
+                    return Ok(None);
+                };
+                let path = paths.first().context("Choose a file")?;
+                ensure!(
+                    path.metadata()?.len() <= 4 * 1024 * 1024,
+                    "Import files up to 4 MB"
+                );
+                let ext = path
+                    .extension()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                ensure!(
+                    matches!(ext.as_str(), "csv" | "sql"),
+                    "Choose a CSV or SQL file"
+                );
+                let bytes = std::fs::read(path)?;
+                let stem = path
+                    .file_stem()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or("import")
+                    .to_owned();
+                Ok(Some((stem, ext, bytes)))
+            }
+            .await;
+            let _ = view.update(cx, |s, cx| {
+                if let Some(d) = s.dialog.as_mut()
+                    && matches!(d.kind, Form::Import)
+                {
+                    match result {
+                        Ok(Some((stem, ext, bytes))) => {
+                            let t = d.transfer.as_mut().unwrap();
+                            t.file = format!("{stem}.{ext}");
+                            t.bytes = bytes;
+                            t.changed = true;
+                            d.fields[0].1.update(cx, |f, cx| f.set(stem, cx));
+                            d.fields[1]
+                                .1
+                                .update(cx, |f, cx| f.set(ext.to_uppercase(), cx));
+                            d.error.clear();
+                        }
+                        Err(e) => d.error = e.to_string(),
+                        _ => {}
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    pub(super) fn transfer_next(&mut self, cx: &mut Cx) {
+        let Some(mut d) = self.dialog.take() else {
+            return;
+        };
+        d.error.clear();
+        let result = (|| -> Result<()> {
+            let importing = matches!(d.kind, Form::Import);
+            if d.page == 0 {
+                let values = d.values(cx);
+                let t = d.transfer.as_mut().unwrap();
+                if importing {
+                    ensure!(!t.bytes.is_empty(), "Choose a CSV or SQL file first");
+                    if values[1] == "SQL" {
+                        t.preview = String::from_utf8(t.bytes.clone())?;
+                        d.page = 2;
+                        return Ok(());
+                    }
+                }
+                ensure!(!values[0].trim().is_empty(), "Enter a name");
+                if t.changed {
+                    if importing {
+                        t.parse(&values[2], d.option)?;
+                    } else {
+                        let tab = self.tab();
+                        let out = &tab.data;
+                        if values[3].starts_with("All") && out.total > out.rows.len() {
+                            let db = self
+                                .session()
+                                .and_then(|s| s.db.as_ref())
+                                .context("Database busy")?;
+                            t.source = db::execute(
+                                db,
+                                &out.source,
+                                Page {
+                                    size: out.total,
+                                    index: 0,
+                                    ..out.page.clone()
+                                },
+                                Default::default(),
+                            )?;
+                        } else {
+                            t.source = Output {
+                                cols: out.cols.clone(),
+                                rows: out.rows.clone(),
+                                ..Default::default()
+                            };
+                        }
+                        t.skip = tab.hidden.clone();
+                        t.changed = false;
+                    }
+                    let names = t
+                        .source
+                        .cols
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect::<Vec<_>>();
+                    d.fields.truncate(FIRST);
+                    for name in names {
+                        d.field("Column", &name, cx);
+                    }
+                }
+                d.page = 1;
+            } else {
+                let preview = String::from_utf8(d.transfer_bytes(8, cx)?)?;
+                d.transfer.as_mut().unwrap().preview = preview;
+                d.page = 2;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            d.error = e.to_string();
+        }
+        self.dialog = Some(d);
+    }
+    pub(super) fn submit_transfer(&mut self, d: &Dialog, cx: &mut Cx) -> Result<()> {
+        let name = d.val(0, cx).trim().to_owned();
+        if matches!(d.kind, Form::Import) {
+            if d.val(1, cx) == "SQL" {
+                self.query(
+                    self.tab().target.clone(),
+                    name,
+                    d.transfer.as_ref().unwrap().preview.clone(),
+                    cx,
+                );
+                self.toast("Review the SQL, then Run to apply", cx);
+            } else {
+                let sql = db::csv_script(&name, &d.transfer_bytes(usize::MAX, cx)?)?;
+                self.apply_write(&sql, cx)?;
+                let target = self.tab().target.clone();
+                self.opened.insert(format!("{}Tables", target.key()));
+                self.serial += 1;
+                self.tabs.push(Tab::new(
+                    self.serial,
+                    target,
+                    &name,
+                    "",
+                    Some(name.clone()),
+                    cx,
+                ));
+                self.activate(self.tabs.len() - 1, cx);
+            }
+        } else {
+            ensure!(
+                !name.contains(['/', '\\']),
+                "Enter a file name without a path"
+            );
+            self.save_file(
+                &format!("{name}.{}", d.val(1, cx).to_lowercase()),
+                d.transfer_bytes(usize::MAX, cx)?,
+                cx,
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn transfer_view(&self, d: &Dialog, height: f32, cx: &Cx) -> Div {
+        let p = self.theme;
+        let t = d.transfer.as_ref().unwrap();
+        let importing = matches!(d.kind, Form::Import);
+        let sql = d.val(1, cx) == "SQL";
+        let n = t.source.cols.len();
+        let count = n.saturating_sub(t.skip.len());
+        let mut content = col()
+            .flex_none()
+            .gap(px(14.))
+            .px(px(22.))
+            .pb(px(18.))
+            .child(
+                steps(
+                    p,
+                    if importing {
+                        &["Source", "Mapping", "Preview"]
+                    } else {
+                        &["Destination", "Columns", "Preview"]
+                    },
+                    d.page,
+                    false,
+                )
+                .pb(px(13.))
+                .border_b_1()
+                .border_color(p.line),
+            )
+            .child(
+                row()
+                    .gap(px(9.))
+                    .child(icon("database", 14., p.dim))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(self.profile().name.clone()),
+                    )
+                    .child(muted(p, format!("/   {}", self.tab().target.db)))
+                    .child(gap())
+                    .when(d.page != 0, |r| {
+                        r.child(muted(
+                            p,
+                            if importing {
+                                t.file.clone()
+                            } else {
+                                format!("{}.{}", d.val(0, cx), d.val(1, cx).to_lowercase())
+                            },
+                        ))
+                    }),
+            );
+        if d.page == 0 {
+            let check = hit(
+                row()
+                    .flex_1()
+                    .gap(px(7.))
+                    .child(ui::checkbox(p, d.option, false))
+                    .child(if importing {
+                        "First row contains column names"
+                    } else {
+                        "Include column names"
+                    }),
+                OptionToggle,
+                cx,
+            );
+            let delim = d.combo(
+                2,
+                if importing {
+                    &["Auto detect", "Comma", "Tab", "Semicolon", "Pipe"]
+                } else {
+                    &["Comma", "Tab", "Semicolon", "Pipe"]
+                },
+                p,
+                cx,
+            );
+            if importing {
+                let empty = t.file.is_empty();
+                content = content.child(hit(
+                    box_view(p)
+                        .h(px(122.))
+                        .items_center()
+                        .justify_center()
+                        .border_color(p.selected)
+                        .gap(px(6.))
+                        .child(icon("file-text", 28., p.blue))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(14.))
+                                .child(if empty {
+                                    "Choose a CSV or SQL file".to_owned()
+                                } else {
+                                    t.file.clone()
+                                }),
+                        )
+                        .child(muted(
+                            p,
+                            if empty {
+                                "Browse files · Up to 4 MB".to_owned()
+                            } else {
+                                format!(
+                                    "{:.1} KB · Choose another file",
+                                    t.bytes.len() as f32 / 1024.
+                                )
+                            },
+                        )),
+                    Panel(ChooseFile),
+                    cx,
+                ));
+                if !sql {
+                    content = content
+                        .child(row().gap(px(16.)).child(d.input(0, p, cx)).child(delim))
+                        .child(check.flex_none().h(px(30.)))
+                        .child(muted(p, "CSV imports create a table with text columns."));
+                }
+            } else {
+                let out = &self.tab().data;
+                content =
+                    content.child(row().gap(px(16.)).child(d.input(0, p, cx)).child(d.combo(
+                        1,
+                        &["CSV", "JSON"],
+                        p,
+                        cx,
+                    )));
+                if d.val(1, cx) == "CSV" {
+                    content =
+                        content.child(row().gap(px(16.)).child(delim).child(check.mt(px(20.))));
+                }
+                content = content
+                    .child(
+                        d.combo(
+                            3,
+                            &[
+                                &format!("Current page ({})", out.rows.len()),
+                                &format!("All matching rows ({})", out.total),
+                            ],
+                            p,
+                            cx,
+                        )
+                        .flex_none(),
+                    )
+                    .child(muted(
+                        p,
+                        format!(
+                            "{} rows · {} source columns",
+                            if d.val(3, cx).starts_with("All") {
+                                out.total
+                            } else {
+                                out.rows.len()
+                            },
+                            out.cols.len()
+                        ),
+                    ));
+            }
+        } else if d.page == 1 {
+            content = content.child(
+                row()
+                    .child(muted(p, format!("{count} of {n} columns selected")))
+                    .child(gap())
+                    .child(hit(
+                        div().text_color(p.blue).child("Select All"),
+                        Panel(Include(None)),
+                        cx,
+                    )),
+            );
+            let mut grid = box_view(p).bg(p.bg).text_size(px(12.)).child(
+                row()
+                    .bg(p.head)
+                    .h(px(31.))
+                    .px(px(10.))
+                    .text_color(p.dim)
+                    .child(div().w(px(65.)).child("Include"))
+                    .child(div().w(px(160.)).child("Source column"))
+                    .child(div().w(px(193.)).child("Sample value"))
+                    .child(if importing {
+                        "Target column"
+                    } else {
+                        "Export name"
+                    }),
+            );
+            let mut list = col().max_h(px(260.)).id("mapping").overflow_y_scroll();
+            for (i, c) in t.source.cols.iter().enumerate() {
+                let sample = if t.source.rows.is_empty() {
+                    String::new()
+                } else {
+                    t.source.visible(0, i)
+                };
+                list = list.child(
+                    row()
+                        .flex_none()
+                        .h(px(43.))
+                        .px(px(10.))
+                        .border_t_1()
+                        .border_color(p.grid)
+                        .child(hit(
+                            row().w(px(65.)).h_full().pl(px(17.)).child(ui::checkbox(
+                                p,
+                                !t.skip.contains(&i),
+                                false,
+                            )),
+                            Panel(Include(Some(i))),
+                            cx,
+                        ))
+                        .child(div().w(px(160.)).truncate().child(c.name.clone()))
+                        .child(div().w(px(193.)).truncate().child(sample))
+                        .child(field_box(p, &d.fields[FIRST + i].1)),
+                );
+            }
+            grid = grid.child(list);
+            content = content.child(grid);
+        } else {
+            content = content.child(muted(
+                p,
+                if sql {
+                    "SQL script · Review before running".into()
+                } else {
+                    format!(
+                        "{}{} rows · {count} columns · First 8 shown",
+                        if importing {
+                            format!("Create {} · ", d.val(0, cx))
+                        } else {
+                            String::new()
+                        },
+                        t.source.rows.len()
+                    )
+                },
+            ));
+            let mut preview = col()
+                .id("data-preview")
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .overflow_x_scroll();
+            if importing && !sql {
+                for (i, record) in csv::ReaderBuilder::new()
+                    .has_headers(false)
+                    .from_reader(t.preview.as_bytes())
+                    .records()
+                    .flatten()
+                    .enumerate()
+                {
+                    preview = preview.child(
+                        row()
+                            .flex_none()
+                            .h(px(31.))
+                            .border_b_1()
+                            .border_color(p.line)
+                            .when(i == 0, |r| r.bg(p.head))
+                            .children(record.iter().map(|v| {
+                                div()
+                                    .w(px((638. / count.max(1) as f32).max(85.)))
+                                    .px(px(9.))
+                                    .truncate()
+                                    .child(v.to_owned())
+                            })),
+                    );
+                }
+            } else {
+                preview = preview
+                    .p(px(12.))
+                    .font_family("Menlo")
+                    .line_height(px(20.))
+                    .child(t.preview.chars().take(8000).collect::<String>());
+            }
+            content = content.child(box_view(p).text_size(px(12.)).bg(p.bg).child(preview));
+        }
+        col()
+            .w(px(686.))
+            .child(heading(p, d, cx))
+            .child(
+                col()
+                    .max_h(px(height - 160.))
+                    .id("transfer")
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+            .child(error(d))
+            .child(
+                footer(p)
+                    .child(secondary(p, "Cancel", Cancel, cx))
+                    .child(gap())
+                    .when(d.page > 0, |r| {
+                        r.child(secondary(
+                            p,
+                            "Back",
+                            Panel(Category(if sql { 0 } else { d.page - 1 })),
+                            cx,
+                        ))
+                    })
+                    .child(primary(
+                        if d.page < 2 {
+                            "Next  →"
+                        } else if sql {
+                            "Open SQL"
+                        } else {
+                            &d.button
+                        },
+                        Submit,
+                        cx,
+                    )),
+            )
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::Transfer;
+    #[test]
+    fn import_delimiter_and_headers() {
+        let mut t = Transfer {
+            bytes: b"id;note\n1;\"a,b\"\n2;c\n".to_vec(),
+            ..Default::default()
+        };
+        t.parse("Auto detect", true).unwrap();
+        assert_eq!(t.source.visible(0, 1), "a,b");
+        t.parse("Semicolon", false).unwrap();
+        assert_eq!(t.source.cols[0].name, "column_1");
+        assert_eq!(t.source.rows.len(), 3);
+    }
+}

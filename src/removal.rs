@@ -1,0 +1,228 @@
+use super::*;
+use anyhow::{Context as _, Result, ensure};
+#[derive(Clone)]
+pub enum Removal {
+    Group(String),
+    Connection(usize),
+    Database(Target),
+    Query(Target, String),
+    Empty(Target, String),
+    Table(Target, String),
+    View(Target, String),
+    Index(Target, String),
+}
+impl Removal {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Group(_) => "Remove Group",
+            Self::Connection(_) => "Remove Connection",
+            Self::Database(_) => "Delete Database",
+            Self::Query(..) => "Delete Query",
+            Self::Empty(..) => "Empty Table",
+            Self::Table(..) => "Delete Table",
+            Self::View(..) => "Delete View",
+            Self::Index(..) => "Delete Index",
+        }
+    }
+    pub fn button(&self) -> &'static str {
+        match self {
+            Self::Connection(_) => "Remove",
+            Self::Query(..) => "Delete",
+            _ => self.title(),
+        }
+    }
+    pub fn description(&self, s: &Workspace) -> (String, String) {
+        match self{
+            Self::Group(name)=>(String::new(),format!("Remove “{name}” from the sidebar? Its connections will return to Connections. No data will be deleted.")),
+            Self::Connection(i)=>(s.settings.profiles[*i].name.clone(),"Remove this connection, its saved queries and all its in-memory databases? Table tabs will close. Query drafts will move to another connection.".into()),
+            Self::Database(t)=>(format!("{} / {}",s.settings.profiles[t.profile].name,t.db),"Delete all objects, saved queries and data in this demo database? Its table tabs will close. Query drafts will move to another database.".into()),
+            Self::Query(_,name)=>(String::new(),format!("Delete “{name}” from saved queries? Open drafts will be kept.")),
+            Self::Empty(t,_)=>(format!("{} · 1 table",t.db),"Remove all rows from this table? The table structure will be preserved.".into()),
+            Self::Table(t,_)|Self::View(t,_)|Self::Index(t,_)=>{
+                let object=self.title().trim_start_matches("Delete ").to_lowercase();
+                let suffix=if object=="table"{" and all its data"}else{""};
+                (format!("{} · 1 {object}",t.db),format!("Delete the listed {object}{suffix}? This action cannot be undone after commit."))
+            }
+        }
+    }
+    pub fn sql(&self) -> Option<(&Target, String)> {
+        let (t, keyword, name) = match self {
+            Self::Empty(t, n) => (t, "DELETE FROM", n),
+            Self::Table(t, n) => (t, "DROP TABLE", n),
+            Self::View(t, n) => (t, "DROP VIEW", n),
+            Self::Index(t, n) => (t, "DROP INDEX", n),
+            _ => return None,
+        };
+        Some((t, format!("{keyword} {};", ident(name))))
+    }
+}
+impl Workspace {
+    pub(super) fn remove_object(&mut self, object: &Removal, cx: &mut Cx) -> Result<()> {
+        ensure!(self.busy.is_none(), "Wait for the current query to finish");
+        let current = self.tab().id;
+        match object {
+            Removal::Group(g) => {
+                self.settings.groups.retain(|n| n != g);
+                for p in &mut self.settings.profiles {
+                    if &p.group == g {
+                        p.group.clear();
+                    }
+                }
+                self.opened.remove(&format!("group:{g}"));
+            }
+            Removal::Query(t, name) => {
+                if let Some(saved) = self.settings.saved.get_mut(&t.key()) {
+                    saved.remove(name);
+                }
+            }
+            Removal::Database(t) => self.remove_target(t.profile, Some(&t.db), cx)?,
+            Removal::Connection(i) => self.remove_target(*i, None, cx)?,
+            _ => {
+                let (target, sql) = object.sql().context("No object selected")?;
+                let closing = |tab: &Tab| {
+                    &tab.target == target
+                        && match object {
+                            Removal::Table(_, n) | Removal::View(_, n) => {
+                                tab.table.as_ref() == Some(n)
+                            }
+                            _ => false,
+                        }
+                };
+                ensure!(
+                    !self
+                        .tabs
+                        .iter()
+                        .any(|t| closing(t) && t.designer.as_ref().is_some_and(|d| d.dirty(cx))),
+                    "Apply or discard unsaved structure changes first"
+                );
+                let session = self.sessions.get_mut(target).context("Connect first")?;
+                let db = session.db.as_ref().context("Database busy")?;
+                db.execute(&sql, [])?;
+                session.schema = db::catalog(db)?;
+                session.history.insert(
+                    0,
+                    Log {
+                        sql,
+                        info: "Applied".into(),
+                        error: false,
+                    },
+                );
+                self.tabs.retain(|tab| !closing(tab));
+                for tab in &mut self.tabs {
+                    if &tab.target == target && tab.designer.as_ref().is_some_and(|d| !d.dirty(cx))
+                    {
+                        tab.designer = None;
+                    }
+                }
+                if self.tabs.is_empty() {
+                    self.query(target.clone(), String::new(), String::new(), cx);
+                }
+            }
+        }
+        let i = self
+            .tabs
+            .iter()
+            .position(|t| t.id == current)
+            .unwrap_or_else(|| self.active.min(self.tabs.len() - 1));
+        self.activate(i, cx);
+        if object.sql().is_none() {
+            self.persist(cx);
+        }
+        Ok(())
+    }
+
+    // Connection indices are embedded in session and settings keys as well as tab targets.
+    fn remove_target(&mut self, profile: usize, db: Option<&str>, cx: &mut Cx) -> Result<()> {
+        let affected = |t: &Target| t.profile == profile && db.is_none_or(|name| t.db == name);
+        ensure!(
+            !self
+                .tabs
+                .iter()
+                .any(|tab| affected(&tab.target)
+                    && tab.designer.as_ref().is_some_and(|d| d.dirty(cx))),
+            "Apply or discard unsaved structure changes first"
+        );
+        let profiles = &mut self.settings.profiles;
+        if let Some(name) = db {
+            let p = &mut profiles[profile];
+            ensure!(
+                p.databases.len() > 1,
+                "Keep at least one database in this connection"
+            );
+            p.databases.retain(|n| n != name);
+            p.options
+                .retain(|key, _| !key.starts_with(&format!("{name}/")));
+        } else {
+            ensure!(profiles.len() > 1, "Keep at least one connection");
+            profiles.remove(profile);
+        }
+        let index = if db.is_some() { profile } else { 0 };
+        let fallback = Target::new(index, &profiles[index].databases[0]);
+        let remap = |mut t: Target| {
+            if affected(&t) {
+                return None;
+            }
+            if db.is_none() && t.profile > profile {
+                t.profile -= 1;
+            }
+            Some(t)
+        };
+        self.sessions = std::mem::take(&mut self.sessions)
+            .into_iter()
+            .filter_map(|(t, s)| Some((remap(t)?, s)))
+            .collect();
+        let key = |k: String| {
+            let mut stream = serde_json::Deserializer::from_str(&k).into_iter::<Target>();
+            let Some(Ok(target)) = stream.next() else {
+                return Some(k);
+            };
+            Some(format!(
+                "{}{}",
+                remap(target)?.key(),
+                &k[stream.byte_offset()..]
+            ))
+        };
+        self.settings.saved = std::mem::take(&mut self.settings.saved)
+            .into_iter()
+            .filter_map(|(k, v)| Some((key(k)?, v)))
+            .collect();
+        self.settings.empty = std::mem::take(&mut self.settings.empty)
+            .into_iter()
+            .filter_map(key)
+            .collect();
+        self.settings.widths = std::mem::take(&mut self.settings.widths)
+            .into_iter()
+            .filter_map(|(k, v)| Some((key(k)?, v)))
+            .collect();
+        self.tabs.retain_mut(|tab| {
+            if let Some(t) = remap(tab.target.clone()) {
+                tab.target = t;
+                return true;
+            }
+            if tab.table.is_some() || tab.history {
+                return false;
+            }
+            tab.target = fallback.clone();
+            tab.data = Output::default();
+            tab.selected = None;
+            tab.filter = None;
+            tab.hidden.clear();
+            tab.error.clear();
+            tab.error_sql.clear();
+            true
+        });
+        self.opened.retain(|key| key.starts_with("group:"));
+        self.opened.extend([
+            format!("p{index}"),
+            fallback.key(),
+            format!("{}Tables", fallback.key()),
+        ]);
+        self.selected_node.clear();
+        self.settings.profiles[index].online = true;
+        self.ensure_db(&fallback)?;
+        if self.tabs.is_empty() {
+            self.query(fallback, String::new(), String::new(), cx);
+        }
+        Ok(())
+    }
+}
