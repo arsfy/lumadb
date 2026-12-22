@@ -12,8 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const RECENT: &str = include_str!("../assets/recent.sql");
-
 pub fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -45,6 +43,9 @@ pub struct Page {
 pub struct Column {
     pub name: String,
     pub ty: String,
+    // Ordered members supplied by a native enum type in the driver catalog.
+    // SQLite has no native enum, even if a declared type is named "ENUM".
+    pub enum_values: Vec<String>,
     pub key: bool,
 }
 
@@ -56,6 +57,7 @@ pub struct FieldInfo {
     pub readonly: bool,
     pub nullable: bool,
     pub has_default: bool,
+    pub declared_type: String,
     pub linked: bool,
 }
 #[derive(Default, PartialEq, Eq)]
@@ -65,10 +67,16 @@ pub struct WriteTarget {
     pub primary: Vec<String>,
 }
 
+#[derive(PartialEq, Eq)]
+pub struct Join {
+    pub target: WriteTarget,
+    pub foreign_key: String,
+}
+
 #[derive(Default, PartialEq, Eq)]
 pub struct RowSource {
     pub base: WriteTarget,
-    pub customer: Option<WriteTarget>,
+    pub join: Option<Join>,
     pub fields: Vec<FieldInfo>,
     pub ids: Vec<i64>,
     pub linked_ids: Vec<i64>,
@@ -105,6 +113,7 @@ fn write_target(
                 readonly: r.get::<_, usize>(3)? != 0,
                 nullable: !key && !r.get::<_, bool>(4)?,
                 has_default: r.get(5)?,
+                declared_type: r.get(1)?,
                 linked,
             })
         })
@@ -139,9 +148,8 @@ fn write_target(
     ))
 }
 
-// Restrict writes to direct column projections and the unambiguous shop
-// relationship. A change in whitespace, aliases or paging shouldn't turn a
-// supported query into a read-only result.
+// Only direct projections can be mapped back to rows. For a two-table
+// inner join require an equality to a unique INTEGER PRIMARY KEY.
 fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSource, String)> {
     use regex::Regex;
     use std::sync::LazyLock;
@@ -156,7 +164,7 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
         .unwrap()
     });
     static JOIN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?is)^(?:as\s+)?o\s+(?:inner\s+)?join\s+customers\s+(?:as\s+)?c\s+on\s+o\.customer_id\s*=\s*c\.id\b(.*)$").unwrap()
+        Regex::new(&format!(r"(?is)^(?:(?:as\s+)?({ID})\s+)?(?:inner\s+)?join\s+({ID})(?:\s+(?:as\s+)?({ID}))?\s+on\s+({ID})\s*\.\s*({ID})\s*=\s*({ID})\s*\.\s*({ID})(.*)$")).unwrap()
     });
     static CLAUSE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?is)^(?:where\b|order\s+by\b|limit\b|$)").unwrap());
@@ -183,21 +191,44 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
     let requested = decode(&select[2]);
     let tail = select[3].trim();
     let (target, mut fields) = write_target(db, &requested, false)?;
-    let mut customer = None;
-    let alias = if requested.eq_ignore_ascii_case("orders")
-        && let Some(join) = JOIN.captures(tail)
-    {
-        if !CLAUSE.is_match(join[1].trim()) {
+    let mut join = None;
+    let mut linked_alias = String::new();
+    let alias = if let Some(on) = JOIN.captures(tail) {
+        if !CLAUSE.is_match(on[8].trim()) {
             return None;
         }
-        let (linked, columns) = write_target(db, "customers", true)?;
-        // The shop relationship must identify exactly one customer.
-        if !columns.iter().any(|f| f.name == "id" && f.automatic) {
+        let alias = on.get(1).map_or(requested, |a| decode(a.as_str()));
+        let other = decode(&on[2]);
+        linked_alias = on
+            .get(3)
+            .map_or_else(|| other.clone(), |a| decode(a.as_str()));
+        let (linked, columns) = write_target(db, &other, true)?;
+        if target.table == linked.table || alias.eq_ignore_ascii_case(&linked_alias) {
             return None;
         }
-        customer = Some(linked);
+        let (left, right) = (decode(&on[4]), decode(&on[6]));
+        let (fk, pk) = if left.eq_ignore_ascii_case(&alias)
+            && right.eq_ignore_ascii_case(&linked_alias)
+        {
+            (decode(&on[5]), decode(&on[7]))
+        } else if right.eq_ignore_ascii_case(&alias) && left.eq_ignore_ascii_case(&linked_alias) {
+            (decode(&on[7]), decode(&on[5]))
+        } else {
+            return None;
+        };
+        let key = fields.iter().find(|f| f.name.eq_ignore_ascii_case(&fk))?;
+        if !columns
+            .iter()
+            .any(|f| f.name.eq_ignore_ascii_case(&pk) && f.automatic)
+        {
+            return None;
+        }
+        join = Some(Join {
+            target: linked,
+            foreign_key: key.name.clone(),
+        });
         fields.extend(columns);
-        "o".to_string()
+        alias
     } else if CLAUSE.is_match(tail) {
         requested
     } else {
@@ -210,10 +241,9 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
         let name = decode(&col[2]);
         let all = &col[2] == "*";
         let mut matches = fields.iter().filter(|f| {
-            prefix
-                .as_ref()
-                .is_none_or(|a| a.eq_ignore_ascii_case(if f.linked { "c" } else { &alias }))
-                && (all || f.name.eq_ignore_ascii_case(&name))
+            prefix.as_ref().is_none_or(|a| {
+                a.eq_ignore_ascii_case(if f.linked { &linked_alias } else { &alias })
+            }) && (all || f.name.eq_ignore_ascii_case(&name))
         });
         let first = matches.next()?;
         if !all && matches.next().is_some() {
@@ -229,24 +259,37 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
     if projected.len() != names.len() {
         return None;
     }
-    let insert = if customer.is_some() {
-        projected.iter().any(|f| f.linked && f.name == "name")
-            && projected.iter().all(|f| {
-                if f.linked {
-                    f.name == "name" || f.key
-                } else {
-                    f.name != "customer_id"
-                }
-            })
-    } else {
-        projected.iter().any(|f| !f.readonly)
-            && fields.iter().all(|f| {
-                f.nullable || f.has_default || f.automatic || f.readonly || projected.contains(f)
-            })
-    };
-    let hidden = customer
-        .as_ref()
-        .map_or_else(String::new, |c| format!(", c.{}", c.rowid));
+    let required_present = fields.iter().all(|f| {
+        f.nullable
+            || f.has_default
+            || f.automatic
+            || f.readonly
+            || projected.contains(f)
+            || (!f.linked && join.as_ref().is_some_and(|j| f.name == j.foreign_key))
+    });
+    let insert = required_present
+        && if let Some(j) = &join {
+            // Only resolve a related row when a single writable text field is
+            // projected and the base join key can be filled unambiguously.
+            let related = projected
+                .iter()
+                .filter(|f| f.linked && !f.key)
+                .collect::<Vec<_>>();
+            matches!(related.as_slice(), [f] if !f.readonly && ["TEXT","CHAR","CLOB"].iter().any(|ty|f.declared_type.to_ascii_uppercase().contains(ty)))
+                && fields.iter().any(|f| {
+                    !f.linked
+                        && f.name == j.foreign_key
+                        && !f.readonly
+                        && !f.key
+                        && f.declared_type.to_ascii_uppercase().contains("INT")
+                        && !projected.contains(f)
+                })
+        } else {
+            projected.iter().any(|f| !f.readonly)
+        };
+    let hidden = join.as_ref().map_or_else(String::new, |j| {
+        format!(", {}.{}", ident(&linked_alias), j.target.rowid)
+    });
     let rowid = &target.rowid;
     let augmented = format!(
         "SELECT {}, {}.{rowid}{hidden} FROM {}",
@@ -257,7 +300,7 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
     Some((
         RowSource {
             base: target,
-            customer,
+            join,
             fields: projected,
             insert,
             ..Default::default()
@@ -295,11 +338,19 @@ pub struct Output {
     pub editable: Option<RowSource>,
 }
 
-fn money_column(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    ["amount", "price", "cost", "total"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+// A numeric alias carries no scale. Only a declared fixed-point type does.
+fn decimal_scale(ty: &str) -> Option<usize> {
+    let (base, args) = ty.trim().strip_suffix(')')?.split_once('(')?;
+    if !matches!(
+        base.trim().to_ascii_uppercase().as_str(),
+        "DECIMAL" | "NUMERIC"
+    ) {
+        return None;
+    }
+    let (precision, scale) = args.split_once(',')?;
+    let precision = precision.trim().parse::<usize>().ok()?;
+    let scale = scale.trim().parse::<usize>().ok()?;
+    (scale > 0 && scale <= precision.min(100)).then_some(scale)
 }
 
 impl Output {
@@ -314,11 +365,19 @@ impl Output {
         let Some(v) = &row[c] else {
             return "NULL".into();
         };
-        if money_column(&self.cols[c].name)
-            && !self.cols[c].ty.contains("TEXT")
+        if let Some(scale) = decimal_scale(&self.cols[c].ty)
             && let Ok(n) = v.parse::<f64>()
+            && n.is_finite()
         {
-            return format!("{n:.2}");
+            // SQLite doesn't enforce scale. Keep extra digits instead of rounding them away.
+            let digits = v.split_once('.').map_or(0, |(_, frac)| frac.len());
+            if digits < scale && !v.contains(['e', 'E']) {
+                return format!(
+                    "{v}{}{}",
+                    if digits == 0 { "." } else { "" },
+                    "0".repeat(scale - digits)
+                );
+            }
         }
         v.clone()
     }
@@ -419,46 +478,8 @@ impl Output {
 pub fn open(count: usize, analytics: bool) -> Result<Connection> {
     let db = Connection::open_in_memory()?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
-    if analytics {
-        db.execute_batch(include_str!("../assets/analytics.sql"))?;
-    } else if count > 0 {
-        let tx = db.unchecked_transaction()?;
-        tx.execute_batch(include_str!("../assets/shop.sql"))?;
-        tx.execute_batch("UPDATE customers SET email=lower(replace(name,' ','.'))||'@example.com', city=CASE (id-1)%5 WHEN 0 THEN 'London' WHEN 1 THEN 'Tokyo' WHEN 2 THEN 'Berlin' WHEN 3 THEN 'San Francisco' ELSE 'Paris' END;
-        INSERT INTO users SELECT id,lower(replace(name,' ','.')),email,CASE WHEN id=1 THEN 'admin' WHEN id<=6 THEN 'editor' ELSE 'member' END FROM customers;
-        INSERT INTO reviews SELECT id,1+(id-1)%6,id,5-(id-1)%3,CASE (id-1)%3 WHEN 0 THEN 'Great value' WHEN 1 THEN 'Very useful' ELSE 'As expected' END FROM customers;")?;
-        {
-            let mut insert=tx.prepare("INSERT INTO orders VALUES (?1,?2,?3,?4,?5,datetime('2025-06-18 14:32:08',?6||' seconds'))")?;
-            let mut seconds = 0i64;
-            for i in 0..count {
-                let amount = [
-                    299., 159.9, 1280.5, 459., 899., 239.99, 568., 349.5, 126., 1099.,
-                ]
-                .get(i)
-                .copied()
-                .unwrap_or((50 + (i * 719) % 1791) as f64 + [0., 0.5, 0.99][i % 3]);
-                let status = [
-                    "paid", "pending", "paid", "refunded", "paid", "pending", "paid", "paid",
-                    "refunded", "paid", "pending",
-                ][i % 11];
-                let channel = [
-                    "Credit Card",
-                    "PayPal",
-                    "Alipay",
-                    "Credit Card",
-                    "WeChat Pay",
-                    "Credit Card",
-                    "PayPal",
-                    "Alipay",
-                    "WeChat Pay",
-                ][i % 9];
-                insert.execute((10086 - i, 1 + i % 30, amount, status, channel, seconds))?;
-                seconds -= 655 + ((i * 1107) % 2533) as i64;
-            }
-        }
-        tx.execute("INSERT INTO order_items SELECT ?1-10086+id,id,1+(10086-id)%6,1+(10086-id)%3 FROM orders",[count])?;
-        tx.execute("INSERT INTO payments SELECT ?1-10086+id,id,total_amount,payment_method,created_at FROM orders WHERE status!='pending'",[count])?;
-        tx.commit()?;
+    if count > 0 {
+        crate::demo::populate(&db, count, analytics)?;
     }
     // A demo profile must never attach or create external databases.
     db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
@@ -496,7 +517,7 @@ fn read(stmt: &mut Statement<'_>, max: usize) -> Result<Output> {
         .map(|c| Column {
             name: c.name().into(),
             ty: c.decl_type().unwrap_or_default().to_uppercase(),
-            key: false,
+            ..Default::default()
         })
         .collect();
     let mut rows = Vec::new();
@@ -570,14 +591,17 @@ fn paged(db: &Connection, sql: &str, mut page: Page) -> Result<Output> {
     });
     let prefix = source.len();
     if !page.filter.is_empty() {
+        let stmt = db.prepare(base)?;
+        let columns = stmt.columns();
         let tests: Vec<_> = names
             .iter()
             .enumerate()
             .filter(|(i, _)| page.field.is_none_or(|c| *i == c))
             .map(|(i, n)| {
                 let id = ident(n);
-                let text = if money_column(&labels[i]) {
-                    format!("CASE WHEN typeof({id}) IN ('integer','real') THEN printf('%.2f',{id}) ELSE {id} END")
+                let text = if let Some(scale) = columns[i].decl_type().and_then(decimal_scale) {
+                    let formatted = format!("printf('%.{scale}f',{id})");
+                    format!("CASE WHEN typeof({id}) IN ('integer','real') AND CAST({formatted} AS NUMERIC)={id} THEN {formatted} ELSE {id} END")
                 } else {
                     id
                 };
@@ -613,7 +637,7 @@ fn paged(db: &Connection, sql: &str, mut page: Page) -> Result<Output> {
     };
     let mut out = read(&mut db.prepare(&executed)?, page.size)?;
     if let Some((mut edit, _)) = plan {
-        let joined = edit.customer.is_some();
+        let joined = edit.join.is_some();
         for row in &mut out.rows {
             let mut pop_id = || -> Result<i64> {
                 Ok(row
@@ -843,10 +867,40 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn decimal_scale_follows_the_declaration_not_the_label() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE samples (a DECIMAL(10,3), b VARCHAR(20), c NUMERIC(8,2));
+        INSERT INTO samples VALUES (2.5,'001.20',3.14159);",
+        )?;
+        let sql =
+            "SELECT a AS reading, b AS price, c AS total, 4.5 AS cost, 12 AS amount FROM samples";
+        let out = run(&db, sql, 0)?;
+        assert_eq!(
+            (0..5).map(|i| out.visible(0, i)).collect::<Vec<_>>(),
+            ["2.500", "001.20", "3.14159", "4.5", "12"]
+        );
+        for (i, term) in [(0, "2.500"), (1, "001.20"), (2, "3.14159")] {
+            let filtered = execute(
+                &db,
+                sql,
+                Page {
+                    filter: term.into(),
+                    field: Some(i),
+                    size: 10,
+                    ..Default::default()
+                },
+                Default::default(),
+            )?;
+            assert_eq!(filtered.rows, out.rows);
+        }
+        Ok(())
+    }
+    #[test]
     fn filter_uses_display_values_and_preserves_duplicate_labels() -> Result<()> {
         let db = Connection::open_in_memory()?;
         let query = "SELECT 12.5 AS amount, NULL AS amount UNION ALL SELECT 11.1, 22.2;";
-        for (field, filter) in [(0, "12.50"), (1, "NULL")] {
+        for (field, filter) in [(0, "12.5"), (1, "NULL")] {
             let out = execute(
                 &db,
                 query,
@@ -908,7 +962,7 @@ mod tests {
     #[test]
     fn matches_prototype() -> Result<()> {
         let db = open(2256, false)?;
-        let out = run(&db, RECENT, 0)?;
+        let out = run(&db, crate::demo::RECENT, 0)?;
         assert_eq!(out.total, 2193);
         assert_eq!(out.visible(0, 1), "Olivia Martin");
         assert_eq!(out.visible(1, 5), "2025-06-18 14:21:13");

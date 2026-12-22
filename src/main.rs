@@ -1,4 +1,5 @@
 mod db;
+mod demo;
 mod design;
 mod dialogs;
 mod explorer;

@@ -56,16 +56,14 @@ impl Draft {
                 continue;
             }
             let val = cell.value(cx);
-            if self.row.is_none()
-                && plan.customer.is_some()
-                && val.is_none_or(|v| v.trim().is_empty())
-            {
-                if field.linked && field.name == "name" {
-                    return Err((i, "Enter a customer name.".into()));
-                }
-                if !field.linked && field.name == "total_amount" {
-                    return Err((i, "Enter an order amount.".into()));
-                }
+            if self.row.is_none() && field.linked && val.is_none() {
+                return Err((
+                    i,
+                    format!(
+                        "{} is required to resolve the linked row.",
+                        out.cols[i].name
+                    ),
+                ));
             }
             if self.row.is_none() && field.automatic && val.is_none_or(|v| v.trim().is_empty()) {
                 continue;
@@ -85,11 +83,17 @@ impl Draft {
                 changes.push((i, Value::Null));
                 continue;
             };
-            if (field.key || (field.linked && field.name == "name")) && s.trim().is_empty() {
+            if field.key && s.trim().is_empty() {
                 return Err((i, format!("{name} is required.")));
             }
             let ty = &out.cols[i].ty;
-            let value = if ty.contains("INT") {
+            let members = &out.cols[i].enum_values;
+            let value = if !members.is_empty() {
+                if !members.iter().any(|v| v == s) {
+                    return Err((i, format!("Choose a value from the {name} enum.")));
+                }
+                Value::Text(s.to_owned())
+            } else if ty.contains("INT") {
                 Value::Integer(
                     s.trim()
                         .parse()
@@ -146,7 +150,7 @@ pub(super) fn check_row(db: &Connection, out: &Output, row: usize) -> Result<()>
         .context("Table structure changed. Refresh the results.")?;
     ensure!(
         source.base == now.base
-            && source.customer == now.customer
+            && source.join == now.join
             && now.fields == source.fields
             && source.ids.get(row) == now.ids.get(row)
             && source.linked_ids.get(row) == now.linked_ids.get(row)
@@ -180,7 +184,7 @@ fn save(
         check_row(&tx, out, r)?;
         let mut id = source.ids[r];
         for (linked, table) in std::iter::once((false, &source.base))
-            .chain(source.customer.as_ref().map(|t| (true, t)))
+            .chain(source.join.as_ref().map(|j| (true, &j.target)))
         {
             let mut assignments = vec![];
             let mut values = vec![];
@@ -255,45 +259,45 @@ fn save(
     } else {
         let mut names = vec![];
         let mut args = vec![];
-        let mut customer = None;
+        let mut related = None;
         for (i, value) in changes {
             let field = &source.fields[i];
             if field.linked {
-                if field.name == "name"
-                    && let Value::Text(name) = value
-                {
-                    customer = Some(name.trim().to_owned());
-                }
+                related = Some((ident(&field.name), value));
             } else {
                 names.push(ident(&field.name));
                 args.push(value);
             }
         }
-        if source.customer.is_some() {
-            let name = customer
-                .filter(|s| !s.is_empty())
-                .context("Enter a customer name.")?;
-            let mut stmt =
-                tx.prepare("SELECT id FROM main.customers WHERE name = ? COLLATE NOCASE LIMIT 2")?;
+        if let Some(join) = &source.join {
+            let (column, value) = related.context("Enter the linked value.")?;
+            let table = ident(&join.target.table);
+            let sql = format!(
+                "SELECT {} FROM main.{table} WHERE {column} = ? LIMIT 2",
+                join.target.rowid
+            );
+            let mut stmt = tx.prepare(&sql)?;
             let ids = stmt
-                .query_map([&name], |r| r.get::<_, i64>(0))?
+                .query_map([&value], |r| r.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             ensure!(
                 ids.len() < 2,
-                "Multiple customers have this name. Set customer_id in the orders table."
+                "Multiple rows in {table} match {column}. Set {} in {} directly.",
+                ident(&join.foreign_key),
+                ident(&source.base.table)
             );
             let key = if let Some(&id) = ids.first() {
                 id
             } else {
                 write(
                     &tx,
-                    "INSERT INTO main.customers(name) VALUES (?);",
-                    &[Value::Text(name)],
+                    &format!("INSERT INTO main.{table} ({column}) VALUES (?);"),
+                    &[value],
                     &mut log,
                 )?;
                 tx.last_insert_rowid()
             };
-            names.push(ident("customer_id"));
+            names.push(ident(&join.foreign_key));
             args.push(Value::Integer(key));
         }
         ensure!(!names.is_empty(), "Enter a value before adding a row.");
@@ -333,32 +337,9 @@ impl Workspace {
             self.toast("Add a row in the source table.", cx);
             return;
         }
-        let now = self.session().and_then(|s| s.db.as_ref()).and_then(|db| {
-            db.query_row("SELECT datetime('now','localtime')", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .ok()
-        });
         let mut fields = vec![];
         for (i, f) in source.fields.iter().enumerate() {
-            let initial = if let Some(r) = row {
-                out.rows[r][i].as_ref().map(|raw| {
-                    let visible = out.visible(r, i);
-                    if visible != *raw && visible.parse::<f64>().ok() == raw.parse::<f64>().ok() {
-                        visible
-                    } else {
-                        raw.clone()
-                    }
-                })
-            } else if source.base.table == "orders" && !f.linked {
-                match f.name.as_str() {
-                    "status" => Some("pending".into()),
-                    "created_at" => now.clone(),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let initial = row.and_then(|r| out.rows[r][i].clone());
             let writable = !t.hidden.contains(&i)
                 && !(row.is_none() && f.linked && f.key)
                 && !f.readonly
@@ -441,29 +422,14 @@ impl Workspace {
         let Some(edit) = self.edit.as_ref() else {
             return;
         };
-        let source = self.tab().data.editable.as_ref().unwrap();
-        let field = &source.fields[edit.active];
-        let mut entries: Vec<_> = match field.name.as_str() {
-            "status" => vec!["paid", "pending", "refunded", "cancelled"],
-            "payment_method" => vec!["Credit Card", "PayPal", "Alipay", "WeChat Pay"],
-            _ => vec![],
+        let values = &self.tab().data.cols[edit.active].enum_values;
+        if values.is_empty() {
+            return;
         }
-        .into_iter()
-        .map(|v| (v.to_owned(), CellValue(Some(v.to_owned()))))
-        .collect();
-        if field.linked
-            && field.name == "name"
-            && let Some(db) = self.session().and_then(|s| s.db.as_ref())
-            && let Ok(mut stmt) =
-                db.prepare("SELECT DISTINCT name FROM main.customers ORDER BY name LIMIT 1000")
-            && let Ok(names) = stmt.query_map([], |r| r.get::<_, String>(0))
-        {
-            entries.extend(
-                names
-                    .flatten()
-                    .map(|name| (name.clone(), CellValue(Some(name)))),
-            );
-        }
+        let entries = values
+            .iter()
+            .map(|v| (v.clone(), CellValue(Some(v.clone()))))
+            .collect();
         self.popup(w, entries);
     }
     pub(super) fn set_cell(&mut self, val: Option<String>, w: &mut Window, cx: &mut Cx) {

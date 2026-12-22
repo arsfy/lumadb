@@ -335,7 +335,16 @@ fn connections_and_preferences(cx: &mut TestAppContext) {
     perform(&view, cx, NewConnection);
     perform(&view, cx, Provider(3));
     perform(&view, cx, Submit);
-    cx.update(|_, cx| assert_eq!(view.read(cx).profile().kind, "SQLite"));
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.profile().kind, "SQLite");
+        assert!(s.session().unwrap().schema.tables.is_empty());
+        assert!(s.tab().editor.read(cx).value.is_empty());
+        s.tab()
+            .editor
+            .clone()
+            .update(cx, |f, cx| f.set("SELECT 1;".into(), cx));
+    });
     perform(&view, cx, Run);
     cx.update(|_, cx| assert!(view.read(cx).tab().data.total > 0));
     perform(&view, cx, Preferences);
@@ -348,10 +357,7 @@ fn connections_and_preferences(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         let s = view.read(cx);
         assert!(s.settings.dense);
-        assert_eq!(
-            s.settings.saved[&s.tab().target.key()]["demo"],
-            crate::db::RECENT
-        );
+        assert_eq!(s.settings.saved[&s.tab().target.key()]["demo"], "SELECT 1;");
         let stored = serde_json::to_string(&s.settings).unwrap();
         let restored: crate::Settings = serde_json::from_str(&stored).unwrap();
         assert!(!restored.profiles.last().unwrap().online);
@@ -769,7 +775,7 @@ fn linked_insert_checks_names_and_records_both_statements(cx: &mut TestAppContex
         assert!(h[0].sql.contains("New O''Brien"));
         assert_eq!(s.tab().data.total, 2194);
         let db = s.session().unwrap().db.as_ref().unwrap();
-        db.execute_batch("INSERT INTO customers(name) VALUES ('same'), ('SAME')")
+        db.execute_batch("INSERT INTO customers(name) VALUES ('same'), ('same')")
             .unwrap();
     });
     perform(&view, cx, Log);
@@ -786,7 +792,7 @@ fn linked_insert_checks_names_and_records_both_statements(cx: &mut TestAppContex
                 .as_ref()
                 .unwrap()
                 .message
-                .contains("Multiple customers")
+                .contains("Multiple rows in \"customers\"")
         );
         assert_eq!(s.session().unwrap().history.len(), 2);
         assert!(!s.tab().log);
@@ -965,6 +971,12 @@ fn sidebar_context_submenus_and_multiselect(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(copy.center(), None, Modifiers::default());
     cx.run_until_parked();
     assert!(bounds(cx, "menu-Copy DDL").left() > copy.center().x);
+    bounds(cx, "menu-icon-Copy Name");
+    assert!(cx.debug_bounds("menu-icon-Copy DDL").is_none());
+    assert_eq!(
+        bounds(cx, "menu-label-Copy Name").left(),
+        bounds(cx, "menu-label-Copy DDL").left()
+    );
     cx.simulate_keystrokes("left");
     cx.run_until_parked();
     assert!(cx.debug_bounds("menu-Copy DDL").is_none());
@@ -973,6 +985,8 @@ fn sidebar_context_submenus_and_multiselect(cx: &mut TestAppContext) {
     cx.run_until_parked();
     bounds(cx, "menu-Structure Only");
     bounds(cx, "menu-Data Only");
+    bounds(cx, "menu-icon-Structure and Data");
+    assert!(cx.debug_bounds("menu-icon-Structure Only").is_none());
     cx.simulate_keystrokes("escape escape");
     cx.run_until_parked();
     for key in ["node-Tables-orders", "node-Tables-customers"] {
@@ -1004,6 +1018,39 @@ fn sidebar_context_submenus_and_multiselect(cx: &mut TestAppContext) {
                 .contains(&"orders".into())
         );
     });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn submenu_icons_cover_dynamic_and_grouped_items(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |s, cx| {
+            s.open_node(crate::explorer::Node::Connection(0), w);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    menu_click(cx, "menu-Dump Database");
+    bounds(cx, "menu-icon-shop_db");
+    assert!(cx.debug_bounds("menu-icon-analytics").is_none());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    menu_click(cx, "menu-Move to Group");
+    bounds(cx, "menu-icon-New Group…");
+    cx.simulate_keystrokes("escape escape");
+    cx.run_until_parked();
+    right_click(cx, "cell-0-0");
+    menu_click(cx, "menu-Column Options");
+    for key in [
+        "menu-icon-Sort Ascending",
+        "menu-icon-Filter by Column",
+        "menu-icon-Hide Column",
+        "menu-icon-Refresh",
+    ] {
+        bounds(cx, key);
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -1427,13 +1474,13 @@ fn result_context_copies_raw_rows_and_filters_by_display(cx: &mut TestAppContext
     menu_click(cx, "menu-Filter by Value");
     cx.update(|_, cx| {
         let t = view.read(cx).tab();
-        assert_eq!(t.data.page.filter, "12.50");
+        assert_eq!(t.data.page.filter, "12.5");
         assert_eq!(t.data.total, 1);
     });
     perform(&view, cx, ClearFilter);
     right_click(cx, "header-0");
     menu_click(cx, "menu-Sort Ascending");
-    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "3.00"));
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "3"));
     right_click(cx, "header-0");
     menu_click(cx, "menu-Refresh");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.page.sort, Some((0, false))));
@@ -1449,7 +1496,7 @@ fn tab_menu_uses_clicked_query_and_confirms_drafts(cx: &mut TestAppContext) {
     menu_click(cx, "menu-Duplicate Query");
     cx.update(|_, cx| {
         let s = view.read(cx);
-        assert_eq!(s.tab().editor.read(cx).value, crate::db::RECENT.trim());
+        assert_eq!(s.tab().editor.read(cx).value, crate::demo::RECENT.trim());
         assert!(s.tab().saved_name.is_none());
     });
     right_click(cx, "tab-1");
@@ -1580,4 +1627,158 @@ fn multiline_sql_runs_keep_utf8_boundaries() {
     assert_eq!(lines[0][0].color, lines[1][0].color);
     assert_ne!(lines[1][0].color, lines[2][0].color);
     assert_eq!(lines[1].last().unwrap().color, lines[2][0].color);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn strings_use_plain_cells_even_for_sample_names(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("enum-badge-0-3").is_none());
+    for (i, picker) in [
+        (1, "enum-picker-1"),
+        (3, "enum-picker-3"),
+        (4, "enum-picker-4"),
+    ] {
+        perform(&view, cx, Inline(0, i));
+        assert!(cx.debug_bounds(picker).is_none());
+        perform(&view, cx, CellChoices);
+        cx.update(|_, cx| assert!(view.read(cx).menu.is_none()));
+        perform(&view, cx, Cancel);
+    }
+    perform(&view, cx, Inline(0, 3));
+    cx.simulate_keystrokes("r e v i e w enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.edit.is_none());
+        assert_eq!(s.tab().data.visible(0, 3), "review");
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn only_driver_enum_members_enable_badges_and_picker(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    perform(
+        &view,
+        cx,
+        Open(
+            "".into(),
+            "CREATE TABLE levels(level ENUM, status TEXT CHECK(status IN ('paid','pending')));
+        INSERT INTO levels VALUES ('Low', 'paid'), (NULL,'pending'), ('unknown','paid');
+        SELECT * FROM levels ORDER BY rowid;"
+                .into(),
+        ),
+    );
+    perform(&view, cx, RunAll);
+    // A SQLite type name or a CHECK constraint is not a native enum.
+    assert!(cx.debug_bounds("enum-badge-0-0").is_none());
+    assert!(cx.debug_bounds("enum-badge-0-1").is_none());
+    perform(&view, cx, Inline(0, 0));
+    assert!(cx.debug_bounds("enum-picker-0").is_none());
+    perform(&view, cx, Cancel);
+    // Simulate catalog metadata from a driver with native enum support.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.tab_mut().data.cols[0].enum_values = vec!["Low".into(), "HIGH".into(), "NULL".into()];
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    bounds(cx, "enum-badge-0-0");
+    assert!(cx.debug_bounds("enum-badge-1-0").is_none());
+    assert!(cx.debug_bounds("enum-badge-2-0").is_none());
+    perform(&view, cx, Inline(0, 0));
+    menu_click(cx, "enum-picker-0");
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).edit.as_ref().unwrap().fields[0].value(cx),
+            Some("HIGH")
+        )
+    });
+    perform(&view, cx, CellValue(Some("high".into())));
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| assert!(view.read(cx).edit.as_ref().unwrap().error.is_some()));
+    perform(&view, cx, CellValue(Some("HIGH".into())));
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "HIGH"));
+}
+
+#[gpui::test]
+fn join_edit_and_insert_follow_the_projection_and_database_defaults(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    let sql = "CREATE TABLE teams(code INTEGER PRIMARY KEY, label VARCHAR(30));
+        CREATE TABLE tasks(task INTEGER PRIMARY KEY, team INTEGER NOT NULL,
+        status TEXT DEFAULT 'draft', created_at TEXT DEFAULT 'from db');
+        INSERT INTO teams VALUES(1,'One');
+        INSERT INTO tasks(team) VALUES(1);
+        SELECT a.task, b.label AS title, a.status, a.created_at
+        FROM tasks a JOIN teams b ON b.code=a.team ORDER BY a.task;";
+    for action in [
+        Open("".into(), sql.into()),
+        RunAll,
+        Inline(0, 1),
+        CellValue(Some("Alpha".into())),
+        Submit,
+        Edit(None, 0),
+        CellValue(Some("Beta".into())),
+        Submit,
+    ] {
+        perform(&view, cx, action);
+    }
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let out = &s.tab().data;
+        assert_eq!(out.total, 2);
+        assert_eq!(out.visible(0, 1), "Alpha");
+        assert_eq!(out.visible(1, 1), "Beta");
+        assert_eq!(out.visible(1, 2), "draft");
+        assert_eq!(out.visible(1, 3), "from db");
+    });
+}
+
+#[gpui::test]
+fn foreign_key_draft_waits_for_a_table_then_uses_its_primary_key(cx: &mut TestAppContext) {
+    use crate::{
+        design::Cmd,
+        schema::{FK, Prop},
+    };
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    for a in [
+        Sql("CREATE TABLE lookup(label TEXT, code INTEGER PRIMARY KEY);".into()),
+        Switch(1),
+        Design(true),
+        SchemaEdit(Cmd::Section(FK)),
+        SchemaEdit(Cmd::Add),
+        SchemaEdit(Cmd::Set(0, Prop::Columns, "customer_id".into())),
+    ] {
+        perform(&view, cx, a);
+    }
+    let preview = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .tab()
+                .designer
+                .as_ref()
+                .unwrap()
+                .preview_sql(cx)
+        })
+    };
+    assert!(preview(cx).is_err());
+    perform(
+        &view,
+        cx,
+        SchemaEdit(Cmd::Set(0, Prop::References, "lookup".into())),
+    );
+    assert!(
+        preview(cx)
+            .unwrap()
+            .contains(r#"REFERENCES "lookup" ("code")"#)
+    );
 }

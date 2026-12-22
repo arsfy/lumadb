@@ -26,6 +26,35 @@ fn enabled(condition: bool, action: Action) -> Action {
 }
 
 impl Menu {
+    pub fn item_symbol(&self, i: usize, parent: Option<&Menu>) -> Option<&'static str> {
+        let (label, action) = &self.entries[i];
+        let icon = symbol(label, action);
+        if icon.is_some() || (i != 0 && !self.section_before(i)) {
+            return icon;
+        }
+        // Reuse the parent icon only when the whole section lacks a visual cue.
+        let end = self
+            .breaks
+            .iter()
+            .copied()
+            .find(|&b| b > i)
+            .unwrap_or(self.entries.len());
+        if self.entries[i + 1..end]
+            .iter()
+            .any(|(label, action)| symbol(label, action).is_some())
+        {
+            return None;
+        }
+        match action {
+            Copy(_) => Some("copy"),
+            Explore(explorer::Cmd::Open(..)) => Some("square-terminal"),
+            _ => parent
+                .and_then(|m| m.entries.get(m.index))
+                .and_then(|(label, action)| symbol(label, action))
+                .or(Some("arrow-right")),
+        }
+    }
+
     // Separators never take a keyboard position or become an action.
     pub fn section_before(&self, i: usize) -> bool {
         if i == 0 {
@@ -77,7 +106,7 @@ impl Menu {
         self.scroll.scroll_to_item(item);
     }
 }
-pub fn symbol(label: &str, a: &Action) -> Option<&'static str> {
+fn symbol(label: &str, a: &Action) -> Option<&'static str> {
     match a {
         Remove(Removal::Group(_) | Removal::TableGroup(..)) => Some("folder-minus"),
         Remove(Removal::Empty(..) | Removal::Tables(_, _, true)) => Some("eraser"),
@@ -104,6 +133,9 @@ pub fn symbol(label: &str, a: &Action) -> Option<&'static str> {
             Some("file-down")
         }
         Explore(explorer::Cmd::Json(..)) => Some("file-braces"),
+        Explore(explorer::Cmd::Dump(..) | explorer::Cmd::Move(..)) => None,
+        Collapse => Some("chevrons-down-up"),
+        Explore(explorer::Cmd::Clear) => Some("x"),
         Submenu(_) => Some(match label {
             "Column Options" => "columns-3",
             "Copy" => "copy",
@@ -120,6 +152,7 @@ pub fn symbol(label: &str, a: &Action) -> Option<&'static str> {
             "Sort Ascending" => "arrow-up",
             "Filter by Column" | "Filter by Value" => "list-filter",
             "Hide Column" => "columns-3",
+            "Refresh" => "refresh-cw",
             "Edit Row" => "square-pen",
             "Add Row" => "plus",
             "New Database…" | "Open Database" => "database",

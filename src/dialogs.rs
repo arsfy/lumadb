@@ -611,7 +611,7 @@ impl Workspace {
                     .child("Preview")
                     .child(box_view(p).bg(p.bg).p(px(16.)).child(ui::sql_code(
                         p,
-                        "SELECT id, name\nFROM customers\nORDER BY name ASC\nLIMIT 50;",
+                        "SELECT id, name\nFROM items\nORDER BY name ASC\nLIMIT 50;",
                         self.settings.font,
                     )))
                     .child(muted(p, "Applies to the editor and SQL previews."));
@@ -619,10 +619,7 @@ impl Workspace {
             2 => {
                 let dense = self.settings.dense;
                 let mut grid = box_view(p);
-                for (i, name) in ["Customer", "Olivia Martin", "Jackson Lee", "Sophia Brown"]
-                    .iter()
-                    .enumerate()
-                {
+                for (i, name) in ["Name", "Alpha", "Bravo", "Charlie"].iter().enumerate() {
                     grid = grid.child(
                         row()
                             .h(px(if dense { 25. } else { 35. }))

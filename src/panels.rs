@@ -390,7 +390,7 @@ impl Workspace {
                         .unwrap_or("main")
                         .to_owned()
                 } else {
-                    "shop_db".into()
+                    "main".into()
                 };
                 let group = vals[2].trim().to_string();
                 if d.fields[2].0 == "New group name" {
@@ -449,18 +449,21 @@ impl Workspace {
                         vals[5].trim().into()
                     },
                 };
+                let t = Target::new(i, &db);
+                if index.is_none() || !self.settings.profiles[i].databases.contains(&db) {
+                    self.settings.empty.insert(t.key());
+                }
                 if index.is_some() {
                     self.settings.profiles[i] = p
                 } else {
                     self.settings.profiles.push(p)
                 }
                 if d.option {
-                    let t = Target::new(i, &db);
                     self.ensure_db(&t)?;
                     self.opened
                         .extend([format!("p{i}"), t.key(), format!("{}Tables", t.key())]);
                     if index.is_none() {
-                        self.query(t, String::new(), db::RECENT.into(), cx)
+                        self.query(t, String::new(), String::new(), cx)
                     }
                 }
                 self.persist(cx)
@@ -639,9 +642,9 @@ impl Workspace {
                 cx.stop_propagation();
                 cx.notify()
             }))
-            .child(self.menu_panel(menu, false, width, height, cx))
+            .child(self.menu_panel(menu, None, width, height, cx))
             .when_some(menu.child.as_deref(), |d, m| {
-                d.child(self.menu_panel(m, true, width, height, cx))
+                d.child(self.menu_panel(m, Some(menu), width, height, cx))
             })
     }
     pub(super) fn submenu(&mut self, groups: Vec<menu::Entries>, w: &Window) {
@@ -682,12 +685,13 @@ impl Workspace {
     fn menu_panel(
         &self,
         menu: &Menu,
-        child: bool,
+        parent: Option<&Menu>,
         width: f32,
         height: f32,
         cx: &Cx,
     ) -> impl IntoElement + use<> {
         let p = self.theme;
+        let child = parent.is_some();
         let heading = match menu.kind {
             MenuKind::Sort => Some("Sort by"),
             MenuKind::Columns => Some("Visible columns"),
@@ -808,12 +812,13 @@ impl Workspace {
             }
             let danger = matches!(a, Remove(_) | Delete(_));
             if menu.title.is_some() || child {
-                let slot = div()
-                    .flex_none()
-                    .size(px(15.))
-                    .when_some(menu::symbol(label, a), |d, s| {
-                        d.child(icon(s, 15., if danger { rgb(0xf06464) } else { p.dim }))
-                    });
+                let slot = div().flex_none().size(px(15.)).when_some(
+                    menu.item_symbol(i, parent),
+                    |d, s| {
+                        d.debug_selector(|| format!("menu-icon-{label}"))
+                            .child(icon(s, 15., if danger { rgb(0xf06464) } else { p.dim }))
+                    },
+                );
                 item = item.child(slot);
             }
             item = item

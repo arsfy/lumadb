@@ -34,30 +34,36 @@ impl Workspace {
         focus.focus(w, cx);
         let search = Field::new(cx, "", "Search objects", false);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let demo = !settings.empty.contains(&target.key());
+        let sql = if demo { demo::RECENT } else { "" };
+        let mut tabs = vec![Tab::new(1, target.clone(), "Query 1", sql.trim(), None, cx)];
+        let mut selected_node = target.key();
+        if demo {
+            for name in demo::TABLES {
+                tabs.push(Tab::new(
+                    tabs.len() + 1,
+                    target.clone(),
+                    name,
+                    "",
+                    Some(name.into()),
+                    cx,
+                ));
+            }
+            selected_node.push_str(demo::TABLES[0]);
+        }
         let mut app = Self {
             logos: ui::ProviderLogos::new(cx),
             settings,
             focus,
             search,
             sessions: HashMap::new(),
-            tabs: vec![
-                Tab::new(1, target.clone(), "Query 1", db::RECENT.trim(), None, cx),
-                Tab::new(2, target.clone(), "orders", "", Some("orders".into()), cx),
-                Tab::new(
-                    3,
-                    target.clone(),
-                    "customers",
-                    "",
-                    Some("customers".into()),
-                    cx,
-                ),
-            ],
+            serial: tabs.len(),
+            tabs,
             active: 0,
-            serial: 3,
             query_number: 1,
             sidebar: true,
             opened: HashSet::from(["p0".into(), target.key(), format!("{}Tables", target.key())]),
-            selected_node: format!("{}orders", target.key()),
+            selected_node,
             viewport_height: 802.,
             editor_height: None,
             limit_input: None,
@@ -74,7 +80,11 @@ impl Workspace {
             theme: Theme::new(true),
             tab_scroll: ScrollHandle::new(),
         };
-        app.run(db::RECENT.into(), app.first(), RunMode::Editor, cx);
+        if demo {
+            app.run(sql.into(), app.first(), RunMode::Editor, cx);
+        } else if let Err(e) = app.ensure_db(&target) {
+            app.toast(e.to_string(), cx);
+        }
         app
     }
     pub(super) fn tab(&self) -> &Tab {
@@ -120,7 +130,11 @@ impl Workspace {
     }
     pub(super) fn ensure_db(&mut self, target: &Target) -> anyhow::Result<()> {
         if !self.sessions.contains_key(target) {
-            let count = if self.settings.empty.contains(&target.key()) {
+            let count = if self
+                .settings
+                .empty
+                .contains(&Target::new(target.profile, &target.db).key())
+            {
                 0
             } else if target.profile == 0 {
                 2256

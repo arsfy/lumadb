@@ -277,16 +277,25 @@ impl Designer {
     }
 }
 impl Workspace {
-    fn first_column(&self, d: &Designer, table: &str, cx: &App) -> Option<String> {
+    fn referenced_key(
+        &self,
+        d: &Designer,
+        table: &str,
+        position: usize,
+        cx: &App,
+    ) -> Option<String> {
         if table == d.name.read(cx).value.trim() {
-            return d.rows[COL].first().map(|f| value(f, Name, cx).to_owned());
+            return d.rows[COL]
+                .iter()
+                .find(|f| f.key == position + 1)
+                .map(|f| value(f, Name, cx).to_owned());
         }
         self.session()?
             .db
             .as_ref()?
             .query_row(
-                "SELECT name FROM pragma_table_info(?1) ORDER BY cid LIMIT 1",
-                [table],
+                "SELECT name FROM pragma_table_info(?1) WHERE pk=?2",
+                rusqlite::params![table, position + 1],
                 |r| r.get(0),
             )
             .ok()
@@ -443,36 +452,14 @@ impl Workspace {
                     d.name.read(cx).value.trim()
                 };
                 let n = d.rows[section].len() + 1;
-                let first = value(&d.rows[COL][0], Name, cx);
-                let local = d.rows[COL]
-                    .iter()
-                    .map(|c| value(c, Name, cx))
-                    .find(|n| n.ends_with("_id"))
-                    .unwrap_or(first);
                 let name = match section {
                     IDX => format!("idx_{table}_{n}"),
                     UNIQUE => format!("uq_{table}_{n}"),
                     TRIGGER => format!("trg_{table}_insert"),
-                    FK => format!("fk_{table}_{local}"),
+                    FK => format!("fk_{table}_{n}"),
                     _ => String::new(),
                 };
-                let mut r = Record::new(section, &name);
-                if section == FK {
-                    let tables = d.choices(References, self, cx);
-                    let expected = format!("{}s", local.trim_end_matches("_id"));
-                    let other = tables
-                        .iter()
-                        .find(|t| **t == expected)
-                        .or_else(|| tables.iter().find(|t| *t != table))
-                        .map_or(table, String::as_str);
-                    r.put(Columns, local);
-                    r.put(References, other);
-                    r.put(
-                        RefColumns,
-                        self.first_column(&d, other, cx).unwrap_or_default(),
-                    );
-                }
-                let e = entry(&r, cx);
+                let e = entry(&Record::new(section, &name), cx);
                 e.fields[&Name].update(cx, |f, _| f.select_all());
                 e.fields[&Name].read(cx).focus.clone().focus(w, cx);
                 d.selected = Some(d.rows[section].len());
@@ -532,11 +519,14 @@ impl Workspace {
                     set(
                         e,
                         RefColumns,
-                        &vec![
-                            self.first_column(&d, &v, cx).unwrap_or_default();
-                            value(e, Columns, cx).split(',').count()
-                        ]
-                        .join(", "),
+                        &value(e, Columns, cx)
+                            .split(',')
+                            .enumerate()
+                            .map(|(index, _)| {
+                                self.referenced_key(&d, &v, index, cx).unwrap_or_default()
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
                         cx,
                     );
                 }
@@ -598,12 +588,14 @@ impl Workspace {
                 if let Some(i) = d.selected {
                     let e = &d.rows[FK][i];
                     let reference = self
-                        .first_column(&d, value(e, References, cx), cx)
+                        .referenced_key(
+                            &d,
+                            value(e, References, cx),
+                            value(e, Columns, cx).split(',').count(),
+                            cx,
+                        )
                         .unwrap_or_default();
-                    for (k, default) in [
-                        (Columns, value(&d.rows[COL][0], Name, cx).to_owned()),
-                        (RefColumns, reference),
-                    ] {
+                    for (k, default) in [(Columns, String::new()), (RefColumns, reference)] {
                         let mut fields = value(e, k, cx)
                             .split(',')
                             .map(str::trim)
@@ -1293,7 +1285,16 @@ impl Designer {
                     .px(px(9.))
                     .h(px(32.))
                     .gap(px(8.))
-                    .child(div().truncate().child(v(k).to_owned()))
+                    .child(
+                        div().truncate().child(
+                            if k == References && v(k).is_empty() {
+                                "Choose table"
+                            } else {
+                                v(k)
+                            }
+                            .to_owned(),
+                        ),
+                    )
                     .child(gap())
                     .child(icon("chevron-down", 13., p.dim)),
                 if (k == Generated && r.key > 0) || (k == Mode && v(Generated) != "None") {
@@ -1422,9 +1423,16 @@ impl Designer {
                                 .border_1()
                                 .border_color(p.line)
                                 .px(px(9.))
-                                .child(div().truncate().child(
-                                    v(k).split(',').nth(index).unwrap_or("—").trim().to_owned(),
-                                ))
+                                .child(
+                                    div().truncate().child(
+                                        v(k).split(',')
+                                            .nth(index)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("Choose column")
+                                            .to_owned(),
+                                    ),
+                                )
                                 .child(gap())
                                 .child(icon("chevron-down", 13., p.dim)),
                             SchemaEdit(PairMenu(index, k)),

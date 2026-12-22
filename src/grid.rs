@@ -427,11 +427,20 @@ impl Workspace {
             if changes > 0 {
                 label += &format!(" · {changes} change{}", if changes == 1 { "" } else { "s" });
             }
-            let linked = out.editable.as_ref().is_some_and(|s| {
-                s.fields
+            let linked = out.editable.as_ref().and_then(|s| {
+                let join = s.join.as_ref()?;
+                if d.row.is_none() {
+                    Some(format!("· Find or create a row in {}", join.target.table))
+                } else if s
+                    .fields
                     .iter()
                     .zip(&d.fields)
                     .any(|(f, c)| f.linked && c.dirty(cx))
+                {
+                    Some(format!("· Updates the shared row in {}", join.target.table))
+                } else {
+                    None
+                }
             });
             footer = footer.child(
                 row()
@@ -440,13 +449,8 @@ impl Workspace {
                     .text_color(p.blue)
                     .child(icon("pencil", 12., p.blue))
                     .child(div().truncate().child(label))
-                    .when(linked && d.row.is_some(), |r| {
-                        r.child(
-                            div()
-                                .truncate()
-                                .text_color(p.dim)
-                                .child("· Changes all orders for this customer"),
-                        )
+                    .when_some(linked, |r, notice| {
+                        r.child(div().truncate().text_color(p.dim).child(notice))
                     }),
             );
         } else if let Some((r, _)) = t.selected.filter(|_| !t.messages) {
@@ -530,25 +534,18 @@ impl Workspace {
             .filter(|(i, _)| !t.hidden.contains(i))
             .map(|(i, c)| {
                 let key = format!("{prefix}{i}");
-                let base = match c.name.as_str() {
-                    "id" => 106.,
-                    "customer_name" => 172.,
-                    "total_amount" => 152.,
-                    "status" => 148.,
-                    "payment_method" => 183.,
-                    "created_at" => 235.,
-                    _ => ((c.name.len().max(c.ty.len()).max(
-                        out.rows
-                            .iter()
-                            .take(50)
-                            .filter_map(|r| r[i].as_ref().map(|s| s.chars().count()))
-                            .max()
-                            .unwrap_or(0),
-                    ) as f32)
-                        * 7.7
-                        + 46.)
-                        .clamp(108., 330.),
-                };
+                let contents = out
+                    .rows
+                    .iter()
+                    .take(50)
+                    .filter_map(|r| r[i].as_deref())
+                    .chain(c.enum_values.iter().map(String::as_str))
+                    .map(|s| s.chars().take(44).count())
+                    .max()
+                    .unwrap_or(0);
+                let label = c.name.chars().count().max(c.ty.chars().count());
+                let padding = if c.enum_values.is_empty() { 46. } else { 68. };
+                let base = (label.max(contents) as f32 * 7.7 + padding).clamp(106., 330.);
                 let size = self.settings.widths.get(&key).copied().unwrap_or(base);
                 (i, key, size)
             })
@@ -947,10 +944,8 @@ impl Workspace {
                 && active
             {
                 let meta = &out.editable.as_ref().unwrap().fields[i];
-                let options = matches!(meta.name.as_str(), "status" | "payment_method")
-                    || (meta.linked && meta.name == "name");
-                let can_null =
-                    meta.nullable && !(meta.linked && meta.name == "name" && row_index.is_none());
+                let options = !out.cols[i].enum_values.is_empty();
+                let can_null = meta.nullable && !(meta.linked && row_index.is_none());
                 cell = cell
                     .pr(px(
                         (if options { 20. } else { 0. }) + (if can_null { 22. } else { 5. })
@@ -982,6 +977,7 @@ impl Workspace {
                     cell = cell.child(hit(
                         row()
                             .absolute()
+                            .debug_selector(|| format!("enum-picker-{i}"))
                             .right(px(3.))
                             .h_full()
                             .w(px(18.))
@@ -1003,19 +999,19 @@ impl Workspace {
                     let r = row_index.unwrap();
                     (out.visible(r, i), out.rows[r][i].is_none())
                 };
-                let badge = if out.cols[i].name == "status" {
-                    match text.as_str() {
-                        "paid" => Some((0x75e7b6, 0x138556, 0x1b4038, 0xe2f7ed, 0x18ad70)),
-                        "pending" => Some((0xffbf64, 0xb16a02, 0x433527, 0xfff2da, 0xf29c1c)),
-                        "refunded" => Some((0xc9a3ff, 0x8350c4, 0x39304f, 0xf0eaff, 0x9a67e8)),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                cell = if let Some((a, b, c, d, e)) = badge {
+                cell = if !null
+                    && let Some(member) = out.cols[i].enum_values.iter().position(|v| v == &text)
+                {
+                    let colors = [
+                        (0x75e7b6, 0x138556, 0x1b4038, 0xe2f7ed, 0x18ad70),
+                        (0xffbf64, 0xb16a02, 0x433527, 0xfff2da, 0xf29c1c),
+                        (0xc9a3ff, 0x8350c4, 0x39304f, 0xf0eaff, 0x9a67e8),
+                        (0x8dc4ff, 0x1c5caa, 0x203b60, 0xe5efff, 0x4088cc),
+                    ];
+                    let (a, b, c, d, e) = colors[member % colors.len()];
                     cell.child(
                         row()
+                            .debug_selector(|| format!("enum-badge-{index}-{i}"))
                             .gap(px(5.))
                             .px(px(8.))
                             .h(px(21.))
