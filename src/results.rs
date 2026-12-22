@@ -56,7 +56,7 @@ impl Workspace {
         let mut tabs = row()
             .flex_none()
             .id(("result-sets", t.id))
-            .h(px(34.))
+            .h(px(30.))
             .px(px(10.))
             .gap(px(4.))
             .bg(p.strip)
@@ -80,7 +80,7 @@ impl Workspace {
             tabs = tabs.child(
                 btn(p, symbol, &label, SelectResult(i), cx)
                     .debug_selector(|| format!("result-tab-{i}"))
-                    .h(px(26.))
+                    .h(px(24.))
                     .text_size(px(12.))
                     .text_color(if current { p.blue } else { p.dim })
                     .when(current, |b| b.bg(p.selected)),

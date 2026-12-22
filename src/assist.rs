@@ -133,15 +133,17 @@ impl Workspace {
     }
     pub(super) fn completion_view(&self, width: f32, height: f32, cx: &Cx) -> Option<Div> {
         let c = self.completion.as_ref()?;
-        let pos = self.tab().editor.read(cx).caret()?;
+        const ROW_HEIGHT: f32 = 25.;
+        let editor = self.tab().editor.read(cx);
+        let pos = editor.caret()?;
         let p = self.theme;
-        let h = c.items.len().min(7) as f32 * 28. + 10.;
+        let h = c.items.len().min(7) as f32 * ROW_HEIGHT + 10.;
         let x = f32::from(pos.x).clamp(4., (width - 324.).max(4.));
         let y = f32::from(pos.y);
         let y = if y + h <= height {
             y
         } else {
-            (y - 26. - h).max(0.)
+            (y - f32::from(editor.leading()) - h).max(0.)
         };
         let offset = (c.index.saturating_sub(3)).min(c.items.len().saturating_sub(7));
         let mut panel = col()
@@ -159,7 +161,7 @@ impl Workspace {
             .debug_selector(|| "sql-completion".into())
             .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
                 if let Some(c) = &mut s.completion {
-                    c.index = if e.delta.pixel_delta(px(28.)).y > px(0.) {
+                    c.index = if e.delta.pixel_delta(px(ROW_HEIGHT)).y > px(0.) {
                         c.index.saturating_sub(1)
                     } else {
                         (c.index + 1).min(c.items.len() - 1)
@@ -177,7 +179,7 @@ impl Workspace {
             panel = panel.child(
                 row()
                     .debug_selector(|| format!("sql-suggestion-{i}"))
-                    .h(px(28.))
+                    .h(px(ROW_HEIGHT))
                     .rounded_sm()
                     .px(px(6.))
                     .gap(px(7.))

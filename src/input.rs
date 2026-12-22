@@ -19,7 +19,6 @@ pub struct Field {
     marked: Option<Range<usize>>,
     layout: Vec<(usize, Point<Pixels>, ShapedLine)>,
     scroll: Point<Pixels>,
-    line_height: f32,
     reveal: bool,
     selecting: bool,
     drag_position: Option<Point<Pixels>>,
@@ -35,7 +34,11 @@ impl Field {
         cx.new(|cx| Self {
             value: value.into(),
             focus: cx.focus_handle(),
-            size: if sql { 14. } else { 13. },
+            size: if sql {
+                super::Settings::DEFAULT_FONT
+            } else {
+                super::ui::FONT_SIZE
+            },
             hint: hint.into(),
             masked: false,
             sql,
@@ -47,7 +50,6 @@ impl Field {
             marked: None,
             layout: vec![],
             scroll: Point::default(),
-            line_height: 25.2,
             reveal: false,
             selecting: false,
             drag_position: None,
@@ -142,8 +144,12 @@ impl Field {
     fn utf16(&self, r: Range<usize>) -> Range<usize> {
         self.units(r.start)..self.units(r.end)
     }
-    fn leading(&self) -> Pixels {
-        px(if self.sql { self.line_height } else { 20. })
+    pub(super) fn leading(&self) -> Pixels {
+        px(if self.sql {
+            (self.size * 1.55).round()
+        } else {
+            17.
+        })
     }
     fn display_index(&self, byte: usize) -> usize {
         if self.mask_offsets.is_empty() {
@@ -349,22 +355,16 @@ impl Field {
         }
         let style = w.text_style();
         let dark = style.color.l > 0.55;
-        let height = f32::from(w.viewport_size().height);
-        self.line_height = (height * 0.028 / 0.89).clamp(self.size * 1.4, self.size * 1.83);
         let lead = self.leading();
         let gutter = if self.sql {
-            px(66.)
+            px(54.)
         } else if self.grid_cell {
             px(0.)
         } else {
             px(1.)
         };
         let pad = if self.sql {
-            px(if height <= 721. {
-                10.
-            } else {
-                (height * 0.018 / 0.89).clamp(10., 18.)
-            })
+            px(9.)
         } else if self.multiline {
             px(5.)
         } else {
@@ -485,7 +485,7 @@ impl Field {
                     None,
                 );
                 let _ = num.paint(
-                    point(b.left() + gutter - px(23.) - num.width, y),
+                    point(b.left() + gutter - px(17.) - num.width, y),
                     lead,
                     TextAlign::Left,
                     None,

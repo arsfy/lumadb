@@ -67,9 +67,9 @@ impl Menu {
     }
     pub fn row_height(&self, child: bool) -> f32 {
         if self.title.is_some() || child {
-            28.
+            25.
         } else {
-            31.
+            27.
         }
     }
     pub fn panel_height(&self, child: bool, height: f32) -> f32 {

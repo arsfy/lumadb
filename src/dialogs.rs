@@ -59,7 +59,7 @@ pub fn secondary(p: Theme, label: &str, a: Action, cx: &Cx) -> Div {
         .border_1()
         .border_color(p.line)
         .bg(p.input)
-        .h(px(31.))
+        .h(px(27.))
         .font_weight(FontWeight::MEDIUM)
 }
 pub fn muted(p: Theme, s: impl Into<String>) -> Div {
@@ -90,7 +90,7 @@ fn drag(d: Div, cx: &Cx) -> Div {
 fn control(p: Theme, label: &str, a: Action, cx: &Cx) -> Div {
     hit(
         row()
-            .h(px(30.))
+            .h(px(26.))
             .min_w(px(92.))
             .gap(px(6.))
             .px(px(10.))
@@ -217,7 +217,7 @@ impl Dialog {
         let f = &self.fields[i].1;
         let password = matches!(self.kind, Form::Profile(..)) && matches!(i, 6 | 15);
         let box_element = row()
-            .h(px(32.))
+            .h(px(28.))
             .px(px(9.))
             .bg(p.input)
             .border_1()
@@ -440,7 +440,7 @@ impl Workspace {
             .gap(px(2.))
             .child(drag(
                 row()
-                    .h(px(50.))
+                    .h(px(43.))
                     .gap(px(8.))
                     .px(px(8.))
                     .child(hit(dot(rgb(0xff6059), 12.), Cancel, cx))
@@ -464,7 +464,7 @@ impl Workspace {
                     .id(("pref", i))
                     .px(px(8.))
                     .gap(px(8.))
-                    .h(px(33.))
+                    .h(px(28.))
                     .rounded(px(7.))
                     .when_else(
                         d.page == i,
@@ -488,11 +488,11 @@ impl Workspace {
                 cx,
             ));
         }
-        let mut body = col().flex_1().p(px(22.)).gap(px(14.));
+        let mut body = col().flex_1().p(px(18.)).gap(px(12.));
         let setting = |name: &'static str, control: Div| {
             box_view(p).bg(p.bg).child(
                 row()
-                    .h(px(44.))
+                    .h(px(38.))
                     .px(px(13.))
                     .child(name)
                     .child(gap())
@@ -635,7 +635,7 @@ impl Workspace {
                 for (i, name) in ["Name", "Alpha", "Bravo", "Charlie"].iter().enumerate() {
                     grid = grid.child(
                         row()
-                            .h(px(if dense { 25. } else { 35. }))
+                            .h(px(self.settings.row_height()))
                             .border_b_1()
                             .border_color(p.grid)
                             .bg(if i == 0 { p.head } else { p.bg })
@@ -679,7 +679,7 @@ impl Workspace {
                     list = list.child(
                         row()
                             .px(px(14.))
-                            .h(px(40.))
+                            .h(px(34.))
                             .border_b_1()
                             .border_color(p.grid)
                             .child(label)
@@ -701,7 +701,7 @@ impl Workspace {
         }
         row()
             .w(px(692.))
-            .h(px(446.))
+            .h(px(410.))
             .bg(p.bar)
             .rounded(px(16.))
             .child(side)
@@ -711,7 +711,7 @@ impl Workspace {
                     .flex_1()
                     .child(drag(
                         row()
-                            .h(px(50.))
+                            .h(px(43.))
                             .border_b_1()
                             .border_color(p.line)
                             .px(px(22.))
@@ -723,7 +723,7 @@ impl Workspace {
                     .child(body)
                     .child(
                         row()
-                            .h(px(54.))
+                            .h(px(46.))
                             .border_t_1()
                             .border_color(p.line)
                             .px(px(22.))
@@ -742,7 +742,7 @@ impl Workspace {
         let edit = matches!(d.kind, Form::Profile(Some(_), _));
         let header = drag(
             row()
-                .h(px(62.))
+                .h(px(51.))
                 .rounded_t(px(16.))
                 .flex_none()
                 .px(px(28.))
@@ -776,14 +776,14 @@ impl Workspace {
         );
         let mut footer = row()
             .flex_none()
-            .h(px(65.))
+            .h(px(54.))
             .rounded_b(px(16.))
             .bg(p.bar)
             .border_t_1()
             .border_color(p.line)
             .px(px(28.))
             .gap(px(9.));
-        let mut body = col().flex_none().px(px(26.)).py(px(18.)).gap(px(12.));
+        let mut body = col().flex_none().px(px(22.)).py(px(14.)).gap(px(10.));
         if let Form::Profile(_, kind) = &d.kind {
             let v = |i| d.val(i, cx);
             let file = kind == "SQLite";
@@ -1013,7 +1013,7 @@ impl Workspace {
                         .border_color(p.line)
                         .bg(p.input)
                         .px(px(14.))
-                        .h(px(31.)),
+                        .h(px(27.)),
                 )
                 .child(hit(
                     row()
@@ -1032,7 +1032,7 @@ impl Workspace {
                     if edit { Cancel } else { NewConnection },
                     cx,
                 ))
-                .child(primary(&d.button, Submit, cx).h(px(32.)));
+                .child(primary(&d.button, Submit, cx).h(px(28.)));
         } else {
             let mut cards = row().gap(px(12.)).mt(px(15.));
             for (i, (engine, port, _)) in PROVIDERS.iter().enumerate() {
@@ -1149,7 +1149,7 @@ impl Workspace {
                 let mut grid = box_view(p);
                 for (i, pair) in values.chunks(2).enumerate() {
                     let mut line = row()
-                        .h(px(34.))
+                        .h(px(30.))
                         .when(i > 0, |r| r.border_t_1().border_color(p.line));
                     for (j, (k, val)) in pair.iter().enumerate() {
                         line = line.child(
@@ -1310,7 +1310,7 @@ impl Workspace {
                 let check = |n: Option<String>, label: String, checked: bool| {
                     hit(
                         row()
-                            .h(px(32.))
+                            .h(px(28.))
                             .flex_none()
                             .gap(px(9.))
                             .px(px(8.))
@@ -1443,7 +1443,7 @@ impl Workspace {
                     .child(
                         ui::submit_button(&button, Submit, danger, cx)
                             .min_w(px(66.))
-                            .h(px(33.)),
+                            .h(px(28.)),
                     ),
             )
     }
@@ -1487,7 +1487,7 @@ pub fn heading(p: Theme, d: &Dialog, cx: &Cx) -> Div {
     drag(
         row()
             .flex_none()
-            .h(px(56.))
+            .h(px(46.))
             .pt(px(6.))
             .px(px(23.))
             .child(
@@ -1504,7 +1504,7 @@ pub fn heading(p: Theme, d: &Dialog, cx: &Cx) -> Div {
 pub fn footer(p: Theme) -> Div {
     row()
         .flex_none()
-        .h(px(55.))
+        .h(px(46.))
         .rounded_b(px(16.))
         .border_t_1()
         .border_color(p.line)

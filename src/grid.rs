@@ -1,7 +1,12 @@
 use super::*;
 
-const GUTTER: f32 = 52.;
-const PADDING: f32 = 17.;
+const GUTTER: f32 = 46.;
+const PADDING: f32 = 12.;
+const HEADER_HEIGHT: f32 = 38.;
+
+fn thumb_height(track: f32, content: f32) -> Option<f32> {
+    (content > track && track > 16.).then(|| (track * track / content).max(16.))
+}
 
 fn fit_column(out: &Output, i: usize, w: &Window) -> f32 {
     let style = w.text_style();
@@ -18,13 +23,13 @@ fn fit_column(out: &Output, i: usize, w: &Window) -> f32 {
         };
         f32::from(
             w.text_system()
-                .shape_line(text.to_owned().into(), px(13.), &[run], None)
+                .shape_line(text.to_owned().into(), px(ui::FONT_SIZE), &[run], None)
                 .width,
         )
     };
     let column = &out.cols[i];
-    let mut width = (measure(&column.name, FontWeight::SEMIBOLD) + 62.)
-        .max(measure(&column.ty, FontWeight::NORMAL) + 56.);
+    let mut width = (measure(&column.name, FontWeight::SEMIBOLD) + 2. * PADDING + 28.)
+        .max(measure(&column.ty, FontWeight::NORMAL) + 2. * PADDING + 22.);
     for r in 0..out.rows.len() {
         if width >= 700. {
             break;
@@ -34,7 +39,7 @@ fn fit_column(out: &Output, i: usize, w: &Window) -> f32 {
             return 700.;
         }
         for line in value.lines() {
-            width = width.max(measure(line, FontWeight::NORMAL) + 56.);
+            width = width.max(measure(line, FontWeight::NORMAL) + 2. * PADDING + 22.);
         }
     }
     width.round().clamp(56., 700.)
@@ -139,13 +144,6 @@ impl Workspace {
         page.index = 0;
         self.repage(page, cx);
     }
-    fn row_height(&self) -> f32 {
-        if self.settings.dense {
-            28.
-        } else {
-            (self.viewport_height * 0.0415 / 0.89).clamp(33., 40.)
-        }
-    }
     fn widths_key(&self) -> String {
         let t = self.tab();
         let names = t
@@ -215,11 +213,7 @@ impl Workspace {
             )
         };
         let bar = row()
-            .h(px(if self.viewport_height <= 721. {
-                38.
-            } else {
-                42.
-            }))
+            .h(px(34.))
             .px(px(11.))
             .bg(p.bar)
             .flex_none()
@@ -375,11 +369,7 @@ impl Workspace {
         let right = page.index + 1 < count && self.busy.is_none();
         let button = |name: &str, action| btn(p, name, "", action, cx).px(px(5.));
         let mut footer = row()
-            .h(px(if self.viewport_height <= 721. {
-                34.
-            } else {
-                38.
-            }))
+            .h(px(32.))
             .flex_none()
             .px(px(12.))
             .gap(px(2.))
@@ -566,13 +556,20 @@ impl Workspace {
     }
     pub(super) fn scroll_rows(&self, y: Pixels) {
         let tab = self.tab();
-        let bounds = tab.scroll.0.borrow().base_handle.bounds();
-        let fraction = ((y - bounds.top() - px(8.)) / (bounds.size.height - px(16.)).max(px(1.)))
-            .clamp(0., 1.);
-        let row_height = self.row_height();
-        let visible = f32::from(bounds.size.height) / row_height;
-        let index = (fraction * (tab.data.rows.len() as f32 - visible).max(0.)).round() as usize;
-        tab.scroll.scroll_to_item_strict(index, ScrollStrategy::Top);
+        let scroll = &tab.scroll.0.borrow().base_handle;
+        let bounds = scroll.bounds();
+        let track = f32::from(bounds.size.height);
+        let content = self.grid_row_count() as f32 * self.settings.row_height();
+        let Some(thumb) = thumb_height(track, content) else {
+            return;
+        };
+        // A viewport can end partway through a row. Keep the offset in pixels.
+        let fraction = ((f32::from(y - bounds.top()) - thumb / 2.) / (track - thumb)).clamp(0., 1.);
+        scroll.set_offset(point(scroll.offset().x, px(-fraction * (content - track))));
+    }
+    fn grid_row_count(&self) -> usize {
+        self.tab().data.rows.len()
+            + usize::from(self.edit.as_ref().is_some_and(|d| d.row.is_none()))
     }
     fn layout_columns(&self, width: f32) -> Vec<(usize, String, f32)> {
         let t = self.tab();
@@ -595,8 +592,8 @@ impl Workspace {
                     .max()
                     .unwrap_or(0);
                 let label = c.name.chars().count().max(c.ty.chars().count());
-                let padding = if c.enum_values.is_empty() { 46. } else { 68. };
-                let base = (label.max(contents) as f32 * 7.7 + padding).clamp(106., 330.);
+                let padding = 2. * PADDING + if c.enum_values.is_empty() { 12. } else { 34. };
+                let base = (label.max(contents) as f32 * 7.2 + padding).clamp(92., 308.);
                 let size = self.settings.widths.get(&key).copied().unwrap_or(base);
                 (i, key, size)
             })
@@ -607,7 +604,7 @@ impl Workspace {
             .count();
         let extra = ((width - GUTTER - cols.iter().map(|c| c.2).sum::<f32>())
             / flexible.max(1) as f32)
-            .clamp(0., 32.);
+            .clamp(0., 20.);
         for (_, key, size) in &mut cols {
             if !self.settings.widths.contains_key(key) {
                 *size += extra;
@@ -676,7 +673,7 @@ impl Workspace {
         let columns = self.layout_columns(width);
         let total = GUTTER + columns.iter().map(|c| c.2).sum::<f32>();
         let mut header = row()
-            .h(px(46.))
+            .h(px(HEADER_HEIGHT))
             .flex_none()
             .bg(p.head)
             .border_b_1()
@@ -731,7 +728,8 @@ impl Workspace {
                 .border_r_1()
                 .border_color(p.grid)
                 .hover(move |s| s.bg(p.hover))
-                .text_size(px(12.5))
+                .text_size(px(ui::FONT_SIZE))
+                .line_height(px(15.))
                 .font_weight(FontWeight::MEDIUM)
                 .child(name)
                 .child(
@@ -740,6 +738,7 @@ impl Workspace {
                         .text_color(p.dim)
                         .font_weight(FontWeight::NORMAL)
                         .text_size(px(10.5))
+                        .line_height(px(13.))
                         .child(c.ty.clone()),
                 )
                 .child(
@@ -800,8 +799,7 @@ impl Workspace {
                 cx,
             ));
         }
-        let row_count =
-            out.rows.len() + usize::from(self.edit.as_ref().is_some_and(|d| d.row.is_none()));
+        let row_count = self.grid_row_count();
         let grid = uniform_list(
             ("rows", tab.id),
             row_count,
@@ -815,10 +813,11 @@ impl Workspace {
         .min_h_0();
         let scroll = tab.scroll.clone();
         let count = row_count as f32;
-        let rh = self.row_height();
+        let rh = self.settings.row_height();
         let rail = div()
+            .debug_selector(|| "grid-scrollbar".into())
             .absolute()
-            .top(px(46.))
+            .top(px(HEADER_HEIGHT))
             .bottom_0()
             .right_0()
             .w(px(11.))
@@ -836,10 +835,9 @@ impl Workspace {
                     move |b, _, w, _| {
                         let h = f32::from(b.size.height);
                         let full = rh * count;
-                        if full <= h || h <= 16. {
+                        let Some(thumb) = thumb_height(h, full) else {
                             return;
-                        }
-                        let thumb = (h * h / full).max(16.);
+                        };
                         let offset = -f32::from(scroll.0.borrow().base_handle.offset().y);
                         let y = (offset / (full - h)).clamp(0., 1.) * (h - thumb);
                         w.paint_quad(
@@ -878,7 +876,7 @@ impl Workspace {
                                 r.child(
                                     row()
                                         .absolute()
-                                        .top(px(70.))
+                                        .top(px(HEADER_HEIGHT + 20.))
                                         .w_full()
                                         .justify_center()
                                         .text_color(p.dim)
@@ -920,7 +918,7 @@ impl Workspace {
             .when(editing.is_some(), |r| {
                 r.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             })
-            .h(px(self.row_height()))
+            .h(px(self.settings.row_height()))
             .w_full()
             .relative()
             .border_b_1()
@@ -1086,9 +1084,9 @@ impl Workspace {
                             .debug_selector(|| format!("enum-badge-{index}-{i}"))
                             .gap(px(5.))
                             .px(px(8.))
-                            .h(px(21.))
+                            .h(px(18.))
                             .rounded_full()
-                            .text_size(px(11.8))
+                            .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(a, b))
                             .bg(color(c, d))
@@ -1178,7 +1176,7 @@ impl Workspace {
         let idle = self.busy.is_none();
         let header = row()
             .flex_none()
-            .h(px(38.))
+            .h(px(32.))
             .px(px(8.))
             .bg(p.head)
             .border_b_1()
@@ -1234,7 +1232,7 @@ impl Workspace {
             let cell = col()
                 .flex_none()
                 .px(px(14.))
-                .py(px(8.))
+                .py(px(5.))
                 .gap(px(4.))
                 .border_b_1()
                 .border_color(p.grid)
@@ -1266,7 +1264,7 @@ impl Workspace {
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(ui::FONT_SIZE))
                         .whitespace_normal()
                         .text_color(if raw.is_none_or(str::is_empty) {
                             p.dim
@@ -1308,7 +1306,7 @@ impl Workspace {
                     .id("pinned-filters")
                     .overflow_x_scroll()
                     .flex_none()
-                    .h(px(36.))
+                    .h(px(30.))
                     .gap(px(6.))
                     .px(px(14.))
                     .pt(px(4.));
@@ -1342,7 +1340,7 @@ impl Workspace {
                 .map_or("All columns", |c| c.name.as_str());
             root = root.child(
                 row()
-                    .h(px(46.))
+                    .h(px(38.))
                     .flex_none()
                     .px(px(16.))
                     .gap(px(8.))
@@ -1524,7 +1522,7 @@ impl Workspace {
                 list = list.child(
                     row()
                         .flex_none()
-                        .h(px(34.))
+                        .h(px(29.))
                         .gap(px(8.))
                         .border_t_1()
                         .border_color(p.line)

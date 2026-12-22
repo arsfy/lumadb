@@ -572,7 +572,7 @@ impl Workspace {
                                 )
                                 .child(delim),
                         )
-                        .child(check.flex_none().h(px(30.)))
+                        .child(check.flex_none().h(px(27.)))
                         .child(muted(
                             p,
                             if t.table.is_some() {
@@ -651,7 +651,7 @@ impl Workspace {
             let mut grid = box_view(p).bg(p.bg).text_size(px(12.)).child(
                 row()
                     .bg(p.head)
-                    .h(px(31.))
+                    .h(px(27.))
                     .px(px(10.))
                     .text_color(p.dim)
                     .child(div().w(px(65.)).child("Include"))
@@ -673,7 +673,7 @@ impl Workspace {
                 list = list.child(
                     row()
                         .flex_none()
-                        .h(px(43.))
+                        .h(px(36.))
                         .px(px(10.))
                         .border_t_1()
                         .border_color(p.grid)
@@ -766,7 +766,7 @@ impl Workspace {
                     preview = preview.child(
                         row()
                             .flex_none()
-                            .h(px(31.))
+                            .h(px(27.))
                             .border_b_1()
                             .border_color(p.line)
                             .when(i == 0, |r| r.bg(p.head))

@@ -1,6 +1,11 @@
 use super::*;
 use std::sync::LazyLock;
 
+pub(super) const FONT_SIZE: f32 = 12.;
+const TOOLBAR_HEIGHT: f32 = 42.;
+const TAB_HEIGHT: f32 = 32.;
+pub(super) const ACTION_BAR_HEIGHT: f32 = 40.;
+
 #[derive(Clone, Copy)]
 pub(super) struct Theme {
     pub dark: bool,
@@ -117,7 +122,7 @@ pub(super) fn icon(name: &str, n: f32, c: Rgba) -> Svg {
         .text_color(c)
 }
 pub(super) fn vline(p: Theme) -> Div {
-    div().w(px(1.)).mx(px(7.)).h(px(16.)).bg(p.line).flex_none()
+    div().w(px(1.)).mx(px(5.)).h(px(14.)).bg(p.line).flex_none()
 }
 pub(super) fn hit<E: InteractiveElement + Styled>(d: E, a: Action, cx: &Cx) -> E {
     d.cursor_pointer().on_mouse_down(
@@ -134,12 +139,12 @@ pub(super) fn btn(p: Theme, name: &str, label: &str, a: Action, cx: &Cx) -> Div 
     let inactive = matches!(a, Noop);
     let d = row()
         .flex_none()
-        .h(px(29.))
-        .rounded(px(6.))
-        .gap(px(7.))
-        .px(px(if text { 9. } else { 7. }))
+        .h(px(25.))
+        .rounded(px(5.))
+        .gap(px(5.))
+        .px(px(if text { 7. } else { 5. }))
         .when(!name.is_empty(), |d| {
-            d.child(icon(name, 16., if text { p.ink } else { p.dim }))
+            d.child(icon(name, 14., if text { p.ink } else { p.dim }))
         })
         .when(text, |d| d.child(label.to_owned()));
     if inactive {
@@ -156,8 +161,8 @@ pub(super) fn submit_button(label: &str, a: Action, danger: bool, cx: &Cx) -> Di
         row()
             .flex_none()
             .justify_center()
-            .px(px(15.))
-            .h(px(30.))
+            .px(px(12.))
+            .h(px(27.))
             .rounded(px(6.))
             .bg(rgb(if danger { 0xe33643 } else { 0x197ef4 }))
             .hover(move |d| d.bg(rgb(if danger { 0xc82b39 } else { 0x0869d8 })))
@@ -170,7 +175,7 @@ pub(super) fn submit_button(label: &str, a: Action, danger: bool, cx: &Cx) -> Di
 }
 pub(super) fn field_box(p: Theme, input: &Input) -> Div {
     div()
-        .h(px(32.))
+        .h(px(28.))
         .min_w_0()
         .flex_1()
         .px(px(9.))
@@ -183,7 +188,7 @@ pub(super) fn field_box(p: Theme, input: &Input) -> Div {
 pub(super) fn checkbox(p: Theme, checked: bool, disabled: bool) -> Div {
     row()
         .justify_center()
-        .size(px(15.))
+        .size(px(14.))
         .rounded(px(4.))
         .border_1()
         .border_color(if checked && !disabled { p.blue } else { p.dim })
@@ -235,11 +240,7 @@ impl Workspace {
         let p = self.theme;
         let label = |s: &'static str| if width >= 760. { s } else { "" };
         row()
-            .h(px(if self.viewport_height <= 721. {
-                48.
-            } else {
-                54.
-            }))
+            .h(px(TOOLBAR_HEIGHT))
             .bg(p.bar)
             .border_b_1()
             .border_color(p.line)
@@ -384,11 +385,7 @@ impl Workspace {
     fn tabs(&self, cx: &Cx) -> Div {
         let p = self.theme;
         let mut strip = row()
-            .h(px(if self.viewport_height <= 721. {
-                36.
-            } else {
-                39.
-            }))
+            .h(px(TAB_HEIGHT))
             .bg(p.strip)
             .border_b_1()
             .border_color(p.line)
@@ -407,12 +404,12 @@ impl Workspace {
                 "square-terminal"
             };
             let tab = row()
-                .gap(px(8.))
-                .px(px(15.))
+                .gap(px(6.))
+                .px(px(12.))
                 .h_full()
                 .flex_none()
-                .min_w(px(130.))
-                .max_w(px(275.))
+                .min_w(px(112.))
+                .max_w(px(244.))
                 .overflow_hidden()
                 .border_r_1()
                 .border_color(p.line)
@@ -426,7 +423,7 @@ impl Workspace {
                     self.menu.as_ref().and_then(|m| m.target) == Some(TargetMenu::Tab(i)),
                     |d| d.bg(p.selected),
                 )
-                .child(icon(name, 15., p.blue))
+                .child(icon(name, 14., p.blue))
                 .child(
                     div().truncate().child(
                         t.designer
@@ -482,7 +479,7 @@ impl Workspace {
             hit(
                 row()
                     .px(px(7.))
-                    .h(px(38.))
+                    .h(px(32.))
                     .gap(px(7.))
                     .rounded(px(6.))
                     .hover(move |s| s.bg(p.hover))
@@ -510,11 +507,7 @@ impl Workspace {
             )
         };
         row()
-            .h(px(if self.viewport_height <= 721. {
-                44.
-            } else {
-                49.
-            }))
+            .h(px(ACTION_BAR_HEIGHT))
             .flex_none()
             .px(px(14.))
             .bg(p.bar)
@@ -523,8 +516,8 @@ impl Workspace {
             .overflow_hidden()
             .child(
                 row()
-                    .h(px(28.))
-                    .rounded(px(6.))
+                    .h(px(25.))
+                    .rounded(px(5.))
                     .bg(rgb(0x197ef4))
                     .text_color(rgb(0xffffff))
                     .overflow_hidden()
@@ -565,7 +558,7 @@ impl Workspace {
             .child(self.transaction(compact, cx))
             .child(gap())
             .child(pick(
-                self.logo(&profile.kind, 19., profile.online),
+                self.logo(&profile.kind, 17., profile.online),
                 &profile.kind,
                 &profile.name,
                 PickProfile,
@@ -617,11 +610,11 @@ impl Workspace {
         // GPUI tracks hover transitions on identified elements, even inside a scroll view.
         row()
             .id(id)
-            .h(px(if depth == 0 { 35. } else { 32. }))
+            .h(px(if depth == 0 { 29. } else { 26. }))
             .flex_none()
             .px(px(10.))
-            .pl(px(6. + depth as f32 * 17.))
-            .gap(px(7.))
+            .pl(px(4. + depth as f32 * 15.))
+            .gap(px(5.))
             .rounded(px(6.))
             .when_else(
                 selected,
@@ -694,7 +687,7 @@ impl Workspace {
                         ("profile", idx),
                         0,
                         &profile.name,
-                        self.logo(&profile.kind, 19., profile.online),
+                        self.logo(&profile.kind, 17., profile.online),
                         Some(open),
                         self.selected_node == pk && !self.selection.active()
                             || self.chosen(None, &profile.name) && self.selection.active(),
@@ -713,7 +706,7 @@ impl Workspace {
                         )
                     })
                     .when(profile.online, |d| {
-                        d.child(dot(rgb(0x21c488), 8.).absolute().left(px(38.)).top(px(20.)))
+                        d.child(dot(rgb(0x21c488), 8.).absolute().left(px(33.)).top(px(17.)))
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -813,6 +806,7 @@ impl Workspace {
                                 Some(show),
                                 false,
                             )
+                            .debug_selector(|| format!("folder-{category}"))
                             .child(
                                 div()
                                     .text_size(px(11.))
@@ -942,11 +936,7 @@ impl Workspace {
             .border_color(p.line)
             .child(
                 row()
-                    .h(px(if self.viewport_height <= 721. {
-                        48.
-                    } else {
-                        54.
-                    }))
+                    .h(px(TOOLBAR_HEIGHT))
                     .flex_none()
                     .pr(px(12.))
                     .child(drag_area())
@@ -954,10 +944,11 @@ impl Workspace {
             )
             .child(
                 row()
-                    .mx(px(14.))
-                    .my(px(9.))
+                    .debug_selector(|| "sidebar-search".into())
+                    .mx(px(10.))
+                    .my(px(6.))
                     .px(px(8.))
-                    .h(px(30.))
+                    .h(px(26.))
                     .gap(px(6.))
                     .flex_none()
                     .rounded(px(7.))
@@ -974,7 +965,7 @@ impl Workspace {
             )
             .child(context(
                 row()
-                    .h(px(33.))
+                    .h(px(28.))
                     .flex_none()
                     .pl(px(19.))
                     .pr(px(12.))
@@ -993,7 +984,7 @@ impl Workspace {
             .child(
                 row()
                     .flex_none()
-                    .h(px(38.))
+                    .h(px(32.))
                     .border_t_1()
                     .border_color(p.line)
                     .px(px(16.))
@@ -1021,7 +1012,6 @@ impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let size = w.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
-        self.viewport_height = height;
         let side = if self.sidebar {
             self.settings.sidebar.clamp(200., (width - 560.).max(200.))
         } else {
@@ -1041,11 +1031,11 @@ impl Render for Workspace {
         }
         let tab = self.tab();
         let sql = tab.table.is_none() && !tab.history;
-        let editor_top = if height <= 721. { 128. } else { 142. };
+        let editor_top = TOOLBAR_HEIGHT + TAB_HEIGHT + ACTION_BAR_HEIGHT;
         let editor_height = self
             .editor_height
             .unwrap_or((height - editor_top) * 0.43)
-            .clamp(70., (height - 305.).max(70.));
+            .clamp(70., (height - editor_top - 160.).max(70.));
         let mut main = col()
             .flex_1()
             .h_full()
@@ -1127,8 +1117,8 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .bg(p.bg)
             .text_color(p.ink)
-            .text_size(px(13.))
-            .line_height(px(18.))
+            .text_size(px(FONT_SIZE))
+            .line_height(px(16.))
             .whitespace_nowrap()
             .capture_key_down(cx.listener(Self::completion_key))
             .when_else(
@@ -1203,7 +1193,7 @@ impl Render for Workspace {
                         MouseButton::Left,
                         cx.listener(|s, e: &MouseDownEvent, _, cx| {
                             if e.click_count >= 2 {
-                                s.settings.sidebar = 266.;
+                                s.settings.sidebar = Settings::DEFAULT_SIDEBAR;
                                 s.persist(cx)
                             } else {
                                 s.drag = Some(Drag::Sidebar)

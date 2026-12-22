@@ -84,7 +84,6 @@ impl Workspace {
             sidebar: true,
             opened: HashSet::from(["p0".into(), target.key(), format!("{}Tables", target.key())]),
             selected_node: String::new(),
-            viewport_height: 802.,
             editor_height: None,
             limit_input: None,
             drag: None,

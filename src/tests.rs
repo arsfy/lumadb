@@ -22,12 +22,63 @@ fn table_switch_keeps_its_frame_and_hit_targets(cx: &mut TestAppContext) {
         ["view-switch", "view-Data", "view-Structure"].map(|key| bounds(cx, key))
     };
     let original = layout(cx);
-    assert_eq!(original[0].size, gpui::size(px(178.), px(30.)));
+    assert_eq!(original[0].size, gpui::size(px(160.), px(26.)));
     for i in [2, 1, 2, 1] {
         cx.simulate_click(original[i].center(), Modifiers::default());
         cx.run_until_parked();
         cx.update(|_, cx| assert_eq!(view.read(cx).tab().structure, i == 2));
         assert_eq!(layout(cx), original);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn grid_density_keeps_rows_aligned_across_views(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    cx.run_until_parked();
+    for (height, count, last_row) in [(28., 22, "row-21"), (24., 25, "row-24")] {
+        let header = bounds(cx, "header-0");
+        let first = bounds(cx, "row-0");
+        assert_eq!(header.bottom() + px(1.), first.top());
+        assert_eq!(first.size.height, px(height));
+        assert_eq!(first.bottom(), bounds(cx, "row-1").top());
+        let viewport =
+            cx.update(|_, cx| view.read(cx).tab().scroll.0.borrow().base_handle.bounds());
+        let rows = (viewport.size.height / first.size.height).floor() as usize;
+        assert_eq!(rows, count);
+        let last = bounds(cx, last_row);
+        assert!(last.bottom() <= viewport.bottom());
+        perform(&view, cx, Inline(0, 1));
+        assert_eq!(bounds(cx, "row-0"), first);
+        perform(&view, cx, Cancel);
+        perform(&view, cx, Design(true));
+        assert_eq!(bounds(cx, "design-row-0").size.height, px(height + 2.));
+        perform(&view, cx, Design(false));
+        perform(&view, cx, Dense);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn query_results_scroll_to_the_last_full_row_in_both_modes(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    perform(&view, cx, Limit(100));
+    for height in [28., 24.] {
+        assert_eq!(bounds(cx, "row-0").size.height, px(height));
+        let rail = bounds(cx, "grid-scrollbar");
+        let x = rail.center().x;
+        cx.simulate_click(point(x, rail.bottom() - px(1.)), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(bounds(cx, "row-99").bottom(), rail.bottom());
+        cx.simulate_click(point(x, rail.top() + px(1.)), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(bounds(cx, "row-0").top(), rail.top());
+        perform(&view, cx, Dense);
     }
 }
 
@@ -241,12 +292,17 @@ fn saved_selection_tracks_the_record_and_distinguishes_sql_null(cx: &mut TestApp
     }
 }
 
-fn sidebar_color(cx: &mut VisualTestContext, y: f32, color: gpui::Rgba) -> bool {
+#[cfg(debug_assertions)]
+fn sidebar_color(
+    cx: &mut VisualTestContext,
+    pos: gpui::Point<gpui::Pixels>,
+    color: gpui::Rgba,
+) -> bool {
     cx.update(|w, _| {
         let scale = w.scale_factor();
         let p = point(
-            gpui::ScaledPixels(115. * scale),
-            gpui::ScaledPixels(y * scale),
+            gpui::ScaledPixels(f32::from(pos.x) * scale),
+            gpui::ScaledPixels(f32::from(pos.y) * scale),
         );
         w.painted_quads().iter().any(|quad| {
             quad.bounds.contains(&p) && quad.background.as_solid() == Some(color.into())
@@ -254,39 +310,44 @@ fn sidebar_color(cx: &mut VisualTestContext, y: f32, color: gpui::Rgba) -> bool 
     })
 }
 
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn sidebar_hover_without_scrolling(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let theme = cx.update(|_, cx| view.read(cx).theme);
-    assert!(sidebar_color(cx, 346., theme.selected));
-    cx.simulate_mouse_move(point(px(115.), px(282.)), None, Modifiers::default());
+    let orders = bounds(cx, "node-Tables-orders").center();
+    let customers = bounds(cx, "node-Tables-customers").center();
+    assert!(sidebar_color(cx, orders, theme.selected));
+    cx.simulate_mouse_move(customers, None, Modifiers::default());
     cx.run_until_parked();
-    assert!(sidebar_color(cx, 282., theme.hover));
-    cx.simulate_mouse_move(point(px(115.), px(315.)), None, Modifiers::default());
+    assert!(sidebar_color(cx, customers, theme.hover));
+    let items = bounds(cx, "node-Tables-order_items").center();
+    cx.simulate_mouse_move(items, None, Modifiers::default());
     cx.run_until_parked();
-    assert!(!sidebar_color(cx, 282., theme.hover));
-    assert!(sidebar_color(cx, 315., theme.hover));
+    assert!(!sidebar_color(cx, customers, theme.hover));
+    assert!(sidebar_color(cx, items, theme.hover));
 }
 
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn sidebar_click_without_scrolling(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let theme = cx.update(|_, cx| view.read(cx).theme);
-    let customers = point(px(115.), px(282.));
+    let customers = bounds(cx, "node-Tables-customers").center();
     cx.simulate_mouse_move(customers, None, Modifiers::default());
     cx.simulate_click(customers, Modifiers::default());
     cx.run_until_parked();
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().title, "customers"));
-    assert!(sidebar_color(cx, 282., theme.selected));
-    let tables = point(px(115.), px(218.));
+    assert!(sidebar_color(cx, customers, theme.selected));
+    let tables = bounds(cx, "folder-Tables").center();
     cx.simulate_click(tables, Modifiers::default());
     cx.run_until_parked();
-    assert!(!sidebar_color(cx, 282., theme.selected));
+    assert!(!sidebar_color(cx, customers, theme.selected));
     cx.simulate_click(tables, Modifiers::default());
     cx.run_until_parked();
-    assert!(sidebar_color(cx, 282., theme.selected));
+    assert!(sidebar_color(cx, customers, theme.selected));
 }
 #[gpui::test]
 fn create_and_alter_table(cx: &mut TestAppContext) {
@@ -448,12 +509,12 @@ fn run_sql_from_keyboard(cx: &mut TestAppContext) {
     cx.update(|_, cx| assert!(view.read(cx).tab().editor.read(cx).value.is_empty()));
 }
 
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn navigate_orders_and_filter(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
-    cx.simulate_click(point(px(453.), px(72.)), Modifiers::default());
-    cx.run_until_parked();
+    click_control(cx, "tab-1");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 2256));
     perform(&view, cx, Page(1));
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "8831"));
@@ -508,19 +569,18 @@ fn edit_transaction_and_isolation(cx: &mut TestAppContext) {
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 2));
 }
 
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn structure_switch_draft_and_shortcuts(cx: &mut TestAppContext) {
     use crate::design::Cmd;
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
-    cx.simulate_click(point(px(399.), px(115.)), Modifiers::default());
-    cx.run_until_parked();
+    click_control(cx, "view-Structure");
     cx.update(|_, cx| assert!(view.read(cx).tab().structure));
     perform(&view, cx, SchemaEdit(Cmd::Add));
     cx.simulate_keystrokes("m e m o");
-    cx.simulate_click(point(px(314.), px(115.)), Modifiers::default());
-    cx.run_until_parked();
+    click_control(cx, "view-Data");
     cx.update(|_, cx| {
         let tab = view.read(cx).tab();
         assert!(!tab.structure);
@@ -942,6 +1002,7 @@ fn view_sql_reproduces_a_filtered_page_without_internal_columns(cx: &mut TestApp
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.rows, expected));
 }
 
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn click_outside_edit_saves_before_navigation(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
@@ -949,8 +1010,7 @@ fn click_outside_edit_saves_before_navigation(cx: &mut TestAppContext) {
     perform(&view, cx, Switch(1));
     perform(&view, cx, Inline(0, 1));
     cx.simulate_keystrokes("9");
-    cx.simulate_click(point(px(91.), px(78.)), Modifiers::default());
-    cx.run_until_parked();
+    click_control(cx, "sidebar-search");
     cx.update(|w, cx| {
         let s = view.read(cx);
         assert!(s.search.read(cx).focus.is_focused(w));
@@ -960,8 +1020,7 @@ fn click_outside_edit_saves_before_navigation(cx: &mut TestAppContext) {
     });
     perform(&view, cx, Inline(0, 1));
     cx.simulate_keystrokes("z");
-    cx.simulate_click(point(px(91.), px(78.)), Modifiers::default());
-    cx.run_until_parked();
+    click_control(cx, "sidebar-search");
     cx.update(|w, cx| {
         let s = view.read(cx);
         let edit = s.edit.as_ref().unwrap();
@@ -1048,17 +1107,17 @@ fn submenu_icons_cover_dynamic_and_grouped_items(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
-    menu_click(cx, "menu-Dump Database");
+    click_control(cx, "menu-Dump Database");
     bounds(cx, "menu-icon-shop_db");
     assert!(cx.debug_bounds("menu-icon-analytics").is_none());
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    menu_click(cx, "menu-Move to Group");
+    click_control(cx, "menu-Move to Group");
     bounds(cx, "menu-icon-New Group…");
     cx.simulate_keystrokes("escape escape");
     cx.run_until_parked();
     right_click(cx, "cell-0-0");
-    menu_click(cx, "menu-Column Options");
+    click_control(cx, "menu-Column Options");
     for key in [
         "menu-icon-Sort Ascending",
         "menu-icon-Filter by Column",
@@ -1398,7 +1457,7 @@ fn right_click(cx: &mut VisualTestContext, name: &'static str) {
     cx.run_until_parked();
 }
 #[cfg(debug_assertions)]
-fn menu_click(cx: &mut VisualTestContext, name: &'static str) {
+fn click_control(cx: &mut VisualTestContext, name: &'static str) {
     let p = bounds(cx, name).center();
     cx.simulate_click(p, Modifiers::default());
     cx.run_until_parked();
@@ -1430,7 +1489,7 @@ fn editor_context_preserves_selection_and_keyboard_focus(cx: &mut TestAppContext
     });
     cx.simulate_keystrokes("ctrl-end shift-home");
     right_click(cx, "sql-editor");
-    menu_click(cx, "menu-Copy SQL");
+    click_control(cx, "menu-Copy SQL");
     cx.update(|_, cx| {
         assert_eq!(
             cx.read_from_clipboard().unwrap().text().unwrap(),
@@ -1438,10 +1497,10 @@ fn editor_context_preserves_selection_and_keyboard_focus(cx: &mut TestAppContext
         )
     });
     right_click(cx, "sql-editor");
-    menu_click(cx, "menu-Run Selection");
+    click_control(cx, "menu-Run Selection");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "42"));
     right_click(cx, "sql-editor");
-    menu_click(cx, "menu-Format SQL");
+    click_control(cx, "menu-Format SQL");
     cx.update(|_, cx| assert!(view.read(cx).tab().editor.read(cx).value.contains("SELECT")));
     cx.simulate_keystrokes("ctrl-z");
     cx.run_until_parked();
@@ -1469,7 +1528,7 @@ fn result_context_copies_raw_rows_and_filters_by_display(cx: &mut TestAppContext
         ("menu-Copy Row", "12.5\tNULL\t水"),
     ] {
         right_click(cx, "cell-0-0");
-        menu_click(cx, item);
+        click_control(cx, item);
         cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), text));
     }
     right_click(cx, "cell-0-0");
@@ -1477,7 +1536,7 @@ fn result_context_copies_raw_rows_and_filters_by_display(cx: &mut TestAppContext
         bounds(cx, "menu-label-Copy Value").left(),
         bounds(cx, "menu-label-Copy Row as JSON").left()
     );
-    menu_click(cx, "menu-Copy Row as JSON");
+    click_control(cx, "menu-Copy Row as JSON");
     cx.update(|_, cx| {
         let row: serde_json::Value =
             serde_json::from_str(&cx.read_from_clipboard().unwrap().text().unwrap()).unwrap();
@@ -1487,7 +1546,7 @@ fn result_context_copies_raw_rows_and_filters_by_display(cx: &mut TestAppContext
         );
     });
     right_click(cx, "cell-0-0");
-    menu_click(cx, "menu-Filter by Value");
+    click_control(cx, "menu-Filter by Value");
     cx.update(|_, cx| {
         let t = view.read(cx).tab();
         assert_eq!(t.data.page.filters[0].value, "12.5");
@@ -1495,10 +1554,10 @@ fn result_context_copies_raw_rows_and_filters_by_display(cx: &mut TestAppContext
     });
     perform(&view, cx, ClearFilter);
     right_click(cx, "header-0");
-    menu_click(cx, "menu-Sort Ascending");
+    click_control(cx, "menu-Sort Ascending");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "3"));
     right_click(cx, "header-0");
-    menu_click(cx, "menu-Refresh");
+    click_control(cx, "menu-Refresh");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.page.sort, [(0, false)]));
 }
 
@@ -1509,7 +1568,7 @@ fn tab_menu_uses_clicked_query_and_confirms_drafts(cx: &mut TestAppContext) {
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     right_click(cx, "tab-0");
-    menu_click(cx, "menu-Duplicate Query");
+    click_control(cx, "menu-Duplicate Query");
     cx.update(|_, cx| {
         let s = view.read(cx);
         assert_eq!(
@@ -1519,7 +1578,7 @@ fn tab_menu_uses_clicked_query_and_confirms_drafts(cx: &mut TestAppContext) {
         assert!(s.tab().saved_name.is_none());
     });
     right_click(cx, "tab-1");
-    menu_click(cx, "menu-Close Other Tabs");
+    click_control(cx, "menu-Close Other Tabs");
     cx.update(|_, cx| {
         assert!(
             view.read(cx)
@@ -1609,7 +1668,7 @@ fn custom_limit_validates_and_can_be_cancelled(cx: &mut TestAppContext) {
 fn column_keyboard_resize_and_fit(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
-    menu_click(cx, "resize-0");
+    click_control(cx, "resize-0");
     let right = bounds(cx, "resize-0").center().x;
     let next = bounds(cx, "resize-1").center().x;
     cx.simulate_keystrokes("right");
@@ -1717,7 +1776,7 @@ fn only_driver_enum_members_enable_badges_and_picker(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("enum-badge-1-0").is_none());
     assert!(cx.debug_bounds("enum-badge-2-0").is_none());
     perform(&view, cx, Inline(0, 0));
-    menu_click(cx, "enum-picker-0");
+    click_control(cx, "enum-picker-0");
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
     cx.update(|_, cx| {
@@ -1922,7 +1981,7 @@ fn inspector_and_jump_controls_cross_pages(cx: &mut TestAppContext) {
     perform(&view, cx, Switch(1));
     perform(&view, cx, Limit(3));
     right_click(cx, "cell-2-0");
-    menu_click(cx, "menu-Inspect Row");
+    click_control(cx, "menu-Inspect Row");
     bounds(cx, "row-inspector");
     let click = |cx: &mut VisualTestContext, selector| {
         let pos = bounds(cx, selector).center();
@@ -1978,14 +2037,14 @@ fn click_filters_and_shift_sort(cx: &mut TestAppContext) {
     );
     perform(&view, cx, RunAll);
     right_click(cx, "cell-0-0");
-    menu_click(cx, "menu-Filter by Value");
+    click_control(cx, "menu-Filter by Value");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 2));
-    menu_click(cx, "filter-op");
-    menu_click(cx, "menu-label-Contains");
+    click_control(cx, "filter-op");
+    click_control(cx, "menu-label-Contains");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 3));
-    menu_click(cx, "filter-pin");
+    click_control(cx, "filter-pin");
     right_click(cx, "cell-2-1");
-    menu_click(cx, "menu-Filter by Value");
+    click_control(cx, "menu-Filter by Value");
     cx.update(|_, cx| {
         let o = &view.read(cx).tab().data;
         assert_eq!(o.total, 1);
@@ -1993,7 +2052,7 @@ fn click_filters_and_shift_sort(cx: &mut TestAppContext) {
         assert_eq!(o.page.filters[1].op, crate::Op::Null);
     });
     perform(&view, cx, ClearFilter);
-    menu_click(cx, "header-0");
+    click_control(cx, "header-0");
     let pos = bounds(cx, "header-1").center();
     cx.simulate_click(
         pos,
@@ -2025,7 +2084,7 @@ fn editor_completion_and_statement_controls(cx: &mut TestAppContext) {
     cx.run_until_parked();
     clock.advance_clock(std::time::Duration::from_millis(60));
     cx.run_until_parked();
-    menu_click(cx, "sql-suggestion-0");
+    click_control(cx, "sql-suggestion-0");
     assert_eq!(text(cx), "SELECT");
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(text(cx), "sel");
@@ -2062,11 +2121,11 @@ fn editor_completion_and_statement_controls(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-shift-enter");
     cx.run_until_parked();
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().results.len(), 3));
-    menu_click(cx, "result-tab-0");
+    click_control(cx, "result-tab-0");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "1"));
-    menu_click(cx, "result-tab-1");
+    click_control(cx, "result-tab-1");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "水;x"));
-    menu_click(cx, "result-tab-2");
+    click_control(cx, "result-tab-2");
     cx.update(|_, cx| {
         let s = view.read(cx);
         assert_eq!(s.tab().data.visible(0, 0), "3");
@@ -2105,7 +2164,7 @@ fn encrypted_history_is_opt_in_scoped_and_clearable(cx: &mut TestAppContext) {
             .unwrap()
     };
     assert!(read().is_none());
-    menu_click(cx, "history-keep");
+    click_control(cx, "history-keep");
     let initial = read().unwrap().1.len();
     assert_eq!(read().unwrap().1[0].sql, "SELECT 'private-query';");
     assert!(
@@ -2114,8 +2173,8 @@ fn encrypted_history_is_opt_in_scoped_and_clearable(cx: &mut TestAppContext) {
             .windows(13)
             .any(|w| w == b"private-query")
     );
-    menu_click(cx, "history-toggle-sql");
-    menu_click(cx, "history-copy");
+    click_control(cx, "history-toggle-sql");
+    click_control(cx, "history-copy");
     cx.update(|_, cx| {
         assert!(
             cx.read_from_clipboard()
@@ -2151,12 +2210,12 @@ fn encrypted_history_is_opt_in_scoped_and_clearable(cx: &mut TestAppContext) {
         assert!(s.history_revision.is_some());
         assert_eq!(s.history[0].outcome, "2 results");
     });
-    menu_click(cx, "history-delete");
+    click_control(cx, "history-delete");
     assert_eq!(read().unwrap().1.len(), initial);
-    menu_click(cx, "history-clear");
-    menu_click(cx, "menu-label-Clear all history for this database");
+    click_control(cx, "history-clear");
+    click_control(cx, "menu-label-Clear all history for this database");
     assert!(read().unwrap().1.is_empty());
-    menu_click(cx, "history-keep");
+    click_control(cx, "history-keep");
     assert!(read().is_none());
 }
 

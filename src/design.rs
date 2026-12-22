@@ -420,13 +420,14 @@ impl Workspace {
                 );
             }
             Some(Drag::DesignerRow(i, y)) => {
-                let by = ((f32::from(pos.y) - y) / 38.).round() as isize;
+                let row_height = self.settings.design_row_height();
+                let by = ((f32::from(pos.y) - y) / row_height).round() as isize;
                 let j = i
                     .saturating_add_signed(by)
                     .min(d.rows[COL].len().saturating_sub(1));
                 if j != i {
                     d.move_to(i, j);
-                    self.drag = Some(Drag::DesignerRow(j, y + (j as f32 - i as f32) * 38.));
+                    self.drag = Some(Drag::DesignerRow(j, y + (j as f32 - i as f32) * row_height));
                 }
             }
             _ => {}
@@ -722,7 +723,7 @@ impl Workspace {
     pub(super) fn table_toolbar(&self, width: f32) -> Div {
         let p = self.theme;
         row()
-            .h(px(49.))
+            .h(px(ui::ACTION_BAR_HEIGHT))
             .flex_none()
             .bg(p.bar)
             .border_b_1()
@@ -734,7 +735,7 @@ impl Workspace {
             } else {
                 12.
             }))
-            .text_size(px(12.5))
+            .text_size(px(ui::FONT_SIZE))
             .overflow_hidden()
     }
     pub(super) fn view_switch(&self, width: f32, cx: &Cx) -> Div {
@@ -742,7 +743,7 @@ impl Workspace {
         let compact = width <= 620.;
         let mut switch = row()
             .debug_selector(|| "view-switch".into())
-            .h(px(30.))
+            .h(px(26.))
             .overflow_hidden()
             .flex_none()
             .p(px(2.))
@@ -752,8 +753,8 @@ impl Workspace {
             .rounded(px(8.))
             .font_weight(FontWeight::MEDIUM);
         for (design, label, symbol, size) in [
-            (false, "Data", "table-2", 72.),
-            (true, "Structure", "table-properties", 101.),
+            (false, "Data", "table-2", 64.),
+            (true, "Structure", "table-properties", 91.),
         ] {
             let active = design == self.tab().structure;
             let color = if active { p.blue } else { p.dim };
@@ -762,8 +763,8 @@ impl Workspace {
                     .id(label)
                     .debug_selector(|| format!("view-{label}"))
                     .flex_none()
-                    .h(px(26.))
-                    .w(px(if compact { 29. } else { size }))
+                    .h_full()
+                    .w(px(if compact { 26. } else { size }))
                     .justify_center()
                     .gap(px(6.))
                     .rounded(px(6.))
@@ -773,7 +774,7 @@ impl Workspace {
                         |r| r.bg(p.bg).shadow_sm(),
                         |r| r.hover(move |s| s.text_color(p.blue)),
                     )
-                    .child(icon(symbol, 15., color))
+                    .child(icon(symbol, 14., color))
                     .when(!compact, |r| r.child(label)),
                 Design(design),
                 cx,
@@ -784,7 +785,7 @@ impl Workspace {
 
     pub(super) fn structure(&self, width: f32, cx: &Cx) -> Div {
         let p = self.theme;
-        let mut root = col().flex_1().bg(p.bg).text_size(px(12.5));
+        let mut root = col().flex_1().bg(p.bg).text_size(px(ui::FONT_SIZE));
         let mut bar = self.table_toolbar(width);
         let Some(d) = self.tab().designer.as_ref() else {
             return root.child(bar.child(self.view_switch(width, cx))).child(
@@ -812,7 +813,7 @@ impl Workspace {
             .child(if creating {
                 row()
                     .w(px(if compact { 165. } else { 243. }))
-                    .h(px(30.))
+                    .h(px(26.))
                     .gap(px(8.))
                     .px(px(10.))
                     .bg(p.input)
@@ -873,7 +874,7 @@ impl Workspace {
         let mut tabs = row()
             .id("design-tabs")
             .overflow_x_scroll()
-            .h(px(42.))
+            .h(px(34.))
             .flex_none()
             .px(px(14.))
             .gap(px(9.))
@@ -945,7 +946,7 @@ impl Workspace {
             root = root.child(
                 row()
                     .px(px(16.))
-                    .h(px(48.))
+                    .h(px(40.))
                     .flex_none()
                     .gap(px(12.))
                     .child(toggle)
@@ -1027,7 +1028,7 @@ impl Workspace {
             }
             let total = sizes.iter().sum::<f32>();
             let mut header = row()
-                .h(px(33.))
+                .h(px(28.))
                 .flex_none()
                 .w(px(total))
                 .bg(p.head)
@@ -1077,7 +1078,8 @@ impl Workspace {
                 let active = d.selected == Some(i);
                 let mut line = row()
                     .id(("design-row", i))
-                    .h(px(38.))
+                    .debug_selector(|| format!("design-row-{i}"))
+                    .h(px(self.settings.design_row_height()))
                     .w(px(total))
                     .flex_none()
                     .bg(if active {
@@ -1333,7 +1335,7 @@ impl Workspace {
         root.child(
             row()
                 .flex_none()
-                .h(px(47.))
+                .h(px(40.))
                 .px(px(16.))
                 .gap(px(8.))
                 .bg(p.bar)
@@ -1345,7 +1347,7 @@ impl Workspace {
                     r.child(btn(p, "undo-2", "Discard", act(dirty, Discard), cx))
                         .child(hit(
                             row()
-                                .h(px(29.))
+                                .h(px(26.))
                                 .rounded(px(7.))
                                 .gap(px(6.))
                                 .px(px(15.))
@@ -1386,7 +1388,7 @@ impl Designer {
                     .border_color(p.line)
                     .rounded(px(6.))
                     .px(px(9.))
-                    .h(px(32.))
+                    .h(px(28.))
                     .gap(px(8.))
                     .child(
                         div().truncate().child(
@@ -1525,7 +1527,7 @@ impl Designer {
                     let choice_at = |k| {
                         hit(
                             row()
-                                .h(px(32.))
+                                .h(px(28.))
                                 .bg(p.input)
                                 .rounded(px(6.))
                                 .border_1()

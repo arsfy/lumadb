@@ -137,6 +137,19 @@ struct Settings {
     limit: usize,
     widths: HashMap<String, f32>,
 }
+impl Settings {
+    const DEFAULT_FONT: f32 = 13.;
+    const DEFAULT_SIDEBAR: f32 = 236.;
+
+    fn row_height(&self) -> f32 {
+        if self.dense { 24. } else { 28. }
+    }
+
+    fn design_row_height(&self) -> f32 {
+        self.row_height() + 2.
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -146,8 +159,8 @@ impl Default for Settings {
             saved: HashMap::new(),
             dark: None,
             dense: false,
-            font: 14.,
-            sidebar: 266.,
+            font: Self::DEFAULT_FONT,
+            sidebar: Self::DEFAULT_SIDEBAR,
             limit: 1000,
             widths: HashMap::new(),
         }
@@ -261,7 +274,6 @@ struct Workspace {
     opened: HashSet<String>,
     selection: explorer::Selection,
     selected_node: String,
-    viewport_height: f32,
     editor_height: Option<f32>,
     limit_input: Option<(Input, grid::NumberKind)>,
     drag: Option<Drag>,
@@ -465,7 +477,7 @@ fn main() {
                     titlebar: Some(TitlebarOptions {
                         title: Some("LumaDB".into()),
                         appears_transparent: cfg!(target_os = "macos"),
-                        traffic_light_position: Some(point(px(20.), px(20.))),
+                        traffic_light_position: Some(point(px(16.), px(14.))),
                     }),
                     ..Default::default()
                 },

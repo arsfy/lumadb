@@ -664,7 +664,7 @@ impl Workspace {
                 }
                 let mut line = row()
                     .flex_none()
-                    .h(px(31.))
+                    .h(px(menu.row_height(child)))
                     .pl(px(10.))
                     .gap(px(4.))
                     .child(gap().truncate().child(label.clone()));
@@ -672,7 +672,7 @@ impl Workspace {
                     let active = tab.data.page.sort.contains(&(column, j != i));
                     line = line.child(hit(
                         row()
-                            .size(px(27.))
+                            .size(px(24.))
                             .rounded(px(5.))
                             .justify_center()
                             .debug_selector(|| format!("sort-{j}"))
