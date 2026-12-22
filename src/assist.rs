@@ -161,13 +161,16 @@ impl Workspace {
             .debug_selector(|| "sql-completion".into())
             .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
                 if let Some(c) = &mut s.completion {
-                    c.index = if e.delta.pixel_delta(px(ROW_HEIGHT)).y > px(0.) {
+                    let index = if e.delta.pixel_delta(px(ROW_HEIGHT)).y > px(0.) {
                         c.index.saturating_sub(1)
                     } else {
                         (c.index + 1).min(c.items.len() - 1)
                     };
                     cx.stop_propagation();
-                    cx.notify();
+                    if c.index != index {
+                        c.index = index;
+                        cx.notify();
+                    }
                 }
             }));
         for (i, item) in c.items.iter().enumerate().skip(offset).take(7) {
@@ -178,6 +181,7 @@ impl Workspace {
             };
             panel = panel.child(
                 row()
+                    .id(("sql-suggestion", i))
                     .debug_selector(|| format!("sql-suggestion-{i}"))
                     .h(px(ROW_HEIGHT))
                     .rounded_sm()

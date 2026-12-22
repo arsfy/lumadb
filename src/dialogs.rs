@@ -2,6 +2,12 @@ use super::*;
 use anyhow::{Context as _, Result, ensure};
 
 #[derive(Clone)]
+pub(super) enum DuplicateSource {
+    Local(Arc<[String]>),
+    Remote(Arc<schema::Model>),
+}
+
+#[derive(Clone)]
 pub enum Cmd {
     Category(usize),
     Appearance(Option<bool>),
@@ -51,7 +57,8 @@ pub fn database_options(p: &Profile) -> Vec<(&'static str, &str)> {
         _ => vec![],
     }
 }
-pub fn secondary(p: Theme, label: &str, a: Action, cx: &Cx) -> Div {
+#[track_caller]
+pub fn secondary(p: Theme, label: &str, a: Action, cx: &Cx) -> Stateful<Div> {
     btn(p, "", label, a, cx)
         .justify_center()
         .min_w(px(66.))
@@ -87,9 +94,16 @@ fn drag(d: Div, cx: &Cx) -> Div {
         }),
     )
 }
-fn control(p: Theme, label: &str, a: Action, cx: &Cx) -> Div {
+#[track_caller]
+fn control(p: Theme, label: &str, a: Action, cx: &Cx) -> Stateful<Div> {
+    let id = match &a {
+        Panel(Options(index, _)) => ElementId::from(("option", *index)),
+        _ => std::panic::Location::caller().into(),
+    };
     hit(
         row()
+            .id(id)
+            .hover(move |s| s.border_color(p.blue))
             .h(px(26.))
             .min_w(px(92.))
             .gap(px(6.))
@@ -202,7 +216,7 @@ impl Dialog {
     pub fn val<'a>(&'a self, i: usize, cx: &'a App) -> &'a str {
         &self.fields[i].1.read(cx).value
     }
-    pub fn labeled(&self, i: usize, body: Div) -> Div {
+    pub fn labeled(&self, i: usize, body: impl IntoElement) -> Div {
         col()
             .flex_1()
             .gap(px(5.))
@@ -390,13 +404,17 @@ impl Workspace {
         &self,
         t: &Target,
         old: &str,
+        source: &DuplicateSource,
         name: &str,
         rows: bool,
     ) -> Result<String> {
+        let fields = match source {
+            DuplicateSource::Remote(model) => {
+                return Ok(server::Server::duplicate_sql(model, name, rows));
+            }
+            DuplicateSource::Local(fields) => fields,
+        };
         let session = self.sessions.get(t).context("Connect first")?;
-        if let Some(Database::Remote(c)) = &session.db {
-            return c.duplicate(old, name, rows);
-        }
         let ddl = session.schema.ddl.get(old).context("Table missing")?;
         let start = ddl.find('(').context("No column definitions")?;
         ensure!(
@@ -405,8 +423,6 @@ impl Workspace {
         );
         let mut sql = format!("CREATE TABLE {} {};", ident(name), &ddl[start..]);
         if rows {
-            let db = session.db.as_ref().context("Database busy")?;
-            let fields = db.columns(old)?;
             let names = fields
                 .iter()
                 .map(|s| ident(s))
@@ -462,19 +478,17 @@ impl Workspace {
             side = side.child(hit(
                 row()
                     .id(("pref", i))
+                    .debug_selector(|| format!("pref-{i}"))
                     .px(px(8.))
                     .gap(px(8.))
                     .h(px(28.))
                     .rounded(px(7.))
-                    .when_else(
-                        d.page == i,
-                        |r| {
-                            r.bg(if p.dark { p.selected } else { rgb(0xe6f0ff) })
-                                .text_color(p.blue)
-                                .font_weight(FontWeight::MEDIUM)
-                        },
-                        |r| r.hover(move |s| s.bg(p.hover)),
-                    )
+                    .when(d.page == i, |r| {
+                        r.bg(if p.dark { p.selected } else { rgb(0xe6f0ff) })
+                            .text_color(p.blue)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .hover(|s| if d.page == i { s } else { s.bg(p.hover) })
                     .child(
                         row()
                             .size(px(21.))
@@ -489,7 +503,7 @@ impl Workspace {
             ));
         }
         let mut body = col().flex_1().p(px(18.)).gap(px(12.));
-        let setting = |name: &'static str, control: Div| {
+        let setting = |name: &'static str, control: Stateful<Div>| {
             box_view(p).bg(p.bg).child(
                 row()
                     .h(px(38.))
@@ -571,7 +585,9 @@ impl Workspace {
                                     .w_full()
                                     .p(px(2.))
                                     .border_2()
+                                    .id(label)
                                     .border_color(if selected { p.blue } else { p.bar })
+                                    .hover(|s| if selected { s } else { s.border_color(p.dim) })
                                     .rounded(px(12.))
                                     .child(mini),
                             )
@@ -591,6 +607,8 @@ impl Workspace {
                 let system = self.settings.dark.is_none();
                 let toggle = hit(
                     row()
+                        .id("follow-appearance")
+                        .hover(|d| d.opacity(0.85))
                         .w(px(31.))
                         .h(px(18.))
                         .p(px(2.))
@@ -864,6 +882,7 @@ impl Workspace {
             if !file {
                 let tab = |index, label| {
                     btn(p, "", label, Panel(Category(index)), cx)
+                        .id(("connection-tab", index))
                         .when(d.page == index, |b| b.bg(p.selected).text_color(p.blue))
                 };
                 body = body.child(
@@ -1003,7 +1022,11 @@ impl Workspace {
             body = body.child(
                 row()
                     .gap(px(9.))
-                    .child(icon("info", 14., p.dim))
+                    .child(if d.info == "Connecting…" {
+                        ui::spinner(p)
+                    } else {
+                        icon("info", 14., p.dim)
+                    })
                     .child(muted(p, &d.info)),
             );
             footer = footer
@@ -1039,6 +1062,7 @@ impl Workspace {
                 cards = cards.child(hit(
                     col()
                         .id(("provider", i))
+                        .debug_selector(|| format!("provider-{i}"))
                         .flex_1()
                         .h(px(129.))
                         .rounded(px(12.))
@@ -1307,9 +1331,10 @@ impl Workspace {
                     body = body.child(d.input(0, p, cx).flex_none());
                 }
                 let label = m.scope.as_ref().map_or("Connections", |t| t.db.as_str());
-                let check = |n: Option<String>, label: String, checked: bool| {
+                let check = |i: usize, n: Option<String>, label: String, checked: bool| {
                     hit(
                         row()
+                            .id(("member", i))
                             .h(px(28.))
                             .flex_none()
                             .gap(px(9.))
@@ -1333,13 +1358,18 @@ impl Workspace {
                 if !m.names.is_empty() {
                     let all = m.selected.len() == m.names.len();
                     let mut list = box_view(p).p(px(5.)).child(check(
+                        0,
                         None,
                         if all { "Clear all" } else { "Select all" }.into(),
                         all,
                     ));
-                    for n in &m.names {
-                        list =
-                            list.child(check(Some(n.clone()), n.clone(), m.selected.contains(n)));
+                    for (i, n) in m.names.iter().enumerate() {
+                        list = list.child(check(
+                            i + 1,
+                            Some(n.clone()),
+                            n.clone(),
+                            m.selected.contains(n),
+                        ));
                     }
                     body = body.child(list.flex_none());
                 }
@@ -1384,7 +1414,7 @@ impl Workspace {
                     .child("Delete this row from the table?")
                     .child(preview(sql));
             }
-            Form::Rename(t, old) | Form::DuplicateTable(t, old) => {
+            Form::Rename(t, old) | Form::DuplicateTable(t, old, _) => {
                 danger = false;
                 let dup = matches!(d.kind, Form::DuplicateTable(..));
                 let name = d.val(0, cx);
@@ -1403,13 +1433,26 @@ impl Workspace {
                         cx,
                     ));
                 }
-                let sql = if dup {
-                    self.duplicate_sql(t, old, name, d.option)
-                        .unwrap_or_default()
-                } else {
-                    format!("ALTER TABLE {} RENAME TO {};", ident(old), ident(name))
+                body = match &d.kind {
+                    Form::DuplicateTable(_, _, Some(source)) => {
+                        let sql = self
+                            .duplicate_sql(t, old, source, name, d.option)
+                            .unwrap_or_else(|e| e.to_string());
+                        body.child(preview(&sql))
+                    }
+                    Form::DuplicateTable(_, _, None) if d.error.is_empty() => body.child(
+                        row()
+                            .gap(px(6.))
+                            .child(ui::spinner(p))
+                            .child(muted(p, "Loading columns…")),
+                    ),
+                    Form::DuplicateTable(..) => body,
+                    _ => body.child(preview(&format!(
+                        "ALTER TABLE {} RENAME TO {};",
+                        ident(old),
+                        ident(name)
+                    ))),
                 };
-                body = body.child(preview(&sql));
             }
             _ => {
                 for i in 0..d.fields.len() {
@@ -1442,6 +1485,9 @@ impl Workspace {
                     .child(secondary(p, "Cancel", Cancel, cx))
                     .child(
                         ui::submit_button(&button, Submit, danger, cx)
+                            .when(matches!(d.kind, Form::DuplicateTable(_, _, None)), |b| {
+                                b.opacity(0.45).cursor_default()
+                            })
                             .min_w(px(66.))
                             .h(px(28.)),
                     ),
@@ -1480,7 +1526,15 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(|s, _, w, cx| s.action(Cancel, w, cx)),
             )
-            .child(frame)
+            .child(
+                frame
+                    .debug_selector(|| "dialog-frame".into())
+                    .with_animation(
+                        "dialog-appear",
+                        Animation::new(std::time::Duration::from_millis(130)).with_max_fps(40.),
+                        |frame, t| frame.opacity(1. - 0.55 * (1. - t).powi(2)),
+                    ),
+            )
     }
 }
 pub fn heading(p: Theme, d: &Dialog, cx: &Cx) -> Div {

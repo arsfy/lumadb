@@ -102,7 +102,7 @@ impl Server {
         }
         Ok(s)
     }
-    pub(super) fn column_model(&self, name: &str) -> Result<Model> {
+    pub(crate) fn column_model(&self, name: &str) -> Result<Model> {
         let pg = self.dialect == Postgres;
         let schema = literal(&self.namespace);
         let table = literal(name);
@@ -412,16 +412,20 @@ impl Server {
         sql.push_str(&views);
         Ok(sql)
     }
+    #[cfg(test)]
     pub fn duplicate(&self, old: &str, name: &str, rows: bool) -> Result<String> {
-        let from = ident(old);
+        Ok(Self::duplicate_sql(&self.column_model(old)?, name, rows))
+    }
+
+    pub(crate) fn duplicate_sql(model: &Model, name: &str, rows: bool) -> String {
+        let from = ident(&model.name);
         let to = ident(name);
-        let pg = self.dialect == Postgres;
+        let pg = model.dialect == Some(Postgres);
         let mut sql = if pg {
             format!("CREATE TABLE {to} (LIKE {from} INCLUDING ALL);")
         } else {
             format!("CREATE TABLE {to} LIKE {from};")
         };
-        let model = self.model(old)?;
         if pg {
             for c in model.rows[COL].iter().filter(|c| serial(c)) {
                 let n = ident(c.val(Name));
@@ -440,10 +444,10 @@ impl Server {
                 "\nINSERT INTO {to} ({cols}){override_id} SELECT {cols} FROM {from};"
             ));
             if pg {
-                sql.push_str(&reset_sequences(&to, &model));
+                sql.push_str(&reset_sequences(&to, model));
             }
         }
-        Ok(sql)
+        sql
     }
 }
 fn serial(c: &Record) -> bool {

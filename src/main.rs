@@ -464,7 +464,7 @@ enum Form {
     Info(usize),
     Export,
     Import,
-    DuplicateTable(Target, String),
+    DuplicateTable(Target, String, Option<dialogs::DuplicateSource>),
 }
 fn main() {
     gpui_platform::application()

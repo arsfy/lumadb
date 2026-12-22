@@ -152,7 +152,7 @@ impl Workspace {
         if parsed.is_none() && kind.date {
             parts.time = NaiveTime::default();
         }
-        let change = |element: Div, next: &Parts| {
+        let change = |element: Stateful<Div>, next: &Parts| {
             let text = kind.format(next);
             element.cursor_pointer().on_mouse_down(
                 MouseButton::Left,
@@ -197,6 +197,7 @@ impl Workspace {
                     .size(px(24.))
                     .rounded(px(5.))
                     .justify_center()
+                    .id(name)
                     .debug_selector(|| format!("month-{name}"))
                     .hover(move |r| r.bg(p.hover))
                     .cursor_pointer()
@@ -252,16 +253,14 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .id(("day", day))
                         .debug_selector(|| format!("day-{date}"))
                         .rounded(px(5.))
                         .when(date == now.date, |d| {
                             d.text_color(p.blue).font_weight(FontWeight::BOLD)
                         })
-                        .when_else(
-                            selected,
-                            |d| d.bg(p.selected).text_color(p.blue),
-                            |d| d.hover(move |s| s.bg(p.hover)),
-                        )
+                        .when(selected, |d| d.bg(p.selected).text_color(p.blue))
+                        .hover(|s| if selected { s } else { s.bg(p.hover) })
                         .child(day.to_string());
                     line = line.child(change(
                         button,
@@ -291,6 +290,7 @@ impl Workspace {
                             .w(px(45.))
                             .justify_center()
                             .rounded(px(4.))
+                            .id((name, i))
                             .debug_selector(|| format!("clock-{i}-{name}"))
                             .hover(move |r| r.bg(p.hover))
                             .child(icon(name, 13., p.dim)),
@@ -316,6 +316,7 @@ impl Workspace {
                 .pt(px(7.))
                 .child(change(
                     row()
+                        .id("set-now")
                         .h(px(25.))
                         .px(px(5.))
                         .text_color(p.blue)

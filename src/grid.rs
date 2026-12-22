@@ -209,10 +209,12 @@ impl Workspace {
         let p = self.theme;
         let out = &t.data;
         let error = !t.error.is_empty();
-        let section = |name: &str, icon_name: &str, selected: bool, a: Action| {
+        let section = |name: &'static str, icon_name: &str, selected: bool, a: Action| {
             let c = if selected { p.blue } else { p.dim };
             hit(
                 row()
+                    .id(name)
+                    .hover(|s| if selected { s } else { s.bg(p.hover) })
                     .h_full()
                     .px(px(4.))
                     .mx(px(5.))
@@ -238,7 +240,7 @@ impl Workspace {
             let label = |s: &'static str| if compact { "" } else { s };
             let open = self.menu.as_ref().map(|m| m.kind);
             let anchors = self.grid_menu_anchors.clone();
-            let tool = |symbol, name, action, active| {
+            let tool = |symbol: &'static str, name, action, active| {
                 btn(
                     p,
                     symbol,
@@ -246,6 +248,7 @@ impl Workspace {
                     if out.cols.is_empty() { Noop } else { action },
                     cx,
                 )
+                .id(symbol)
                 .when(active, |d| d.bg(p.selected))
             };
             return self
@@ -330,15 +333,13 @@ impl Workspace {
                             .ml(px(5.))
                             .text_size(px(12.))
                             .text_color(p.dim)
-                            .child(icon(
-                                if error {
-                                    "circle-exclamation-point"
-                                } else {
-                                    "circle-check"
-                                },
-                                14.,
-                                if error { rgb(0xe9505f) } else { p.green },
-                            ))
+                            .child(if self.busy.is_some() {
+                                ui::spinner(p)
+                            } else if error {
+                                icon("circle-exclamation-point", 14., rgb(0xe9505f))
+                            } else {
+                                icon("circle-check", 14., p.green)
+                            })
                             .child(label),
                     )
                 },
@@ -380,7 +381,7 @@ impl Workspace {
         let last = first + out.rows.len();
         let left = page.index > 0 && self.busy.is_none();
         let right = page.index + 1 < count && self.busy.is_none();
-        let button = |name: &str, action| btn(p, name, "", action, cx).px(px(5.));
+        let button = |name: &'static str, action| btn(p, name, "", action, cx).id(name).px(px(5.));
         let mut footer = row()
             .h(px(32.))
             .flex_none()
@@ -443,14 +444,20 @@ impl Workspace {
             );
         }
         footer = footer
-            .child(button(
-                "refresh-cw",
-                if self.busy.is_some() || !t.can_refresh() {
-                    Noop
-                } else {
-                    Refresh
+            .when_else(
+                self.busy.is_some() && t.table.is_some(),
+                |d| d.child(row().size(px(24.)).justify_center().child(ui::spinner(p))),
+                |d| {
+                    d.child(button(
+                        "refresh-cw",
+                        if self.busy.is_some() || !t.can_refresh() {
+                            Noop
+                        } else {
+                            Refresh
+                        },
+                    ))
                 },
-            ))
+            )
             .child(vline(p));
         if let Some(d) = &self.edit {
             let changes = d.changes(cx);
@@ -951,8 +958,12 @@ impl Workspace {
             } else {
                 p.bg
             })
-            .when(!current, |r| {
-                r.hover(move |s| s.bg(color(0x29354a, 0xeef6ff)))
+            .hover(|s| {
+                if current {
+                    s
+                } else {
+                    s.bg(color(0x29354a, 0xeef6ff))
+                }
             });
         let mut gutter = row()
             .relative()
@@ -1122,6 +1133,7 @@ impl Workspace {
                     cell = cell.child(hit(
                         row()
                             .absolute()
+                            .id("cell-null")
                             .right(px(if options { 21. } else { 4. }))
                             .size(px(19.))
                             .rounded(px(4.))
@@ -1144,6 +1156,8 @@ impl Workspace {
                     cell = cell.child(hit(
                         row()
                             .absolute()
+                            .id("cell-enum")
+                            .hover(move |d| d.bg(p.hover))
                             .debug_selector(|| format!("enum-picker-{i}"))
                             .right(px(3.))
                             .h_full()
@@ -1256,7 +1270,9 @@ impl Workspace {
             line = line.child(
                 cell.id(("cell", i))
                     .debug_selector(|| format!("cell-{index}-{i}"))
-                    .when(writable && !active, |r| r.hover(move |s| s.bg(p.input))),
+                    .when(writable, |r| {
+                        r.hover(|s| if active { s } else { s.bg(p.input) })
+                    }),
             );
         }
         line.into_any_element()
@@ -1355,6 +1371,7 @@ impl Workspace {
                         )
                         .child(
                             btn(p, "copy", "", CopyInspected(r, i), cx)
+                                .id(("copy-inspected", i))
                                 .h(px(22.))
                                 .debug_selector(|| format!("inspect-copy-{i}")),
                         ),
@@ -1614,6 +1631,7 @@ impl Workspace {
                     entry.ms
                 )));
             let copy = btn(p, "copy", "", Copy(entry.statement().into()), cx)
+                .id(("log-copy", entry.id))
                 .debug_selector(|| format!("copy-log-{}", entry.id));
             if expanded {
                 list = list.child(

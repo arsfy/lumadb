@@ -79,6 +79,7 @@ impl Workspace {
             };
             tabs = tabs.child(
                 btn(p, symbol, &label, SelectResult(i), cx)
+                    .id(("result-tab", i))
                     .debug_selector(|| format!("result-tab-{i}"))
                     .h(px(24.))
                     .text_size(px(12.))

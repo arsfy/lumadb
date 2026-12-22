@@ -164,6 +164,14 @@ impl Workspace {
                 self.transfer_next(cx);
                 return;
             }
+            Submit
+                if self
+                    .dialog
+                    .as_ref()
+                    .is_some_and(|d| matches!(d.kind, Form::DuplicateTable(_, _, None))) =>
+            {
+                return;
+            }
             Submit => {
                 if self
                     .dialog
@@ -268,12 +276,47 @@ impl Workspace {
                 object.button(),
             ),
             DuplicateTable(t, name) => {
+                if self.busy.is_some() {
+                    self.toast("Wait for the current query", cx);
+                    return;
+                }
+                if !self.sessions.contains_key(&t) {
+                    self.toast("Connect first", cx);
+                    return;
+                }
                 let mut d = Dialog::new(
-                    Form::DuplicateTable(t, name.clone()),
+                    Form::DuplicateTable(t.clone(), name.clone(), None),
                     "Duplicate Table",
                     "Duplicate",
                 );
                 d.field("New table name", &format!("{name}_copy"), cx);
+                // Fetch once per dialog. Hover, animation and edits must never query the database.
+                let input = d.fields[0].1.clone();
+                self.read_session(
+                    t,
+                    cx,
+                    move |db| {
+                        Ok(match db {
+                            Database::Local(_) => {
+                                dialogs::DuplicateSource::Local(db.columns(&name)?.into())
+                            }
+                            Database::Remote(server) => dialogs::DuplicateSource::Remote(Arc::new(
+                                server.column_model(&name)?,
+                            )),
+                        })
+                    },
+                    move |s, result, _| {
+                        if let Some(d) = &mut s.dialog
+                            && let Form::DuplicateTable(_, _, source) = &mut d.kind
+                            && d.fields[0].1 == input
+                        {
+                            match result {
+                                Ok(data) => *source = Some(data),
+                                Err(err) => d.error = err.to_string(),
+                            }
+                        }
+                    },
+                );
                 d.option = true;
                 d
             }
@@ -350,9 +393,15 @@ impl Workspace {
             Form::Members(form) => self.save_members(form, name, cx)?,
             Form::Providers => bail!("Choose an engine"),
             Form::Export | Form::Import => self.submit_transfer(d, w, cx)?,
-            Form::DuplicateTable(t, old) => {
+            Form::DuplicateTable(t, old, source) => {
                 ensure!(!name.is_empty(), "Enter a table name");
-                let sql = self.duplicate_sql(t, old, name, d.option)?;
+                let sql = self.duplicate_sql(
+                    t,
+                    old,
+                    source.as_ref().context("Waiting for table columns")?,
+                    name,
+                    d.option,
+                )?;
                 let session = self.sessions.get_mut(t).context("Connect first")?;
                 let db = session.db.as_mut().context("Database busy")?;
                 db.write(&sql)?;
@@ -675,6 +724,7 @@ impl Workspace {
                             .size(px(24.))
                             .rounded(px(5.))
                             .justify_center()
+                            .id(("sort-option", j))
                             .debug_selector(|| format!("sort-{j}"))
                             .when(j == menu.index, |d| d.bg(p.hover))
                             .when(active, |d| d.bg(p.selected))
@@ -699,6 +749,7 @@ impl Workspace {
                 );
             }
             let mut item = row()
+                .id(("menu-entry", i))
                 .flex_none()
                 .h(px(menu.row_height(child)))
                 .px(px(10.))
@@ -756,7 +807,7 @@ impl Workspace {
                         let Some(root) = &mut s.menu else { return };
                         if child {
                             if let Some(m) = root.child.as_deref_mut()
-                                && (m.index != i || !m.highlighted)
+                                && (m.index != i || m.highlighted == disabled)
                             {
                                 m.highlighted = !disabled;
                                 m.index = i;

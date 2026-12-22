@@ -212,8 +212,29 @@ impl Designer {
             s.into()
         }
     }
+    // The tab strip checks every open designer on hover. Compare the borrowed
+    // values in snapshot order without cloning any fields or building a Model.
+    fn section_changed(&self, i: usize, cx: &App) -> bool {
+        let entries = &self.rows[i];
+        let base = &self.base.rows[i];
+        entries.len() != base.len()
+            || entries.iter().zip(base).any(|(row, old)| {
+                row.key != old.key
+                    || row.required != old.required
+                    || row.auto != old.auto
+                    || row.original != old.original
+                    || row.raw != old.raw
+                    || row.members != old.members
+                    || !row
+                        .fields
+                        .iter()
+                        .map(|(k, v)| (k, v.read(cx).value.trim()))
+                        .eq(old.fields.iter().map(|(k, v)| (k, v.as_str())))
+            })
+    }
     pub fn dirty(&self, cx: &App) -> bool {
-        self.snapshot(cx) != self.base
+        self.name.read(cx).value.trim() != self.base.name
+            || (0..self.rows.len()).any(|i| self.section_changed(i, cx))
     }
     fn creating(&self) -> bool {
         self.base.name.is_empty()
@@ -769,11 +790,16 @@ impl Workspace {
                     .gap(px(6.))
                     .rounded(px(6.))
                     .text_color(color)
-                    .when_else(
-                        active,
-                        |r| r.bg(p.bg).shadow_sm(),
-                        |r| r.hover(move |s| s.text_color(p.blue)),
-                    )
+                    // Keep listening for mouse leave while selected, or GPUI can
+                    // retain the previous hover until the next pointer exit.
+                    .when(active, |r| r.bg(p.bg).shadow_sm())
+                    .hover(|s| {
+                        if active {
+                            s
+                        } else {
+                            s.text_color(p.blue).bg(p.selected)
+                        }
+                    })
                     .child(icon(symbol, 14., color))
                     .when(!compact, |r| r.child(label)),
                 Design(design),
@@ -789,18 +815,30 @@ impl Workspace {
         let mut bar = self.table_toolbar(width);
         let Some(d) = self.tab().designer.as_ref() else {
             return root.child(bar.child(self.view_switch(width, cx))).child(
-                div().p(px(22.)).child(if self.tab().error.is_empty() {
-                    "Loading structure…".to_string()
-                } else {
-                    self.tab().error.clone()
-                }),
+                row()
+                    .p(px(22.))
+                    .gap(px(8.))
+                    .when(self.busy.is_some(), |d| d.child(ui::spinner(p)))
+                    .child(if self.tab().error.is_empty() {
+                        "Loading structure…".to_string()
+                    } else {
+                        self.tab().error.clone()
+                    }),
             );
         };
-        let m = d.snapshot(cx);
         let section = d.section;
         let preview = section == PREVIEW;
         let creating = d.creating();
-        let dirty = m != d.base;
+        let name = d.name.read(cx).value.trim();
+        let changes = (0..d.rows.len())
+            .filter(|&i| d.section_changed(i, cx))
+            .count();
+        let dirty = changes != 0 || name != d.base.name;
+        let mut keys = d.rows[COL]
+            .iter()
+            .filter(|r| r.key != 0)
+            .collect::<Vec<_>>();
+        keys.sort_by_key(|r| r.key);
         let editable = d.base.reason.is_empty() && self.busy.is_none();
         let compact = width < 800.;
         let act = |ok, cmd| if ok { SchemaEdit(cmd) } else { Noop };
@@ -933,11 +971,8 @@ impl Workspace {
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(px(12.))
                         .text_color(if active { p.blue } else { p.dim })
-                        .when_else(
-                            active,
-                            |r| r.bg(p.bg).shadow_sm(),
-                            |r| r.hover(move |s| s.text_color(p.blue)),
-                        )
+                        .when(active, |r| r.bg(p.bg).shadow_sm())
+                        .hover(|s| if active { s } else { s.text_color(p.blue) })
                         .child(label),
                     SchemaEdit(PreviewChanges(changes)),
                     cx,
@@ -970,7 +1005,7 @@ impl Workspace {
             if let Ok(script) = &sql {
                 let removed = d.base.rows[COL]
                     .iter()
-                    .filter(|r| !m.rows[COL].iter().any(|c| c.original == r.original))
+                    .filter(|r| !d.rows[COL].iter().any(|c| c.original == r.original))
                     .map(|r| r.val(Name))
                     .collect::<Vec<_>>();
                 if d.changes_only && !removed.is_empty() {
@@ -1089,7 +1124,7 @@ impl Workspace {
                     } else {
                         p.alt
                     })
-                    .when(!active, |r| r.hover(move |s| s.bg(p.hover)))
+                    .hover(|s| if active { s } else { s.bg(p.hover) })
                     .border_b_1()
                     .border_color(p.grid)
                     .on_mouse_down(
@@ -1123,7 +1158,7 @@ impl Workspace {
                             5 => hit(
                                 cell.justify_center().when(r.key > 0, |c| {
                                     c.child(icon("key-round", 15., rgb(0xffb800))).when(
-                                        m.keys().len() > 1,
+                                        keys.len() > 1,
                                         |c| {
                                             c.child(
                                                 div()
@@ -1154,7 +1189,7 @@ impl Workspace {
                                     _ => Comment,
                                 };
                                 let enabled = match prop {
-                                    Length if m.dialect == Some(server::Dialect::Postgres) => {
+                                    Length if d.base.dialect == Some(server::Dialect::Postgres) => {
                                         matches!(
                                             value(r, Type, cx),
                                             "DECIMAL"
@@ -1166,7 +1201,7 @@ impl Workspace {
                                         )
                                     }
                                     Decimals
-                                        if m.dialect.is_some()
+                                        if d.base.dialect.is_some()
                                             && server::temporal(value(r, Type, cx)) =>
                                     {
                                         true
@@ -1298,33 +1333,30 @@ impl Workspace {
                     .child(error),
             );
         }
-        let count = m.rows[COL].len();
-        let keys = m.keys();
+        let count = d.rows[COL].len();
         let status = if creating {
             format!(
                 "{count} columns · {}",
                 if dirty { "Unsaved table" } else { "New table" }
             )
-        } else if !m.reason.is_empty() {
-            m.reason.clone()
+        } else if !d.base.reason.is_empty() {
+            d.base.reason.clone()
         } else if dirty {
-            let n = m
-                .rows
-                .iter()
-                .zip(&d.base.rows)
-                .filter(|(a, b)| a != b)
-                .count();
             format!(
-                "Unsaved changes in {n} section{}",
-                if n == 1 { "" } else { "s" }
+                "Unsaved changes in {changes} section{}",
+                if changes == 1 { "" } else { "s" }
             )
         } else if keys.is_empty() {
             format!("{count} columns · No primary key")
         } else {
-            format!("{count} columns · Primary key · {}", keys.join(", "))
+            let names = keys
+                .iter()
+                .map(|r| value(r, Name, cx).trim())
+                .collect::<Vec<_>>();
+            format!("{count} columns · Primary key · {}", names.join(", "))
         };
         let review = !creating && (!preview || !d.changes_only);
-        let enabled = dirty && editable && !m.name.is_empty() && sql.is_ok();
+        let enabled = dirty && editable && !name.is_empty() && sql.is_ok();
         let label = if creating {
             "Create Table"
         } else if review {
@@ -1343,7 +1375,7 @@ impl Workspace {
                 .border_color(p.line)
                 .text_size(px(12.))
                 .child(gap().truncate().text_color(p.dim).child(status))
-                .when(m.reason.is_empty(), |r| {
+                .when(d.base.reason.is_empty(), |r| {
                     r.child(btn(p, "undo-2", "Discard", act(dirty, Discard), cx))
                         .child(hit(
                             row()
@@ -1353,7 +1385,9 @@ impl Workspace {
                                 .px(px(15.))
                                 .text_color(rgb(0xffffff))
                                 .bg(rgb(0x1878ed))
+                                .id("apply-design")
                                 .when(!enabled, |r| r.opacity(0.45))
+                                .hover(|s| if enabled { s.bg(rgb(0x0869d8)) } else { s })
                                 .child(icon(
                                     if review { "arrow-right" } else { "check" },
                                     15.,

@@ -121,6 +121,19 @@ pub(super) fn icon(name: &str, n: f32, c: Rgba) -> Svg {
         .flex_none()
         .text_color(c)
 }
+// The scene rotates this sprite without re-rendering the workspace or its grid.
+pub(super) fn spinner(p: Theme) -> Svg {
+    icon("refresh-cw", 14., p.blue)
+        .debug_selector(|| "busy-indicator".into())
+        .with_timed_transformation(
+            TimedTransformation::rotation(
+                std::time::Duration::from_millis(950),
+                Transformation::default(),
+            )
+            .with_max_fps(30.),
+        )
+}
+
 pub(super) fn vline(p: Theme) -> Div {
     div().w(px(1.)).mx(px(5.)).h(px(14.)).bg(p.line).flex_none()
 }
@@ -134,10 +147,14 @@ pub(super) fn hit<E: InteractiveElement + Styled>(d: E, a: Action, cx: &Cx) -> E
     )
 }
 use menu::{TargetMenu, context};
-pub(super) fn btn(p: Theme, name: &str, label: &str, a: Action, cx: &Cx) -> Div {
+// GPUI only subscribes identified elements to hover transitions. A call site
+// identifies a single button. Repeated buttons supply their item ID via .id().
+#[track_caller]
+pub(super) fn btn(p: Theme, name: &str, label: &str, a: Action, cx: &Cx) -> Stateful<Div> {
     let text = !label.is_empty();
     let inactive = matches!(a, Noop);
     let d = row()
+        .id(std::panic::Location::caller())
         .flex_none()
         .h(px(25.))
         .rounded(px(5.))
@@ -153,12 +170,15 @@ pub(super) fn btn(p: Theme, name: &str, label: &str, a: Action, cx: &Cx) -> Div 
         hit(d.hover(move |s| s.bg(p.hover)), a, cx)
     }
 }
-pub(super) fn primary(label: &str, a: Action, cx: &Cx) -> Div {
+#[track_caller]
+pub(super) fn primary(label: &str, a: Action, cx: &Cx) -> Stateful<Div> {
     submit_button(label, a, false, cx)
 }
-pub(super) fn submit_button(label: &str, a: Action, danger: bool, cx: &Cx) -> Div {
+#[track_caller]
+pub(super) fn submit_button(label: &str, a: Action, danger: bool, cx: &Cx) -> Stateful<Div> {
     hit(
         row()
+            .id(std::panic::Location::caller())
             .flex_none()
             .justify_center()
             .px(px(12.))
@@ -253,7 +273,10 @@ impl Workspace {
             })
             .child(btn(p, "unplug", label("New Connection"), NewConnection, cx))
             .child(vline(p))
-            .child(btn(p, "square-pen", label("New Query"), NewQuery, cx))
+            .child(
+                btn(p, "square-pen", label("New Query"), NewQuery, cx)
+                    .debug_selector(|| "new-query-button".into()),
+            )
             .child(btn(p, "table-2", label("New Table"), NewTable, cx))
             .child(vline(p))
             .child(btn(p, "arrow-down-to-line", label("Import"), Import, cx))
@@ -343,7 +366,12 @@ impl Workspace {
                 format!("Connected  ·  {}", target.db)
             };
             let button = if !connected && self.busy.is_some() {
-                div().text_color(p.dim).child("Please wait…")
+                row()
+                    .gap(px(6.))
+                    .child(spinner(p))
+                    .id("connecting")
+                    .text_color(p.dim)
+                    .child("Please wait…")
             } else {
                 primary(label, action, cx)
                     .debug_selector(|| "welcome-primary".into())
@@ -388,11 +416,13 @@ impl Workspace {
                         ),
                 )
                 .child(button)
+                .into_any_element()
         } else {
             primary("New Connection", NewConnection, cx)
                 .debug_selector(|| "welcome-primary".into())
                 .h(px(34.))
                 .rounded(px(8.))
+                .into_any_element()
         };
         col()
             .debug_selector(|| "empty-workspace".into())
@@ -439,6 +469,8 @@ impl Workspace {
                 "square-terminal"
             };
             let tab = row()
+                .id(("workspace-tab", t.id))
+                .group("workspace-tab")
                 .gap(px(6.))
                 .px(px(12.))
                 .h_full()
@@ -449,11 +481,8 @@ impl Workspace {
                 .border_r_1()
                 .border_color(p.line)
                 .text_color(if current { p.ink } else { p.dim })
-                .when_else(
-                    current,
-                    |d| d.bg(p.bar),
-                    |d| d.hover(move |d| d.bg(p.hover)),
-                )
+                .when(current, |d| d.bg(p.bar))
+                .hover(|s| if current { s } else { s.bg(p.hover) })
                 .when(
                     self.menu.as_ref().and_then(|m| m.target) == Some(TargetMenu::Tab(i)),
                     |d| d.bg(p.selected),
@@ -485,11 +514,18 @@ impl Workspace {
                 .child(gap())
                 .child(hit(
                     row()
+                        .id("tab-close")
+                        .debug_selector(|| format!("close-tab-{i}"))
                         .size(px(17.))
                         .justify_center()
                         .rounded(px(4.))
                         .hover(move |s| s.bg(p.line))
-                        .child(icon("x", 12., if current { p.dim } else { p.strip })),
+                        .child(
+                            icon("x", 12., if current { p.dim } else { p.strip })
+                                .when(!current, |d| {
+                                    d.group_hover("workspace-tab", move |s| s.text_color(p.dim))
+                                }),
+                        ),
                     Close(i),
                     cx,
                 ));
@@ -510,9 +546,11 @@ impl Workspace {
         let t = &self.tab().target;
         let compact = width < 870. || profile.kind == "PostgreSQL" && width < 985.;
         let label = |s: &'static str| if compact { "" } else { s };
-        let pick = |glyph: AnyElement, title: &str, value: &str, a| {
+        let pick = |id: &'static str, glyph: AnyElement, title: &str, value: &str, a| {
             hit(
                 row()
+                    .id(id)
+                    .debug_selector(|| id.into())
                     .px(px(7.))
                     .h(px(32.))
                     .gap(px(7.))
@@ -558,6 +596,8 @@ impl Workspace {
                     .overflow_hidden()
                     .child(hit(
                         row()
+                            .id("run-query")
+                            .debug_selector(|| "run-query".into())
                             .h_full()
                             .px(px(12.))
                             .gap(px(6.))
@@ -569,6 +609,8 @@ impl Workspace {
                     ))
                     .child(hit(
                         row()
+                            .id("run-menu")
+                            .hover(|s| s.bg(rgb(0x136ee2)))
                             .h_full()
                             .px(px(6.))
                             .border_l_1()
@@ -593,6 +635,7 @@ impl Workspace {
             .child(self.transaction(compact, cx))
             .child(gap())
             .child(pick(
+                "query-profile",
                 self.logo(&profile.kind, 17., profile.online),
                 &profile.kind,
                 &profile.name,
@@ -600,6 +643,7 @@ impl Workspace {
             ))
             .child(vline(p))
             .child(pick(
+                "query-database",
                 icon("database", 16., p.blue).into_any_element(),
                 "Database",
                 &t.db,
@@ -607,6 +651,7 @@ impl Workspace {
             ))
             .when(profile.kind == "PostgreSQL", |d| {
                 d.child(pick(
+                    "query-schema",
                     icon("layers", 16., p.blue).into_any_element(),
                     "Schema",
                     t.schema_name(profile),
@@ -614,7 +659,7 @@ impl Workspace {
                 ))
             })
     }
-    pub(super) fn transaction(&self, compact: bool, cx: &Cx) -> Div {
+    pub(super) fn transaction(&self, compact: bool, cx: &Cx) -> Stateful<Div> {
         let tx = self.session().is_some_and(|s| s.transaction);
         btn(
             self.theme,
@@ -651,11 +696,8 @@ impl Workspace {
             .pl(px(4. + depth as f32 * 15.))
             .gap(px(5.))
             .rounded(px(6.))
-            .when_else(
-                selected,
-                |d| d.bg(p.selected),
-                |d| d.hover(move |s| s.bg(p.hover)),
-            )
+            .when(selected, |d| d.bg(p.selected))
+            .hover(|s| if selected { s } else { s.bg(p.hover) })
             .cursor_pointer()
             .when_else(
                 expand.is_some(),
@@ -1126,6 +1168,8 @@ impl Render for Workspace {
                                     .relative()
                                     .w_full()
                                     .h(px(8.))
+                                    .id("editor-divider")
+                                    .hover(move |d| d.bg(p.blue.opacity(0.35)))
                                     .justify_center()
                                     .cursor(CursorStyle::ResizeRow)
                                     .child(div().h(px(3.)).w(px(32.)).rounded_full().bg(p.dim))
@@ -1209,7 +1253,8 @@ impl Render for Workspace {
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
                     if matches!(s.drag.take(), Some(Drag::Sidebar | Drag::Column(..))) {
-                        s.persist(cx)
+                        s.persist(cx);
+                        cx.notify();
                     }
                 }),
             )
@@ -1220,6 +1265,13 @@ impl Render for Workspace {
                 div()
                     .absolute()
                     .left(px(side - 4.))
+                    .id("sidebar-divider")
+                    .debug_selector(|| "sidebar-divider".into())
+                    .when_else(
+                        matches!(self.drag, Some(Drag::Sidebar)),
+                        |d| d.bg(p.blue.opacity(0.6)),
+                        |d| d.hover(move |s| s.bg(p.blue.opacity(0.3))),
+                    )
                     .top_0()
                     .h_full()
                     .w(px(8.))

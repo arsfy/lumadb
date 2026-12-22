@@ -77,8 +77,16 @@ fn table_switch_keeps_its_frame_and_hit_targets(cx: &mut TestAppContext) {
     };
     let original = layout(cx);
     assert_eq!(original[0].size, gpui::size(px(160.), px(26.)));
-    for i in [2, 1, 2, 1] {
-        cx.simulate_click(original[i].center(), Modifiers::default());
+    let theme = cx.update(|_, cx| view.read(cx).theme);
+    for (step, i) in [2, 1, 2, 1].into_iter().enumerate() {
+        let position = original[i].center();
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            painted_at(cx, position, theme.selected),
+            "switch step {step}"
+        );
+        cx.simulate_click(position, Modifiers::default());
         cx.run_until_parked();
         cx.update(|_, cx| assert_eq!(view.read(cx).tab().structure, i == 2));
         assert_eq!(layout(cx), original);
@@ -347,7 +355,7 @@ fn saved_selection_tracks_the_record_and_distinguishes_sql_null(cx: &mut TestApp
 }
 
 #[cfg(debug_assertions)]
-fn sidebar_color(
+fn painted_at(
     cx: &mut VisualTestContext,
     pos: gpui::Point<gpui::Pixels>,
     color: gpui::Rgba,
@@ -366,21 +374,76 @@ fn sidebar_color(
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn hover_repaints_between_controls_and_stops_inside_them(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    let theme = cx.update(|_, cx| view.read(cx).theme);
+    let notifications = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _observe = cx.update(|_, cx| {
+        let counter = notifications.clone();
+        cx.observe(&view, move |_, _| counter.set(counter.get() + 1))
+    });
+    let sort = bounds(cx, "sort-trigger").center();
+    let columns = bounds(cx, "columns-trigger").center();
+    cx.simulate_mouse_move(sort, None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(painted_at(cx, sort, theme.hover));
+    let count = notifications.get();
+    assert!(count > 0);
+    for dx in 0..20 {
+        cx.simulate_mouse_move(
+            sort + point(px(dx as f32 * 0.25), px(0.)),
+            None,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+    }
+    assert_eq!(notifications.get(), count);
+    cx.simulate_mouse_move(columns, None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(!painted_at(cx, sort, theme.hover));
+    assert!(painted_at(cx, columns, theme.hover));
+    let tab = bounds(cx, "tab-0").center();
+    cx.simulate_mouse_move(tab, None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(!painted_at(cx, columns, theme.hover));
+    assert!(painted_at(cx, tab, theme.hover));
+    let close = bounds(cx, "close-tab-0").center();
+    cx.simulate_mouse_move(close, None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(painted_at(cx, close, theme.line));
+    perform(&view, cx, Switch(0));
+    for (id, color) in [
+        ("new-query-button", theme.hover),
+        ("run-query", gpui::rgb(0x136ee2)),
+        ("query-profile", theme.hover),
+        ("query-database", theme.hover),
+    ] {
+        let pos = bounds(cx, id).center();
+        cx.simulate_mouse_move(pos, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(painted_at(cx, pos, color), "{id} didn't repaint");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn sidebar_hover_without_scrolling(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let theme = cx.update(|_, cx| view.read(cx).theme);
     let orders = bounds(cx, "node-Tables-orders").center();
     let customers = bounds(cx, "node-Tables-customers").center();
-    assert!(sidebar_color(cx, orders, theme.selected));
+    assert!(painted_at(cx, orders, theme.selected));
     cx.simulate_mouse_move(customers, None, Modifiers::default());
     cx.run_until_parked();
-    assert!(sidebar_color(cx, customers, theme.hover));
+    assert!(painted_at(cx, customers, theme.hover));
     let items = bounds(cx, "node-Tables-order_items").center();
     cx.simulate_mouse_move(items, None, Modifiers::default());
     cx.run_until_parked();
-    assert!(!sidebar_color(cx, customers, theme.hover));
-    assert!(sidebar_color(cx, items, theme.hover));
+    assert!(!painted_at(cx, customers, theme.hover));
+    assert!(painted_at(cx, items, theme.hover));
 }
 
 #[cfg(debug_assertions)]
@@ -394,14 +457,14 @@ fn sidebar_click_without_scrolling(cx: &mut TestAppContext) {
     cx.simulate_click(customers, Modifiers::default());
     cx.run_until_parked();
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().title, "customers"));
-    assert!(sidebar_color(cx, customers, theme.selected));
+    assert!(painted_at(cx, customers, theme.selected));
     let tables = bounds(cx, "folder-Tables").center();
     cx.simulate_click(tables, Modifiers::default());
     cx.run_until_parked();
-    assert!(!sidebar_color(cx, customers, theme.selected));
+    assert!(!painted_at(cx, customers, theme.selected));
     cx.simulate_click(tables, Modifiers::default());
     cx.run_until_parked();
-    assert!(sidebar_color(cx, customers, theme.selected));
+    assert!(painted_at(cx, customers, theme.selected));
 }
 #[gpui::test]
 fn create_and_alter_table(cx: &mut TestAppContext) {
@@ -2344,6 +2407,11 @@ fn temporal_editor_changes_draft_before_save(cx: &mut TestAppContext) {
     assert!(!pick.contains(&bounds(cx, "cell-0-5").center()));
     click_control(cx, "month-chevron-right");
     assert_eq!(current(cx).as_deref(), Some(old.as_str()));
+    let day = bounds(cx, "day-2024-02-29").center();
+    cx.simulate_mouse_move(day, None, Modifiers::default());
+    cx.run_until_parked();
+    let hover = cx.update(|_, cx| view.read(cx).theme.hover);
+    assert!(painted_at(cx, day, hover));
     click_control(cx, "day-2024-02-29");
     assert_eq!(current(cx).unwrap(), format!("2024-02-29{}", &old[10..]));
     click_control(cx, "clock-1-chevron-up");
@@ -2449,4 +2517,106 @@ fn temporal_controls_follow_column_types_in_query_results(cx: &mut TestAppContex
         assert_eq!(data.visible(0, 1), "23:59:59.100");
         assert_eq!(data.visible(0, 2), "2024-02-29");
     });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn dialog_animation_finishes_and_respects_reduced_motion(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let clock = cx.executor();
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let notifications = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _observer = cx.update(|_, cx| {
+        let counter = notifications.clone();
+        cx.observe(&view, move |_, _| counter.set(counter.get() + 1))
+    });
+    for reduced in [false, true] {
+        cx.update(|_, cx| cx.set_reduce_motion(reduced));
+        perform(&view, cx, Preferences);
+        let frame = bounds(cx, "dialog-frame");
+        let start = notifications.get();
+        for _ in 0..8 {
+            clock.advance_clock(Duration::from_millis(25));
+            cx.run_until_parked();
+        }
+        assert_eq!(frame, bounds(cx, "dialog-frame"));
+        let frames = notifications.get() - start;
+        if reduced {
+            assert_eq!(frames, 0);
+        } else {
+            assert!((1..=6).contains(&frames), "{frames}");
+        }
+        let settled = notifications.get();
+        clock.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), settled);
+        let tab = bounds(cx, "pref-1").center();
+        cx.simulate_mouse_move(tab, None, Modifiers::default());
+        cx.run_until_parked();
+        let theme = cx.update(|_, cx| view.read(cx).theme);
+        assert!(painted_at(cx, tab, theme.hover));
+        perform(&view, cx, Cancel);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn busy_indicator_does_not_request_workspace_frames(cx: &mut TestAppContext) {
+    let clock = cx.executor();
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.busy = Some(Default::default());
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    bounds(cx, "busy-indicator");
+    let _observe =
+        cx.update(|_, cx| cx.observe(&view, |_, _| panic!("spinner invalidated workspace")));
+    for _ in 0..10 {
+        clock.advance_clock(std::time::Duration::from_millis(34));
+        cx.run_until_parked();
+        cx.update(|w, cx| assert_eq!(w.simulate_next_frame(cx), 0));
+    }
+    drop(_observe);
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.busy = None;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("busy-indicator").is_none());
+}
+
+#[gpui::test]
+fn duplicate_preview_reuses_columns_across_redraws(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let target = Target::new(0, "shop_db");
+    perform(&view, cx, DuplicateTable(target.clone(), "orders".into()));
+    // Simulate the connection being on loan to a worker during subsequent renders.
+    let _connection = cx.update(|_, cx| {
+        view.update(cx, |s, _| {
+            s.sessions.get_mut(&target).unwrap().db.take().unwrap()
+        })
+    });
+    for include_rows in [false, true] {
+        perform(&view, cx, OptionToggle);
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            let d = s.dialog.as_ref().unwrap();
+            let crate::Form::DuplicateTable(t, old, Some(source)) = &d.kind else {
+                panic!("expected loaded columns");
+            };
+            let sql = s
+                .duplicate_sql(t, old, source, d.val(0, cx), d.option)
+                .unwrap();
+            assert!(sql.contains("orders_copy"));
+            assert_eq!(sql.contains("INSERT INTO"), include_rows);
+        });
+    }
 }
