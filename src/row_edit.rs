@@ -56,6 +56,17 @@ impl Draft {
                 continue;
             }
             let val = cell.value(cx);
+            if self.row.is_none()
+                && plan.customer.is_some()
+                && val.is_none_or(|v| v.trim().is_empty())
+            {
+                if field.linked && field.name == "name" {
+                    return Err((i, "Enter a customer name.".into()));
+                }
+                if !field.linked && field.name == "total_amount" {
+                    return Err((i, "Enter an order amount.".into()));
+                }
+            }
             if self.row.is_none() && field.automatic && val.is_none_or(|v| v.trim().is_empty()) {
                 continue;
             }
@@ -74,7 +85,7 @@ impl Draft {
                 changes.push((i, Value::Null));
                 continue;
             };
-            if (field.key || field.linked) && s.trim().is_empty() {
+            if (field.key || (field.linked && field.name == "name")) && s.trim().is_empty() {
                 return Err((i, format!("{name} is required.")));
             }
             let ty = &out.cols[i].ty;
@@ -134,7 +145,8 @@ pub(super) fn check_row(db: &Connection, out: &Output, row: usize) -> Result<()>
         .as_ref()
         .context("Table structure changed. Refresh the results.")?;
     ensure!(
-        source.table == now.table
+        source.base == now.base
+            && source.customer == now.customer
             && now.fields == source.fields
             && source.ids.get(row) == now.ids.get(row)
             && source.linked_ids.get(row) == now.linked_ids.get(row)
@@ -148,8 +160,8 @@ pub fn delete_sql(out: &Output, row: usize) -> Result<String> {
     let id = source.ids.get(row).context("Select a row")?;
     Ok(format!(
         "DELETE FROM main.{} WHERE {} = {id};",
-        ident(&source.table),
-        source.rowid
+        ident(&source.base.table),
+        source.base.rowid
     ))
 }
 
@@ -162,90 +174,145 @@ fn save(
     changes: Vec<(usize, Value)>,
 ) -> Result<(Output, i64, String)> {
     let source = out.editable.as_ref().context("Read-only results")?;
-    let table = ident(&source.table);
     let tx = db.savepoint()?;
     let mut log = vec![];
-    if let Some(r) = row {
+    let id = if let Some(r) = row {
         check_row(&tx, out, r)?;
-    }
-    let mut id = row.map(|r| source.ids[r]);
-    let mut names = Vec::new();
-    let mut args = vec![];
-    for (i, value) in changes {
-        let field = &source.fields[i];
-        if field.linked {
-            if let Some(r) = row {
+        let mut id = source.ids[r];
+        for (linked, table) in std::iter::once((false, &source.base))
+            .chain(source.customer.as_ref().map(|t| (true, t)))
+        {
+            let mut assignments = vec![];
+            let mut values = vec![];
+            for (i, value) in &changes {
+                let f = &source.fields[*i];
+                if f.linked == linked {
+                    assignments.push(format!("{} = ?", ident(&f.name)));
+                    values.push(value.clone());
+                }
+            }
+            if assignments.is_empty() {
+                continue;
+            }
+            let original = if linked { source.linked_ids[r] } else { id };
+            let target = ident(&table.table);
+            // Use the complete original primary key when it is visible. Fetch
+            // its SQLite types instead of reconstructing keys from display text.
+            let keys = table.primary.iter().map(|k| ident(k)).collect::<Vec<_>>();
+            let primary = if !keys.is_empty()
+                && table.primary.iter().all(|key| {
+                    source
+                        .fields
+                        .iter()
+                        .any(|f| f.linked == linked && &f.name == key)
+                }) {
+                tx.query_row(
+                    &format!(
+                        "SELECT {} FROM main.{target} WHERE {}=?",
+                        keys.join(", "),
+                        table.rowid
+                    ),
+                    [original],
+                    |row| {
+                        (0..keys.len())
+                            .map(|i| row.get::<_, Value>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    },
+                )?
+            } else {
+                vec![]
+            };
+            let predicate = if primary.is_empty() || primary.contains(&Value::Null) {
+                values.push(Value::Integer(original));
+                format!("{} = ?", table.rowid)
+            } else {
+                values.extend(primary);
+                keys.iter()
+                    .map(|k| format!("{k} = ?"))
+                    .collect::<Vec<_>>()
+                    .join(" AND ")
+            };
+            let sql = format!(
+                "UPDATE main.{target} SET {} WHERE {predicate} RETURNING {};",
+                assignments.join(", "),
+                table.rowid
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let updated = stmt.query_row(params_from_iter(&values), |row| row.get::<_, i64>(0))?;
+            ensure!(
+                tx.changes() == 1,
+                "The row changed. Refresh the results before editing."
+            );
+            log.push(
+                stmt.expanded_sql()
+                    .context("Could not record the updated values")?,
+            );
+            if !linked {
+                id = updated;
+            }
+        }
+        id
+    } else {
+        let mut names = vec![];
+        let mut args = vec![];
+        let mut customer = None;
+        for (i, value) in changes {
+            let field = &source.fields[i];
+            if field.linked {
+                if field.name == "name"
+                    && let Value::Text(name) = value
+                {
+                    customer = Some(name.trim().to_owned());
+                }
+            } else {
+                names.push(ident(&field.name));
+                args.push(value);
+            }
+        }
+        if source.customer.is_some() {
+            let name = customer
+                .filter(|s| !s.is_empty())
+                .context("Enter a customer name.")?;
+            let mut stmt =
+                tx.prepare("SELECT id FROM main.customers WHERE name = ? COLLATE NOCASE LIMIT 2")?;
+            let ids = stmt
+                .query_map([&name], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ensure!(
+                ids.len() < 2,
+                "Multiple customers have this name. Set customer_id in the orders table."
+            );
+            let key = if let Some(&id) = ids.first() {
+                id
+            } else {
                 write(
                     &tx,
-                    "UPDATE main.customers SET name=? WHERE rowid=?;",
-                    &[value, Value::Integer(source.linked_ids[r])],
+                    "INSERT INTO main.customers(name) VALUES (?);",
+                    &[Value::Text(name)],
                     &mut log,
                 )?;
-            } else {
-                use rusqlite::OptionalExtension;
-                let customer = tx
-                    .query_row(
-                        "SELECT id FROM main.customers WHERE name=? COLLATE NOCASE LIMIT 1",
-                        [&value],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .optional()?;
-                let key = if let Some(key) = customer {
-                    key
-                } else {
-                    write(
-                        &tx,
-                        "INSERT INTO main.customers(name) VALUES (?);",
-                        &[value],
-                        &mut log,
-                    )?;
-                    tx.last_insert_rowid()
-                };
-                names.push(ident("customer_id"));
-                args.push(Value::Integer(key));
-            }
-            continue;
+                tx.last_insert_rowid()
+            };
+            names.push(ident("customer_id"));
+            args.push(Value::Integer(key));
         }
-        if field.automatic
-            && let Value::Integer(n) = value
-        {
-            id = Some(n);
-        }
-        names.push(ident(&field.name));
-        args.push(value);
-    }
-    if let Some(r) = row {
-        if !names.is_empty() {
-            let set = names
-                .iter()
-                .map(|n| format!("{n}=?"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            args.push(Value::Integer(source.ids[r]));
-            write(
-                &tx,
-                &format!("UPDATE main.{table} SET {set} WHERE {}=?;", source.rowid),
-                &args,
-                &mut log,
-            )?;
-        }
-    } else {
         ensure!(!names.is_empty(), "Enter a value before adding a row.");
         let marks = vec!["?"; names.len()].join(", ");
         write(
             &tx,
             &format!(
-                "INSERT INTO main.{table} ({}) VALUES ({marks});",
+                "INSERT INTO main.{} ({}) VALUES ({marks});",
+                ident(&source.base.table),
                 names.join(", ")
             ),
             &args,
             &mut log,
         )?;
-        id = Some(tx.last_insert_rowid());
-    }
+        tx.last_insert_rowid()
+    };
     let refreshed = db::execute(&tx, &out.source, out.page.clone(), Default::default())?;
     tx.commit()?;
-    Ok((refreshed, id.unwrap(), log.join("\n")))
+    Ok((refreshed, id, log.join("\n")))
 }
 
 impl Workspace {
@@ -283,7 +350,7 @@ impl Workspace {
                         raw.clone()
                     }
                 })
-            } else if source.table == "orders" {
+            } else if source.base.table == "orders" && !f.linked {
                 match f.name.as_str() {
                     "status" => Some("pending".into()),
                     "created_at" => now.clone(),
@@ -292,7 +359,10 @@ impl Workspace {
             } else {
                 None
             };
-            let writable = !t.hidden.contains(&i) && !f.readonly && out.cols[i].ty != "BLOB";
+            let writable = !t.hidden.contains(&i)
+                && !(row.is_none() && f.linked && f.key)
+                && !f.readonly
+                && out.cols[i].ty != "BLOB";
             let hint = if row.is_some() {
                 "NULL"
             } else if f.automatic {
@@ -382,9 +452,10 @@ impl Workspace {
         .map(|v| (v.to_owned(), CellValue(Some(v.to_owned()))))
         .collect();
         if field.linked
+            && field.name == "name"
             && let Some(db) = self.session().and_then(|s| s.db.as_ref())
             && let Ok(mut stmt) =
-                db.prepare("SELECT DISTINCT name FROM main.customers ORDER BY name LIMIT 200")
+                db.prepare("SELECT DISTINCT name FROM main.customers ORDER BY name LIMIT 1000")
             && let Ok(names) = stmt.query_map([], |r| r.get::<_, String>(0))
         {
             entries.extend(
@@ -431,17 +502,11 @@ impl Workspace {
                 .get_mut(&t.target)
                 .ok_or_else(|| err("Connect first"))?;
             let db = session.db.as_mut().ok_or_else(|| err("Database busy"))?;
+            let start = Instant::now();
             let changes = edit.validate(&t.data, db, cx)?;
             let (data, id, sql) =
                 save(db, &t.data, edit.row, changes).map_err(|e| err(&e.to_string()))?;
-            session.history.insert(
-                0,
-                Log {
-                    sql,
-                    info: "Applied".into(),
-                    error: false,
-                },
-            );
+            session.record_write(sql, start);
             Ok((data, id))
         })();
         match result {
@@ -460,7 +525,10 @@ impl Workspace {
                     .editable
                     .as_ref()
                     .and_then(|source| source.ids.iter().position(|k| *k == id));
+                let target = self.tab().target.clone();
+                self.invalidate(&target, Some(self.tab().id), cx);
                 let tab = self.tab_mut();
+                tab.log = true;
                 tab.selected = pos.map(|r| (r, edit.active));
                 tab.data = data;
                 if let Some(r) = pos {

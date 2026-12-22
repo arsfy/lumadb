@@ -1,5 +1,14 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Editor,
+    Page,
+    // Internal reads after a write must not replace the write in the SQL log.
+    Reload,
+    Transaction,
+}
+
 impl Workspace {
     pub(super) fn new(w: &mut Window, cx: &mut Cx) -> Self {
         let mut settings = if cfg!(test) {
@@ -12,16 +21,12 @@ impl Workspace {
         let focus = cx.focus_handle();
         focus.focus(w, cx);
         let search = Field::new(cx, "", "Search objects", false);
-        let history_search = Field::new(cx, "", "Search SQL and messages", false);
-        for field in [&search, &history_search] {
-            cx.observe(field, |_, _, cx| cx.notify()).detach()
-        }
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let mut app = Self {
             logos: ui::ProviderLogos::new(cx),
             settings,
             focus,
             search,
-            history_search,
             sessions: HashMap::new(),
             tabs: vec![
                 Tab::new(1, target.clone(), "Query 1", db::RECENT.trim(), None, cx),
@@ -53,7 +58,7 @@ impl Workspace {
             theme: Theme::new(true),
             tab_scroll: ScrollHandle::new(),
         };
-        app.run(db::RECENT.into(), app.first(), false, cx);
+        app.run(db::RECENT.into(), app.first(), RunMode::Editor, cx);
         app
     }
     pub(super) fn tab(&self) -> &Tab {
@@ -118,7 +123,7 @@ impl Workspace {
         }
         Ok(())
     }
-    pub(super) fn run(&mut self, sql: String, page: Page, keep: bool, cx: &mut Cx) {
+    fn run(&mut self, sql: String, page: Page, mode: RunMode, cx: &mut Cx) {
         if self.busy.is_some() {
             self.toast("A query is already running", cx);
             return;
@@ -134,15 +139,29 @@ impl Workspace {
         }
         let db = self.sessions.get_mut(&target).unwrap().db.take().unwrap();
         let id = self.tab().id;
+        self.tab_mut().stale = false;
         let flag = Arc::new(AtomicBool::new(false));
         self.busy = Some(flag.clone());
         let task = cx.background_executor().spawn(async move {
+            let start = Instant::now();
+            let changes = db.total_changes();
+            let version = || {
+                db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+                    .ok()
+            };
+            let before = version();
+            let in_transaction = !db.is_autocommit();
             let result = db::execute(&db, &sql, page, flag);
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            let changed = changes != db.total_changes()
+                || version() != before
+                || (in_transaction && db.is_autocommit() && mode != RunMode::Transaction)
+                || (in_transaction && sql.to_ascii_uppercase().contains("ROLLBACK"));
             let schema = db::catalog(&db);
-            (db, sql, result, schema)
+            (db, sql, result, schema, elapsed, changed)
         });
         cx.spawn(async move |view, cx| {
-            let (db, sql, result, schema) = task.await;
+            let (db, sql, result, schema, elapsed, changed) = task.await;
             let _ = view.update(cx, |s, cx| {
                 s.busy = None;
                 let session = s.sessions.get_mut(&target).unwrap();
@@ -151,78 +170,69 @@ impl Workspace {
                 if let Ok(schema) = schema {
                     session.schema = schema
                 }
-                let info = match &result {
-                    Ok(o) => format!("{}  ·  {:.1} ms", o.info, o.elapsed),
-                    Err(e) => e.to_string(),
-                };
-                let text = match &result {
-                    Ok(o) if !o.source.is_empty() && sql.trim() == o.source.trim() => {
-                        o.executed.clone()
-                    }
-                    _ => sql,
-                };
-                session.history.insert(
-                    0,
-                    Log {
-                        sql: text,
-                        info: info.clone(),
-                        error: result.is_err(),
-                    },
-                );
-                session.history.truncate(300);
+                let error = result.as_ref().err().map(ToString::to_string);
+                if mode != RunMode::Reload || error.is_some() {
+                    let executed = result
+                        .as_ref()
+                        .ok()
+                        .filter(|o| !o.source.is_empty() && o.source.trim() == sql.trim())
+                        .map(|o| o.executed.clone());
+                    let original = if mode == RunMode::Page {
+                        executed.clone().unwrap_or_else(|| sql.clone())
+                    } else {
+                        sql.clone()
+                    };
+                    session.record(original, executed, error.clone(), elapsed);
+                }
+                let command = mode == RunMode::Transaction;
+                if changed {
+                    s.invalidate(&target, (!command).then_some(id), cx);
+                }
                 if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == id && t.target == target) {
                     match result {
+                        Ok(_) if command => tab.log = true,
+                        Err(_) if command => {}
                         Ok(data) => {
                             tab.error.clear();
                             tab.error_sql.clear();
-                            if !keep {
-                                let same_grid = tab.data.source == data.source
-                                    && tab
-                                        .data
-                                        .cols
-                                        .iter()
-                                        .map(|c| &c.name)
-                                        .eq(data.cols.iter().map(|c| &c.name));
-                                if !same_grid {
-                                    tab.filter = None;
-                                    tab.hidden.clear();
-                                    tab.horizontal.set_offset(Point::default());
-                                }
-                                if !same_grid || tab.data.page != data.page {
-                                    tab.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                                }
-                                tab.selected =
-                                    tab.selected.filter(|_| same_grid).and_then(|(r, c)| {
-                                        let previous = tab.data.editable.as_ref()?;
-                                        let id = previous.ids.get(r)?;
-                                        let current = data.editable.as_ref()?;
-                                        current.ids.iter().position(|k| k == id).map(|row| (row, c))
-                                    });
-                                tab.messages = data.cols.is_empty();
-                                tab.data = data;
-                            } else {
-                                tab.log = true;
+                            let same_grid = tab.data.source == data.source
+                                && tab
+                                    .data
+                                    .cols
+                                    .iter()
+                                    .map(|c| &c.name)
+                                    .eq(data.cols.iter().map(|c| &c.name));
+                            if !same_grid {
+                                tab.filter = None;
+                                tab.hidden.clear();
+                                tab.horizontal.set_offset(Point::default());
                             }
+                            if !same_grid || tab.data.page != data.page {
+                                tab.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            }
+                            tab.selected = tab.selected.filter(|_| same_grid).and_then(|(r, c)| {
+                                let previous = tab.data.editable.as_ref()?;
+                                let id = previous.ids.get(r)?;
+                                let current = data.editable.as_ref()?;
+                                current.ids.iter().position(|k| k == id).map(|row| (row, c))
+                            });
+                            tab.messages = data.cols.is_empty();
+                            tab.data = data;
                         }
                         Err(e) => {
                             tab.error = e.to_string();
-                            tab.error_sql = session.history[0].sql.clone();
+                            tab.error_sql = sql;
                             tab.messages = true;
                         }
                     }
                 }
-                if s.tab().id == id && !keep && s.tab().error.is_empty() {
+                if command && let Some(e) = error {
+                    s.toast(e, cx);
+                }
+                if s.tab().id != id || s.tab().stale {
+                    s.load_active(cx);
+                } else if !command && s.tab().error.is_empty() {
                     s.apply_filter(cx);
-                } else if s.tab().id != id && s.tab().table.is_some() {
-                    s.refresh(cx);
-                } else if keep && s.tab().id == id && s.tab().target == target {
-                    if !s.tab().error.is_empty() {
-                        s.toast(info, cx)
-                    } else if !s.tab().data.source.is_empty() {
-                        s.refresh(cx)
-                    } else {
-                        s.toast(info, cx)
-                    }
                 }
                 cx.notify();
             });
@@ -230,19 +240,50 @@ impl Workspace {
         .detach();
         cx.notify();
     }
-    fn refresh(&mut self, cx: &mut Cx) {
+    pub(super) fn invalidate(&mut self, target: &Target, except: Option<usize>, cx: &Cx) {
+        for tab in &mut self.tabs {
+            if &tab.target != target || Some(tab.id) == except || tab.history {
+                continue;
+            }
+            if tab.designer.as_ref().is_some_and(|d| !d.dirty(cx))
+                && tab.table.as_deref() != Some("")
+            {
+                tab.designer = None;
+            }
+            // Only source is safe to replay: it contains the final read-only
+            // statement, even if the editor held a script with earlier writes.
+            tab.stale =
+                !tab.data.source.is_empty() || tab.table.as_ref().is_some_and(|n| !n.is_empty());
+        }
+    }
+    pub(super) fn reload(&mut self, cx: &mut Cx) {
+        self.refresh(RunMode::Reload, cx);
+    }
+    fn refresh(&mut self, mode: RunMode, cx: &mut Cx) {
         let tab = self.tab();
         if !tab.data.source.is_empty() {
-            self.run(tab.data.source.clone(), tab.data.page.clone(), false, cx)
+            self.run(tab.data.source.clone(), tab.data.page.clone(), mode, cx)
         } else if let Some(t) = &tab.table
             && !t.is_empty()
         {
-            self.run(select(t), self.first(), false, cx)
+            self.run(select(t), self.first(), mode, cx)
         }
     }
     pub(super) fn repage(&mut self, page: Page, cx: &mut Cx) {
         if !self.tab().data.source.is_empty() {
-            self.run(self.tab().data.source.clone(), page, false, cx)
+            self.run(self.tab().data.source.clone(), page, RunMode::Page, cx)
+        }
+    }
+    fn load_active(&mut self, cx: &mut Cx) {
+        if self.busy.is_some() || !self.profile().online {
+            return;
+        }
+        if self.tab().stale {
+            self.reload(cx);
+        } else if self.tab().data.source.is_empty() && self.tab().table.is_some() {
+            self.refresh(RunMode::Page, cx);
+        } else if self.tab().filter.is_some() && self.tab().error.is_empty() {
+            self.apply_filter(cx);
         }
     }
     pub(super) fn activate(&mut self, i: usize, cx: &mut Cx) {
@@ -250,10 +291,8 @@ impl Workspace {
         self.tab_scroll.scroll_to_item(i);
         if let Some(name) = self.tab().table.clone().filter(|n| !n.is_empty()) {
             self.selected_node = format!("{}{name}", self.tab().target.key());
-            if self.busy.is_none() {
-                self.refresh(cx)
-            }
         }
+        self.load_active(cx);
     }
     pub(super) fn query(&mut self, target: Target, title: String, sql: String, cx: &mut Cx) {
         self.serial += 1;
@@ -326,7 +365,10 @@ impl Workspace {
                 self.query(target, "".into(), "".into(), cx);
                 self.tab().editor.read(cx).focus.clone().focus(w, cx);
             }
-            Open(title, sql) => self.query(target, title, sql, cx),
+            Open(title, sql) => {
+                self.query(target, title, sql, cx);
+                self.tab().editor.read(cx).focus.clone().focus(w, cx);
+            }
             History => {
                 if let Some(i) = self
                     .tabs
@@ -336,8 +378,24 @@ impl Workspace {
                     self.activate(i, cx)
                 } else {
                     self.query(target, "Query History".into(), "".into(), cx);
+                    let search = Field::new(cx, "", "Search SQL or errors", false);
+                    cx.observe(&search, |_, _, cx| cx.notify()).detach();
+                    self.tab_mut().editor = search;
                     self.tab_mut().history = true
                 }
+            }
+            HistoryStatusMenu => self.popup(
+                w,
+                vec![
+                    ("All statuses".into(), HistoryFilter(None)),
+                    ("Success".into(), HistoryFilter(Some(false))),
+                    ("Failed".into(), HistoryFilter(Some(true))),
+                ],
+            ),
+            HistoryFilter(status) => self.tab_mut().history_status = status,
+            HistorySelect(id) => {
+                self.focus.focus(w, cx);
+                self.tab_mut().history_selection = Some(id);
             }
             Table(t, name, structure) => {
                 if let Some(i) = self
@@ -366,12 +424,13 @@ impl Workspace {
             Panel(cmd) => self.panel_edit(cmd, w, cx),
             Save if self.tab().structure => self.schema_edit(design::Cmd::Apply, w, cx),
             ViewSql => {
-                let sql = if let Some(t) = &self.tab().table {
-                    select(t)
+                let sql = if out.executed.is_empty() {
+                    self.tab().table.as_deref().map(select).unwrap_or_default()
                 } else {
                     out.executed.clone()
                 };
-                self.query(target, String::new(), sql, cx)
+                self.query(target, String::new(), sql, cx);
+                self.tab().editor.read(cx).focus.clone().focus(w, cx);
             }
             Switch(i) => self.activate(i, cx),
             Close(i) => {
@@ -435,6 +494,9 @@ impl Workspace {
                 } else {
                     let tab = self.tab_mut();
                     tab.target = t;
+                    tab.log = false;
+                    tab.log_expanded = false;
+                    tab.stale = false;
                     tab.data = Output::default();
                     tab.filter = None;
                     tab.error.clear();
@@ -482,22 +544,32 @@ impl Workspace {
                     ),
                 ],
             ),
-            Run | Explain => {
+            Run | RunAll | RunSelection | Explain => {
                 let field = editor.read(cx);
-                let mut sql = if field.selection().is_empty() {
+                if matches!(action, RunSelection) && field.selection().trim().is_empty() {
+                    self.toast("Select SQL in the editor first.", cx);
+                    return;
+                }
+                let mut sql = if matches!(action, RunAll) || field.selection().is_empty() {
                     field.value.clone()
                 } else {
                     field.selection().to_owned()
                 };
+                if sql.trim().is_empty() {
+                    field.focus.clone().focus(w, cx);
+                    self.toast("Enter a query first.", cx);
+                    return;
+                }
                 if matches!(action, Explain) {
                     sql = format!("EXPLAIN QUERY PLAN {sql}")
                 }
-                self.run(sql, self.first(), false, cx)
+                self.run(sql, self.first(), RunMode::Editor, cx)
             }
             RunMenu => self.popup(
                 w,
                 vec![
-                    ("Run selection or all".into(), Run),
+                    ("Run All".into(), RunAll),
+                    ("Run Selection".into(), RunSelection),
                     ("Explain Query Plan".into(), Explain),
                     ("Format SQL".into(), Format),
                 ],
@@ -530,8 +602,8 @@ impl Workspace {
                     vec![("Start Transaction".into(), Sql("BEGIN TRANSACTION;".into()))]
                 },
             ),
-            Sql(sql) => self.run(sql, self.first(), true, cx),
-            Refresh => self.refresh(cx),
+            Sql(sql) => self.run(sql, self.first(), RunMode::Transaction, cx),
+            Refresh => self.refresh(RunMode::Page, cx),
             Page(index) => {
                 page.index = index;
                 self.repage(page, cx)

@@ -2,6 +2,8 @@ mod db;
 mod design;
 mod dialogs;
 mod grid;
+mod history;
+use history::Entry;
 mod input;
 mod panels;
 mod removal;
@@ -18,6 +20,7 @@ use gpui::prelude::*;
 use gpui::*;
 use input::Field;
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -163,12 +166,7 @@ struct Session {
     db: Option<rusqlite::Connection>,
     schema: Schema,
     transaction: bool,
-    history: Vec<Log>,
-}
-struct Log {
-    sql: String,
-    info: String,
-    error: bool,
+    history: Vec<Entry>,
 }
 struct Tab {
     id: usize,
@@ -177,6 +175,9 @@ struct Tab {
     table: Option<String>,
     editor: Input,
     history: bool,
+    history_status: Option<bool>,
+    history_selection: Option<usize>,
+    stale: bool,
     structure: bool,
     designer: Option<design::Designer>,
     data: Output,
@@ -208,6 +209,9 @@ impl Tab {
             table,
             editor: Field::new(cx, sql, "Enter SQL and press ⌘ Enter to run", true),
             history: false,
+            history_status: None,
+            history_selection: None,
+            stale: false,
             structure: false,
             designer: None,
             data: Output::default(),
@@ -230,7 +234,6 @@ struct Workspace {
     settings: Settings,
     focus: FocusHandle,
     search: Input,
-    history_search: Input,
     sessions: HashMap<Target, Session>,
     tabs: Vec<Tab>,
     active: usize,
@@ -279,6 +282,11 @@ enum Action {
     Format,
     Explain,
     Run,
+    RunSelection,
+    RunAll,
+    HistoryStatusMenu,
+    HistoryFilter(Option<bool>),
+    HistorySelect(usize),
     Stop,
     Transaction,
     Sql(String),

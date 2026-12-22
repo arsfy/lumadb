@@ -97,16 +97,11 @@ impl Workspace {
                 );
                 let session = self.sessions.get_mut(target).context("Connect first")?;
                 let db = session.db.as_ref().context("Database busy")?;
+                let start = Instant::now();
                 db.execute(&sql, [])?;
                 session.schema = db::catalog(db)?;
-                session.history.insert(
-                    0,
-                    Log {
-                        sql,
-                        info: "Applied".into(),
-                        error: false,
-                    },
-                );
+                session.record_write(sql, start);
+                self.invalidate(target, None, cx);
                 self.tabs.retain(|tab| !closing(tab));
                 for tab in &mut self.tabs {
                     if &tab.target == target && tab.designer.as_ref().is_some_and(|d| !d.dirty(cx))

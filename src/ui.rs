@@ -903,7 +903,7 @@ impl Render for Workspace {
             .child(self.toolbar(avail, cx))
             .child(self.tabs(cx));
         if tab.history {
-            main = main.child(self.history_view(cx))
+            main = main.child(self.history_view(avail, cx))
         } else {
             if sql && !tab.expanded {
                 let editor = tab.editor.clone();
@@ -927,7 +927,8 @@ impl Render for Workspace {
                                     s.popup(
                                         w,
                                         vec![
-                                            ("Run".into(), Run),
+                                            ("Run All".into(), RunAll),
+                                            ("Run Selection".into(), RunSelection),
                                             ("Format SQL".into(), Format),
                                             ("Explain".into(), Explain),
                                             ("Save Query".into(), Save),
@@ -982,13 +983,17 @@ impl Render for Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, w, cx| {
-                    // Text inputs receive focus directly, without dispatching a workspace action.
-                    if let Some(edit) = &s.edit
-                        && !edit.fields[edit.active].input.read(cx).focus.is_focused(w)
-                        && let Some(next) = w.focused(cx)
-                        && s.finish_edit(true, w, cx)
-                    {
-                        next.focus(w, cx);
+                    // The editing row and action buttons consume their own clicks.
+                    // Blank space and other inputs still need to commit the draft.
+                    if let Some(edit) = &s.edit {
+                        let next = w.focused(cx).filter(|_| {
+                            !edit.fields[edit.active].input.read(cx).focus.is_focused(w)
+                        });
+                        if s.finish_edit(true, w, cx)
+                            && let Some(next) = next
+                        {
+                            next.focus(w, cx);
+                        }
                     }
                 }),
             )

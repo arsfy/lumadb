@@ -59,68 +59,27 @@ pub struct FieldInfo {
     pub linked: bool,
 }
 #[derive(Default, PartialEq, Eq)]
-pub struct RowSource {
+pub struct WriteTarget {
     pub table: String,
     pub rowid: String,
+    pub primary: Vec<String>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub struct RowSource {
+    pub base: WriteTarget,
+    pub customer: Option<WriteTarget>,
     pub fields: Vec<FieldInfo>,
     pub ids: Vec<i64>,
     pub linked_ids: Vec<i64>,
     pub insert: bool,
 }
 
-// Only plain projections have an unambiguous write target. Keep the backing
-// row IDs out of the visible projection, including search, sorting and export.
-fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSource, String)> {
-    use regex::Regex;
-    use std::sync::LazyLock;
-    static SELECT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?is)^select\s+(.+?)\s+from\s+((?:"(?:[^"]|"")*"|[[:word:]]+))(.*)$"#)
-            .unwrap()
-    });
-    static TAIL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?is)^(?:(?:as\s+)?([[:word:]]+)\s*)?(?:(?:where\b|order\s+by\b|limit\b).*)?$"#,
-        )
-        .unwrap()
-    });
-    static FORBIDDEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i);|--|/\*|\b(union|except|intersect|distinct|group|having|window|returning|join|select)\b").unwrap()
-    });
-    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)^(?:([[:word:]]+)\.)?("(?:[^"]|"")*"|[[:word:]]+)(?:\s+as\s+(?:"(?:[^"]|"")*"|[[:word:]]+))?$"#).unwrap()
-    });
-    let joined = base == RECENT.trim().trim_end_matches(';');
-    let statement = base
-        .lines()
-        .skip_while(|l| l.trim().is_empty() || l.trim_start().starts_with("--"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let select = SELECT.captures(&statement)?;
-    let parse_ident = |s: &str| {
-        s.strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(s)
-            .replace("\"\"", "\"")
-    };
-    let requested = parse_ident(&select[2]);
-    let tail = select[3].trim();
-    let mut alias = requested.clone();
-    if joined {
-        alias = "o".into();
-    } else {
-        if FORBIDDEN.is_match(&statement[6..]) {
-            return None;
-        }
-        let rest = TAIL.captures(tail)?;
-        if let Some(a) = rest.get(1)
-            && !matches!(
-                a.as_str().to_ascii_uppercase().as_str(),
-                "WHERE" | "ORDER" | "LIMIT"
-            )
-        {
-            alias = a.as_str().into();
-        }
-    }
+fn write_target(
+    db: &Connection,
+    requested: &str,
+    linked: bool,
+) -> Option<(WriteTarget, Vec<FieldInfo>)> {
     let table: String = db
         .query_row(
             "SELECT name FROM pragma_table_list
@@ -146,7 +105,7 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
                 readonly: r.get::<_, usize>(3)? != 0,
                 nullable: !key && !r.get::<_, bool>(4)?,
                 has_default: r.get(5)?,
-                linked: false,
+                linked,
             })
         })
         .ok()?
@@ -165,28 +124,107 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
     for f in &mut fields {
         f.automatic &= !pk_index;
     }
-    let mut projected = vec![];
-    if select[1].trim() == "*" || select[1].trim().eq_ignore_ascii_case(&format!("{alias}.*")) {
-        projected = fields.clone();
+    let primary = fields
+        .iter()
+        .filter(|f| f.key)
+        .map(|f| f.name.clone())
+        .collect();
+    Some((
+        WriteTarget {
+            table,
+            rowid: rowid.into(),
+            primary,
+        },
+        fields,
+    ))
+}
+
+// Restrict writes to direct column projections and the unambiguous shop
+// relationship. A change in whitespace, aliases or paging shouldn't turn a
+// supported query into a read-only result.
+fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSource, String)> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    const ID: &str = r#"(?:"(?:[^"]|"")*"|`[^`]+`|[\p{L}_][\p{L}\d_$]*)"#;
+    static SELECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"(?is)^select\s+(.+?)\s+from\s+({ID})(.*)$")).unwrap()
+    });
+    static TAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?is)^(?:(?:as\s+)?({ID})\s*)?(?:(?:where\b|order\s+by\b|limit\b).*)?$"
+        ))
+        .unwrap()
+    });
+    static JOIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)^(?:as\s+)?o\s+(?:inner\s+)?join\s+customers\s+(?:as\s+)?c\s+on\s+o\.customer_id\s*=\s*c\.id\b(.*)$").unwrap()
+    });
+    static CLAUSE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^(?:where\b|order\s+by\b|limit\b|$)").unwrap());
+    static FORBIDDEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i);|--|/\*|\b(union|except|intersect|distinct|group|having|window|returning|select)\b").unwrap()
+    });
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)^(?:({ID})\s*\.\s*)?({ID}|\*)(?:\s+as\s+{ID})?$"
+        ))
+        .unwrap()
+    });
+    let statement = base
+        .lines()
+        .skip_while(|l| l.trim().is_empty() || l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let statement = statement.trim();
+    let select = SELECT.captures(statement)?;
+    if FORBIDDEN.is_match(&statement[6..]) {
+        return None;
+    }
+    let decode = |s: &str| {
+        s.strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or_else(|| s.trim_matches('`'))
+            .replace("\"\"", "\"")
+    };
+    let requested = decode(&select[2]);
+    let tail = select[3].trim();
+    let (target, mut fields) = write_target(db, &requested, false)?;
+    let mut customer = None;
+    let alias = if requested.eq_ignore_ascii_case("orders")
+        && let Some(join) = JOIN.captures(tail)
+    {
+        if !CLAUSE.is_match(join[1].trim()) {
+            return None;
+        }
+        let (linked, columns) = write_target(db, "customers", true)?;
+        // The shop relationship must identify exactly one customer.
+        if !columns.iter().any(|f| f.name == "id" && f.automatic) {
+            return None;
+        }
+        customer = Some(linked);
+        fields.extend(columns);
+        "o".to_string()
+    } else if CLAUSE.is_match(tail) {
+        requested
     } else {
-        for item in select[1].split(',') {
-            let col = FIELD.captures(item.trim())?;
-            if joined && col.get(1)?.as_str() == "c" {
-                projected.push(FieldInfo {
-                    name: "name".into(),
-                    linked: true,
-                    ..Default::default()
-                });
-                continue;
-            }
-            if col
-                .get(1)
-                .is_some_and(|a| !a.as_str().eq_ignore_ascii_case(&alias))
-            {
-                return None;
-            }
-            let n = parse_ident(&col[2]);
-            let f = fields.iter().find(|f| f.name.eq_ignore_ascii_case(&n))?;
+        decode(TAIL.captures(tail)?.get(1)?.as_str())
+    };
+    let mut projected = vec![];
+    for item in select[1].split(',') {
+        let col = FIELD.captures(item.trim())?;
+        let prefix = col.get(1).map(|a| decode(a.as_str()));
+        let name = decode(&col[2]);
+        let all = &col[2] == "*";
+        let mut matches = fields.iter().filter(|f| {
+            prefix
+                .as_ref()
+                .is_none_or(|a| a.eq_ignore_ascii_case(if f.linked { "c" } else { &alias }))
+                && (all || f.name.eq_ignore_ascii_case(&name))
+        });
+        let first = matches.next()?;
+        if !all && matches.next().is_some() {
+            return None;
+        }
+        for f in std::iter::once(first).chain(matches) {
             if projected.contains(f) {
                 return None;
             }
@@ -196,15 +234,25 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
     if projected.len() != names.len() {
         return None;
     }
-    let insert = fields.iter().all(|f| {
-        f.nullable
-            || f.has_default
-            || f.automatic
-            || f.readonly
-            || projected.contains(f)
-            || (joined && f.name == "customer_id")
-    });
-    let hidden = if joined { ", c.rowid" } else { "" };
+    let insert = if customer.is_some() {
+        projected.iter().any(|f| f.linked && f.name == "name")
+            && projected.iter().all(|f| {
+                if f.linked {
+                    f.name == "name" || f.key
+                } else {
+                    f.name != "customer_id"
+                }
+            })
+    } else {
+        projected.iter().any(|f| !f.readonly)
+            && fields.iter().all(|f| {
+                f.nullable || f.has_default || f.automatic || f.readonly || projected.contains(f)
+            })
+    };
+    let hidden = customer
+        .as_ref()
+        .map_or_else(String::new, |c| format!(", c.{}", c.rowid));
+    let rowid = &target.rowid;
     let augmented = format!(
         "SELECT {}, {}.{rowid}{hidden} FROM {}",
         &select[1],
@@ -213,8 +261,8 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
     );
     Some((
         RowSource {
-            table,
-            rowid: rowid.into(),
+            base: target,
+            customer,
             fields: projected,
             insert,
             ..Default::default()
@@ -236,6 +284,13 @@ pub struct Output {
     pub editable: Option<RowSource>,
 }
 
+fn money_column(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["amount", "price", "cost", "total"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
 impl Output {
     #[cfg(test)]
     pub fn key(&self) -> Option<usize> {
@@ -245,9 +300,8 @@ impl Output {
         let Some(v) = &self.rows[r][c] else {
             return "NULL".into();
         };
-        if ["amount", "price", "cost", "total"]
-            .iter()
-            .any(|k| self.cols[c].name.ends_with(k))
+        if money_column(&self.cols[c].name)
+            && !self.cols[c].ty.contains("TEXT")
             && let Ok(n) = v.parse::<f64>()
         {
             return format!("{n:.2}");
@@ -437,6 +491,12 @@ fn read(stmt: &mut Statement<'_>, max: usize) -> Result<Output> {
 fn paged(db: &Connection, sql: &str, mut page: Page) -> Result<Output> {
     let base = sql.trim().trim_end_matches(';');
     let from = format!(" FROM (\n{base}\n) AS result");
+    let labels = db
+        .prepare(base)?
+        .column_names()
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
     let names: Vec<String> = db
         .prepare(&format!("SELECT *{from}"))?
         .column_names()
@@ -453,10 +513,15 @@ fn paged(db: &Connection, sql: &str, mut page: Page) -> Result<Output> {
             .iter()
             .enumerate()
             .filter(|(i, _)| page.field.is_none_or(|c| *i == c))
-            .map(|(_, n)| {
+            .map(|(i, n)| {
+                let id = ident(n);
+                let text = if money_column(&labels[i]) {
+                    format!("CASE WHEN typeof({id}) IN ('integer','real') THEN printf('%.2f',{id}) ELSE {id} END")
+                } else {
+                    id
+                };
                 format!(
-                    "instr(lower(CAST({} AS TEXT)),lower({}))>0",
-                    ident(n),
+                    "instr(lower(COALESCE(CAST({text} AS TEXT),'NULL')),lower({}))>0",
                     literal(&page.filter)
                 )
             })
@@ -475,14 +540,19 @@ fn paged(db: &Connection, sql: &str, mut page: Page) -> Result<Output> {
     }
     page.size = page.size.max(1);
     page.index = page.index.min(total.saturating_sub(1) / page.size);
-    let executed = format!(
-        "SELECT *{source} LIMIT {} OFFSET {}",
-        page.size,
-        page.size * page.index
-    );
+    // Preserve the original projection unless paging requires a subquery.
+    // SQLite itself determines whether an outer LIMIT is already present.
+    let suffix = format!("LIMIT {} OFFSET {};", page.size, page.size * page.index);
+    let direct = |s: &str| format!("{s}{}{suffix}", if s.contains("--") { "\n" } else { " " });
+    let plain = page.filter.is_empty() && page.sort.is_none() && db.prepare(&direct(base)).is_ok();
+    let executed = if plain {
+        direct(plan.as_ref().map_or(base, |(_, stmt)| stmt))
+    } else {
+        format!("SELECT *{source} {suffix}")
+    };
     let mut out = read(&mut db.prepare(&executed)?, page.size)?;
     if let Some((mut edit, _)) = plan {
-        let joined = edit.fields.iter().any(|f| f.linked);
+        let joined = edit.customer.is_some();
         for row in &mut out.rows {
             let mut pop_id = || -> Result<i64> {
                 Ok(row
@@ -503,12 +573,16 @@ fn paged(db: &Connection, sql: &str, mut page: Page) -> Result<Output> {
         out.editable = Some(edit);
     }
     out.source = sql.into();
-    out.executed = format!(
-        "SELECT *{from}{} LIMIT {} OFFSET {}",
-        &source[prefix..],
-        page.size,
-        page.size * page.index
-    );
+    // SQLite disambiguates duplicate labels in nested queries. Those names
+    // are needed for predicates only, never for display or export.
+    for (col, label) in out.cols.iter_mut().zip(labels) {
+        col.name = label;
+    }
+    out.executed = if plain {
+        direct(base)
+    } else {
+        format!("SELECT *{from}{} {suffix}", &source[prefix..])
+    };
     out.total = total;
     out.page = page;
     Ok(out)
@@ -659,6 +733,29 @@ mod tests {
             },
             Default::default(),
         )
+    }
+    #[test]
+    fn filter_uses_display_values_and_preserves_duplicate_labels() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let query = "SELECT 12.5 AS amount, NULL AS amount UNION ALL SELECT 11.1, 22.2;";
+        for (field, filter) in [(0, "12.50"), (1, "NULL")] {
+            let out = execute(
+                &db,
+                query,
+                Page {
+                    size: 10,
+                    field: Some(field),
+                    filter: filter.into(),
+                    ..Default::default()
+                },
+                Default::default(),
+            )?;
+            assert_eq!(out.total, 1);
+            assert_eq!(out.visible(0, field), filter);
+            assert_eq!(out.cols[0].name, out.cols[1].name);
+            assert_eq!(run(&db, &out.executed, 0)?.rows, out.rows);
+        }
+        Ok(())
     }
     #[test]
     fn editing_metadata_stays_out_of_results_and_exports() -> Result<()> {

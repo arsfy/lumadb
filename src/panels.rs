@@ -439,7 +439,7 @@ impl Workspace {
                     self.action(Close(self.active), w, cx);
                 } else if !self.tab().data.source.is_empty() {
                     self.tab_mut().log = true;
-                    self.action(Refresh, w, cx)
+                    self.reload(cx)
                 } else {
                     self.toast("Changes applied", cx)
                 }
@@ -468,8 +468,11 @@ impl Workspace {
                 && tab.designer.as_ref().is_some_and(|d| d.dirty(cx))),
             "Apply or discard the table design before renaming it"
         );
+        let start = Instant::now();
         db.execute(sql, [])?;
         session.schema = db::catalog(db)?;
+        session.record_write(sql.into(), start);
+        self.invalidate(t, None, cx);
         for tab in &mut self.tabs {
             if &tab.target == t && tab.table.as_deref() == Some(old) {
                 tab.designer = None;
@@ -489,18 +492,13 @@ impl Workspace {
         self.ensure_db(&target)?;
         let session = self.sessions.get_mut(&target).unwrap();
         let db = session.db.as_mut().unwrap();
+        let start = Instant::now();
         let tx = db.savepoint()?;
         tx.execute_batch(sql)?;
         tx.commit()?;
         session.schema = db::catalog(db)?;
-        session.history.insert(
-            0,
-            Log {
-                sql: sql.into(),
-                info: "Applied".into(),
-                error: false,
-            },
-        );
+        session.record_write(sql.into(), start);
+        self.invalidate(&target, None, cx);
         cx.notify();
         Ok(())
     }

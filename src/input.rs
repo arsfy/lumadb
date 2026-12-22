@@ -170,6 +170,8 @@ impl Field {
                     w.notify_text_input_changed(&self.focus);
                 }
             }
+            "home" if cmd => dest = Some(0),
+            "end" if cmd => dest = Some(self.value.len()),
             "left" | "home" => {
                 dest = Some(if cmd || key == "home" {
                     start

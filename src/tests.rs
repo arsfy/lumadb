@@ -583,3 +583,368 @@ fn dialog_pages_and_export_mapping(cx: &mut TestAppContext) {
         assert_eq!(tab.data.total, 2256);
     });
 }
+
+#[gpui::test]
+fn saving_a_row_opens_the_log_and_preserves_the_page(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    for action in [
+        Switch(1),
+        Limit(25),
+        FilterValue(3, "paid".into()),
+        Sort(0),
+        Page(1),
+        Hide(5),
+    ] {
+        perform(&view, cx, action);
+    }
+    let (before, key) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (
+            s.session().unwrap().history.len(),
+            s.tab().data.visible(2, 0),
+        )
+    });
+    perform(&view, cx, Inline(2, 4));
+    perform(&view, cx, CellValue(Some("Max's ?".into())));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let t = s.tab();
+        assert!(t.log && !t.log_expanded);
+        assert_eq!(t.selected, Some((2, 4)));
+        assert_eq!(t.data.page.filter, "paid");
+        assert_eq!(t.data.page.sort, Some((0, false)));
+        assert_eq!(t.data.page.index, 1);
+        assert!(t.hidden.contains(&5));
+        let h = &s.session().unwrap().history;
+        assert_eq!(h.len(), before + 1);
+        let sql = h[0].statement();
+        assert!(sql.contains("UPDATE main.\"orders\""));
+        assert!(sql.contains("'Max''s ?'"));
+        assert!(sql.contains(&format!("WHERE \"id\" = {key}")));
+        assert!(!sql.contains("SELECT"));
+    });
+    #[cfg(debug_assertions)]
+    assert!(bounds(cx, "sql-log").size.height >= px(58.));
+    perform(&view, cx, Log);
+    for action in [
+        Inline(2, 4),
+        Cancel,
+        Inline(2, 4),
+        Submit,
+        Inline(2, 2),
+        CellValue(Some("invalid".into())),
+        Submit,
+    ] {
+        perform(&view, cx, action);
+    }
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(!s.tab().log);
+        assert!(s.edit.as_ref().unwrap().error.is_some());
+        assert_eq!(s.session().unwrap().history.len(), before + 1);
+    });
+}
+
+#[gpui::test]
+fn writes_and_rollback_survive_cross_tab_refresh(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    for action in [
+        Switch(1),
+        Sql("BEGIN;".into()),
+        SortBy(Some((0, true))),
+        Inline(0, 2),
+        CellValue(Some("881.5".into())),
+        Submit,
+        Switch(0),
+    ] {
+        perform(&view, cx, action);
+    }
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().data.visible(0, 2), "881.50");
+        assert!(
+            s.session().unwrap().history[0]
+                .statement()
+                .starts_with("UPDATE")
+        );
+        assert!(!s.tab().log);
+    });
+    perform(&view, cx, Sql("ROLLBACK;".into()));
+    perform(&view, cx, Switch(1));
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().data.visible(0, 2), "299.00");
+        assert_eq!(s.session().unwrap().history[0].statement(), "ROLLBACK;");
+    });
+    perform(&view, cx, Delete(0));
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.tab().log);
+        assert_eq!(s.tab().data.total, 2255);
+        assert!(
+            s.session().unwrap().history[0]
+                .statement()
+                .starts_with("DELETE FROM")
+        );
+    });
+}
+
+#[gpui::test]
+fn linked_update_is_atomic_and_logs_only_the_committed_pair(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    let query = "SELECT o.id, o.total_amount, c.name AS person FROM orders AS o INNER JOIN customers AS c ON o.customer_id=c.id ORDER BY o.id DESC LIMIT 10;";
+    for action in [
+        Open(String::new(), query.into()),
+        Run,
+        Inline(0, 1),
+        CellValue(Some("300".into())),
+        Inline(0, 2),
+        CellValue(Some("Lee".into())),
+    ] {
+        perform(&view, cx, action);
+    }
+    cx.update(|_,cx|{
+        let s=view.read(cx);
+        let db=s.session().unwrap().db.as_ref().unwrap();
+        db.execute_batch("CREATE TRIGGER reject_name BEFORE UPDATE ON customers BEGIN SELECT RAISE(ABORT, 'invalid customer'); END;").unwrap();
+    });
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let session = s.session().unwrap();
+        assert!(!s.tab().log);
+        assert_eq!(session.history.len(), 2);
+        assert!(
+            s.edit
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("invalid customer")
+        );
+        let db = session.db.as_ref().unwrap();
+        assert_eq!(
+            db.query_row("SELECT total_amount FROM orders WHERE id=10086", [], |r| {
+                r.get::<_, f64>(0)
+            })
+            .unwrap(),
+            299.
+        );
+        db.execute_batch("DROP TRIGGER reject_name").unwrap();
+    });
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.tab().log);
+        assert_eq!(s.tab().data.visible(0, 2), "Lee");
+        let h = &s.session().unwrap().history;
+        assert_eq!(h.len(), 3);
+        assert_eq!(h[0].sql.matches("UPDATE").count(), 2);
+        assert!(h[0].sql.contains("main.\"orders\"") && h[0].sql.contains("main.\"customers\""));
+    });
+}
+
+#[gpui::test]
+fn linked_insert_checks_names_and_records_both_statements(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    perform(&view, cx, Edit(None, 0));
+    perform(&view, cx, CellValue(Some("New O'Brien".into())));
+    cx.simulate_keystrokes("tab 4 5 0 enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.tab().log);
+        let h = &s.session().unwrap().history;
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].sql.matches("INSERT INTO").count(), 2);
+        assert!(h[0].sql.contains("New O''Brien"));
+        assert_eq!(s.tab().data.total, 2194);
+        let db = s.session().unwrap().db.as_ref().unwrap();
+        db.execute_batch("INSERT INTO customers(name) VALUES ('same'), ('SAME')")
+            .unwrap();
+    });
+    perform(&view, cx, Log);
+    perform(&view, cx, Edit(None, 0));
+    cx.simulate_keystrokes("s a m e tab 3 5 0 enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.edit
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("Multiple customers")
+        );
+        assert_eq!(s.session().unwrap().history.len(), 2);
+        assert!(!s.tab().log);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn history_filters_previews_and_reopens_original_sql(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, selector| {
+        let p = bounds(cx, selector).center();
+        cx.simulate_click(p, Modifiers::default());
+        cx.run_until_parked();
+    };
+    for a in [Open("".into(), "SELECT 42;".into()), Run, Log] {
+        perform(&view, cx, a);
+    }
+    click(cx, "copy-log-2");
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).unwrap(),
+            "SELECT 42 LIMIT 1000 OFFSET 0;"
+        )
+    });
+    perform(
+        &view,
+        cx,
+        Open("".into(), "SELECT nope FROM missing;".into()),
+    );
+    perform(&view, cx, Run);
+    perform(&view, cx, History);
+    perform(&view, cx, HistoryFilter(Some(true)));
+    click(cx, "history-search");
+    cx.simulate_keystrokes("t a b l e");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let matches = s.matching_history(cx);
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].error.as_ref().unwrap().contains("no such table"));
+    });
+    cx.simulate_keystrokes("ctrl-a backspace");
+    perform(&view, cx, HistoryFilter(Some(false)));
+    click(cx, "history-row-0");
+    click(cx, "history-copy");
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).unwrap(),
+            "SELECT 42;"
+        )
+    });
+    click(cx, "history-open");
+    cx.update(|w, cx| {
+        let s = view.read(cx);
+        assert!(!s.tab().history);
+        assert_eq!(s.tab().editor.read(cx).value, "SELECT 42;");
+        assert!(s.tab().editor.read(cx).focus.is_focused(w));
+        assert!(s.tab().data.rows.is_empty());
+    });
+}
+
+#[gpui::test]
+fn execution_modes_and_background_refresh_never_replay_writes(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    let script =
+        "INSERT INTO customers(name) VALUES ('one off');\nSELECT COUNT(*) AS n FROM customers;";
+    perform(&view, cx, Open(String::new(), script.into()));
+    perform(&view, cx, RunSelection);
+    cx.update(|_, cx| assert_eq!(view.read(cx).session().unwrap().history.len(), 1));
+    cx.simulate_keystrokes("ctrl-end shift-home");
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).tab().editor.read(cx).selection(),
+            "SELECT COUNT(*) AS n FROM customers;"
+        )
+    });
+    perform(&view, cx, RunSelection);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "30"));
+    perform(&view, cx, RunAll);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "31"));
+    for action in [
+        Switch(2),
+        Inline(0, 1),
+        CellValue(Some("Renamed".into())),
+        Submit,
+        Switch(3),
+    ] {
+        perform(&view, cx, action);
+    }
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().data.visible(0, 0), "31");
+        assert_eq!(s.tab().editor.read(cx).value, script);
+        assert_eq!(
+            s.session()
+                .unwrap()
+                .history
+                .iter()
+                .filter(|entry| entry.sql == script)
+                .count(),
+            1
+        );
+    });
+}
+
+#[gpui::test]
+fn view_sql_reproduces_a_filtered_page_without_internal_columns(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    for action in [
+        Switch(1),
+        FilterValue(3, "paid".into()),
+        Limit(25),
+        SortBy(Some((2, true))),
+        Page(1),
+    ] {
+        perform(&view, cx, action);
+    }
+    let expected = cx.update(|_, cx| view.read(cx).tab().data.rows.clone());
+    perform(&view, cx, ViewSql);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let query = &s.tab().editor.read(cx).value;
+        assert!(query.contains("paid") && query.contains("ORDER BY 3 DESC LIMIT 25 OFFSET 25;"));
+        assert!(!query.contains("rowid"));
+    });
+    perform(&view, cx, Run);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.rows, expected));
+}
+
+#[gpui::test]
+fn click_outside_edit_saves_before_navigation(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::new);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, Inline(0, 1));
+    cx.simulate_keystrokes("9");
+    cx.simulate_click(point(px(91.), px(78.)), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        let s = view.read(cx);
+        assert!(s.search.read(cx).focus.is_focused(w));
+        assert!(s.tab().log);
+        assert!(s.edit.is_none());
+        assert_eq!(s.tab().data.visible(0, 1), "9");
+    });
+    perform(&view, cx, Inline(0, 1));
+    cx.simulate_keystrokes("z");
+    cx.simulate_click(point(px(91.), px(78.)), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        let s = view.read(cx);
+        let edit = s.edit.as_ref().unwrap();
+        assert!(edit.fields[1].input.read(cx).focus.is_focused(w));
+        assert!(edit.error.is_some());
+        assert_eq!(s.tab().data.visible(0, 1), "9");
+    });
+}

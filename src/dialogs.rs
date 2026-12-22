@@ -1158,7 +1158,7 @@ impl Workspace {
                                 .data
                                 .editable
                                 .as_ref()
-                                .map_or("", |s| s.table.as_str())
+                                .map_or("", |s| s.base.table.as_str())
                         ),
                     ))
                     .child("Delete this row from the table?")

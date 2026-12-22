@@ -746,6 +746,9 @@ impl Workspace {
         let mut line = row()
             .id(("grid-row", index))
             .debug_selector(|| format!("row-{index}"))
+            .when(editing.is_some(), |r| {
+                r.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             .h(px(self.row_height()))
             .w_full()
             .relative()
@@ -840,9 +843,10 @@ impl Workspace {
                 && active
             {
                 let meta = &out.editable.as_ref().unwrap().fields[i];
-                let options =
-                    matches!(meta.name.as_str(), "status" | "payment_method") || meta.linked;
-                let can_null = meta.nullable && !meta.linked;
+                let options = matches!(meta.name.as_str(), "status" | "payment_method")
+                    || (meta.linked && meta.name == "name");
+                let can_null =
+                    meta.nullable && !(meta.linked && meta.name == "name" && row_index.is_none());
                 cell = cell
                     .pr(px(
                         (if options { 20. } else { 0. }) + (if can_null { 22. } else { 5. })
@@ -1137,12 +1141,15 @@ impl Workspace {
                 "Executed SQL"
             }));
         let mut list = col()
-            .flex_1()
-            .id(if expanded {
-                "log-history"
-            } else {
-                "log-latest"
-            })
+            .max_h(px(if expanded { 218. } else { 84. }))
+            .id((
+                if expanded {
+                    "log-history"
+                } else {
+                    "log-latest"
+                },
+                history.first().map_or(0, |e| e.id),
+            ))
             .overflow_y_scroll();
         if history.is_empty() {
             list = list.child("No SQL recorded for this database yet.");
@@ -1156,17 +1163,18 @@ impl Workspace {
                 .min_w_0()
                 .text_size(px(11.5))
                 .text_color(p.dim)
-                .child(if entry.error {
+                .child(if entry.error.is_some() {
                     icon("circle-exclamation-point", 13., rgb(0xeb5963))
                 } else {
                     icon("circle-check", 13., p.green)
                 })
-                .child(div().truncate().child(if entry.error {
-                    "Failed".to_owned()
-                } else {
-                    entry.info.clone()
-                }));
-            let copy = btn(p, "copy", "", Copy(entry.sql.clone()), cx);
+                .child(div().truncate().child(format!(
+                    "{} · {:.1} ms",
+                    entry.time.split_whitespace().last().unwrap_or(""),
+                    entry.ms
+                )));
+            let copy = btn(p, "copy", "", Copy(entry.statement().into()), cx)
+                .debug_selector(|| format!("copy-log-{}", entry.id));
             if expanded {
                 list = list.child(
                     row()
@@ -1182,17 +1190,17 @@ impl Workspace {
                 header = header.child(meta).child(gap()).child(copy);
             }
             list = list.child(
-                ui::sql_code(p, &entry.sql, 12.)
+                ui::sql_code(p, entry.statement(), 12.)
                     .whitespace_normal()
                     .pb(px(4.)),
             );
-            if entry.error {
+            if let Some(error) = &entry.error {
                 list = list.child(
                     div()
                         .flex_none()
                         .whitespace_normal()
                         .text_color(rgb(0xeb5963))
-                        .child(entry.info.clone()),
+                        .child(error.clone()),
                 );
             }
         }
@@ -1201,7 +1209,6 @@ impl Workspace {
         }
         col()
             .flex_none()
-            .h(px(if expanded { 260. } else { 126. }))
             .max_h(relative(if expanded { 0.55 } else { 0.36 }))
             .debug_selector(|| "sql-log".into())
             .text_size(px(12.))
@@ -1228,63 +1235,6 @@ impl Workspace {
                         ))
                         .child(btn(p, "x", "", Log, cx)),
                 ),
-            )
-            .child(list)
-    }
-    pub(super) fn history_view(&self, cx: &Cx) -> Div {
-        let p = self.theme;
-        let mut list = col().id("history").flex_1().overflow_y_scroll();
-        let q = self.history_search.read(cx).value.to_lowercase();
-        if let Some(session) = self.session() {
-            for log in &session.history {
-                if !log.sql.to_lowercase().contains(&q) && !log.info.to_lowercase().contains(&q) {
-                    continue;
-                }
-                list = list.child(
-                    row()
-                        .p(px(15.))
-                        .gap(px(14.))
-                        .flex_none()
-                        .border_b_1()
-                        .border_color(p.line)
-                        .child(dot(if log.error { rgb(0xff6565) } else { p.green }, 8.))
-                        .child(
-                            col()
-                                .flex_1()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .font_family("Menlo")
-                                        .whitespace_normal()
-                                        .child(log.sql.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(p.dim)
-                                        .whitespace_normal()
-                                        .child(log.info.clone()),
-                                ),
-                        )
-                        .child(btn(p, "copy", "", Copy(log.sql.clone()), cx))
-                        .child(btn(
-                            p,
-                            "square-pen",
-                            "Open in Query",
-                            Open(String::new(), log.sql.clone()),
-                            cx,
-                        )),
-                );
-            }
-        }
-        col()
-            .flex_1()
-            .child(
-                row()
-                    .p(px(14.))
-                    .gap(px(12.))
-                    .bg(p.bar)
-                    .child("Query History")
-                    .child(field_box(p, &self.history_search)),
             )
             .child(list)
     }

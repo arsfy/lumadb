@@ -261,16 +261,11 @@ impl Workspace {
         self.ensure_db(&target)?;
         let session = self.sessions.get_mut(&target).unwrap();
         let db = session.db.as_mut().context("Database busy")?;
+        let start = Instant::now();
         let sql = m.apply(db, &d.base)?;
         session.schema = db::catalog(db)?;
-        session.history.insert(
-            0,
-            Log {
-                sql,
-                info: "Applied".into(),
-                error: false,
-            },
-        );
+        session.record_write(sql, start);
+        self.invalidate(&target, Some(self.tab().id), cx);
         self.opened.insert(format!("{}Tables", target.key()));
         self.selected_node = format!("{}{}", target.key(), m.name);
         let tab = self.tab_mut();
@@ -279,7 +274,9 @@ impl Workspace {
         tab.structure = !d.creating();
         tab.selected = None;
         tab.hidden.clear();
-        self.run(select(&m.name), self.first(), false, cx);
+        tab.data = Output::default();
+        tab.filter = None;
+        self.reload(cx);
         self.toast(
             if d.creating() {
                 "Table created"
