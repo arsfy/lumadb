@@ -4,6 +4,10 @@ use regex::Regex;
 use std::{ops::Range, sync::LazyLock};
 use unicode_segmentation::UnicodeSegmentation;
 
+// A CRLF is one line break but occupies two bytes in the stored value.
+pub(super) static CELL_BREAK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\r\n|[\r\n\x85\u{2028}\u{2029}]").unwrap());
+
 pub struct Field {
     pub value: String,
     pub focus: FocusHandle,
@@ -178,6 +182,26 @@ impl Field {
                     .unwrap_or_else(|| self.value.floor_char_boundary(index.min(self.value.len())))
             })
     }
+    fn line_ranges(&self) -> Vec<Range<usize>> {
+        let mut lines = Vec::new();
+        let mut start = 0;
+        if self.grid_cell {
+            for br in CELL_BREAK.find_iter(&self.value) {
+                lines.push(start..br.start());
+                start = br.end();
+            }
+        } else {
+            for (end, _) in self.value.match_indices('\n') {
+                lines.push(start..end);
+                start = end + 1;
+            }
+        }
+        lines.push(start..self.value.len());
+        lines
+    }
+    pub(super) fn expanded_cell(&self) -> bool {
+        self.grid_cell && self.multiline && CELL_BREAK.is_match(&self.value)
+    }
     fn edit(
         &mut self,
         range: Option<Range<usize>>,
@@ -189,7 +213,9 @@ impl Field {
             .map(|r| self.byte(r.start)..self.byte(r.end))
             .or(self.marked.take())
             .unwrap_or(self.range());
-        let s = if self.multiline {
+        let s = if self.grid_cell && self.multiline {
+            s.to_owned()
+        } else if self.multiline {
             s.replace("\r\n", "\n")
         } else {
             s.replace(['\n', '\r'], " ")
@@ -221,8 +247,17 @@ impl Field {
         let post = &self.value[pos..];
         let prev = || pre.grapheme_indices(true).next_back().map_or(0, |(i, _)| i);
         let next = || pos + post.graphemes(true).next().map_or(0, str::len);
-        let start = pre.rfind('\n').map_or(0, |i| i + 1);
-        let end = pos + post.find('\n').unwrap_or(post.len());
+        let (start, end) = if self.grid_cell {
+            (
+                CELL_BREAK.find_iter(pre).last().map_or(0, |m| m.end()),
+                pos + CELL_BREAK.find(post).map_or(post.len(), |m| m.start()),
+            )
+        } else {
+            (
+                pre.rfind('\n').map_or(0, |i| i + 1),
+                pos + post.find('\n').unwrap_or(post.len()),
+            )
+        };
         let r = self.range();
         let mut dest = None;
         match key {
@@ -272,6 +307,26 @@ impl Field {
                 } else {
                     next()
                 })
+            }
+            "up" | "down" if self.expanded_cell() => {
+                let lines = self.line_ranges();
+                let current = lines.partition_point(|r| r.start <= pos) - 1;
+                let col = self.value[start..pos].chars().count();
+                let adjacent = current.checked_add_signed(if key == "up" { -1 } else { 1 });
+                dest = Some(
+                    if let Some(line) = adjacent.and_then(|i| lines.get(i)).filter(|_| !cmd) {
+                        line.start
+                            + self.value[line.clone()]
+                                .chars()
+                                .take(col)
+                                .map(char::len_utf8)
+                                .sum::<usize>()
+                    } else if key == "up" {
+                        0
+                    } else {
+                        self.value.len()
+                    },
+                );
             }
             "up" | "down" if self.multiline => {
                 let col = self.value[start..pos].chars().count();
@@ -365,7 +420,7 @@ impl Field {
         };
         let pad = if self.sql {
             px(9.)
-        } else if self.multiline {
+        } else if self.multiline && (!self.grid_cell || self.expanded_cell()) {
             px(5.)
         } else {
             (b.size.height - lead) / 2.
@@ -392,10 +447,8 @@ impl Field {
                 .extend(self.value.grapheme_indices(true).map(|(i, _)| i));
             self.mask_offsets.push(self.value.len());
         }
-        let starts: Vec<_> = std::iter::once(0)
-            .chain(self.value.match_indices('\n').map(|(i, _)| i + 1))
-            .collect();
-        let line_idx = starts.partition_point(|n| *n <= self.cursor) - 1;
+        let lines = self.line_ranges();
+        let line_idx = lines.partition_point(|line| line.start <= self.cursor) - 1;
         let top = lead * line_idx as f32;
         let height = (b.size.height - pad * 2.).max(lead);
         if self.reveal {
@@ -404,7 +457,7 @@ impl Field {
         self.scroll.y = self
             .scroll
             .y
-            .clamp(px(0.), (lead * starts.len() as f32 - height).max(px(0.)));
+            .clamp(px(0.), (lead * lines.len() as f32 - height).max(px(0.)));
         let first = (self.scroll.y / lead).floor() as usize;
         let mut max_width = px(0.);
         self.layout.clear();
@@ -418,12 +471,11 @@ impl Field {
         };
         let mut highlight = highlighter(&self.value, &run, dark);
         let dim = rgb(if dark { 0x929eb4 } else { 0x808797 }).into();
-        for (i, &start) in starts.iter().enumerate().skip(first) {
+        for (i, &Range { start, end }) in lines.iter().enumerate().skip(first) {
             let y = b.top() + pad + lead * i as f32 - self.scroll.y;
             if y > b.bottom() {
                 break;
             }
-            let end = starts.get(i + 1).map_or(self.value.len(), |n| n - 1);
             let s = &self.value[start..end];
             let mask;
             let text = if self.value.is_empty() {
@@ -775,13 +827,19 @@ impl Render for Field {
                     }
                 }),
             )
-            .when(self.multiline, |d| {
-                d.on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
-                    s.suggest = false;
-                    s.scroll -= e.delta.pixel_delta(s.leading());
-                    cx.notify()
-                }))
-            })
+            .when(
+                self.multiline && (!self.grid_cell || self.expanded_cell()),
+                |d| {
+                    d.on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
+                        s.suggest = false;
+                        s.scroll -= e.delta.pixel_delta(s.leading());
+                        if s.grid_cell {
+                            cx.stop_propagation();
+                        }
+                        cx.notify()
+                    }))
+                },
+            )
             .child(
                 canvas(
                     |_, _, _| (),

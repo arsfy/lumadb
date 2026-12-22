@@ -14,6 +14,60 @@ fn bounds(cx: &mut VisualTestContext, name: &'static str) -> gpui::Bounds<gpui::
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn welcome_first_connection_and_shortcuts(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|w, cx| Workspace::from_store(Default::default(), w, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("welcome-connection").is_none());
+    click_control(cx, "welcome-primary");
+    cx.update(|_, cx| {
+        assert!(matches!(
+            view.read(cx).dialog.as_ref().unwrap().kind,
+            crate::Form::Providers
+        ))
+    });
+    perform(&view, cx, Cancel);
+    click_control(cx, "welcome-Preferences");
+    cx.update(|_, cx| {
+        assert!(matches!(
+            view.read(cx).dialog.as_ref().unwrap().kind,
+            crate::Form::Prefs
+        ))
+    });
+    perform(&view, cx, Cancel);
+    click_control(cx, "welcome-New Query");
+    bounds(cx, "sql-editor");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn welcome_connect_then_open_query(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|w, cx| {
+        let mut settings = crate::fixtures::settings();
+        settings.dark = Some(true);
+        let profile = &mut settings.profiles[0];
+        profile.online = false;
+        profile.name = "Long connection name ".repeat(12);
+        Workspace::from_store((Default::default(), settings), w, cx)
+    });
+    cx.simulate_resize(gpui::size(px(800.), px(510.)));
+    cx.run_until_parked();
+    let card = bounds(cx, "welcome-connection");
+    let connect = bounds(cx, "welcome-primary");
+    assert!(card.contains(&connect.center()));
+    assert!(connect.right() < card.right());
+    assert!(card.bottom() < bounds(cx, "welcome-New Query").top());
+    click_control(cx, "welcome-primary");
+    cx.update(|_, cx| assert!(view.read(cx).session().is_some()));
+    perform(&view, cx, ToggleTheme);
+    assert_eq!(bounds(cx, "welcome-connection"), card);
+    assert!(card.bottom() < bounds(cx, "welcome-New Table").top());
+    click_control(cx, "welcome-primary");
+    bounds(cx, "sql-editor");
+    cx.update(|_, cx| assert!(view.read(cx).session().is_some()));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn table_switch_keeps_its_frame_and_hit_targets(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
@@ -2263,5 +2317,136 @@ fn completion_debounces_and_discards_stale_requests(cx: &mut TestAppContext) {
         let s = view.read(cx);
         assert!(s.completion.is_none() && s.completion_task.is_none());
         assert!(s.tab().editor.read(cx).value.is_empty());
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn temporal_editor_changes_draft_before_save(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    cx.simulate_resize(gpui::size(px(800.), px(510.)));
+    cx.run_until_parked();
+    perform(&view, cx, Inline(0, 5));
+    perform(&view, cx, CellValue(Some("2024-01-31 12:59:35.020".into())));
+    let current = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx).edit.as_ref().unwrap().fields[5]
+                .value(cx)
+                .map(str::to_owned)
+        })
+    };
+    let old = current(cx).unwrap();
+    let pick = bounds(cx, "temporal-picker");
+    assert!(pick.size.height > px(200.));
+    assert!(pick.bottom() <= px(510.) && pick.right() <= px(800.));
+    assert!(!pick.contains(&bounds(cx, "cell-0-5").center()));
+    click_control(cx, "month-chevron-right");
+    assert_eq!(current(cx).as_deref(), Some(old.as_str()));
+    click_control(cx, "day-2024-02-29");
+    assert_eq!(current(cx).unwrap(), format!("2024-02-29{}", &old[10..]));
+    click_control(cx, "clock-1-chevron-up");
+    let edited = current(cx).unwrap();
+    assert_eq!(edited, "2024-02-29 12:00:35.020");
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    assert_eq!(&current(cx).unwrap()[10..], &old[10..]);
+    cx.simulate_keystrokes("ctrl-shift-z");
+    cx.run_until_parked();
+    click_control(cx, "temporal-save");
+    cx.update(|_, cx| {
+        assert!(view.read(cx).edit.is_none());
+        assert_eq!(view.read(cx).tab().data.visible(0, 5), edited);
+    });
+    perform(&view, cx, Inline(0, 5));
+    perform(&view, cx, CellValue(Some("infinity".into())));
+    bounds(cx, "temporal-manual");
+    assert_eq!(current(cx).as_deref(), Some("infinity"));
+    perform(&view, cx, CellValue(Some("2025-02-29 10:00:00".into())));
+    perform(&view, cx, Submit);
+    bounds(cx, "cell-error");
+    perform(&view, cx, CellValue(None));
+    assert_eq!(current(cx), None);
+    perform(&view, cx, Cancel);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 5), edited));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn multiline_grid_preserves_breaks_and_row_height(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, Dense);
+    let text = "第一行🙂\r\n\r\nsecond line\n第三行\rlast\n";
+    assert_eq!(
+        crate::grid::cell_preview(text.into()),
+        "第一行🙂 ↵  ↵ second line ↵ 第三行 ↵ last ↵ "
+    );
+    let row = bounds(cx, "row-0");
+    perform(&view, cx, Inline(0, 4));
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.into())));
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    assert_eq!(bounds(cx, "row-0"), row);
+    assert!(bounds(cx, "multiline-editor").size.height > px(140.));
+    cx.simulate_keystrokes("ctrl-a ctrl-c");
+    cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), text));
+    click_control(cx, "multiline-save");
+    cx.update(|_, cx| {
+        assert!(view.read(cx).edit.is_none());
+        assert_eq!(view.read(cx).tab().data.visible(0, 4), text);
+    });
+    assert_eq!(bounds(cx, "row-0").size.height, row.size.height);
+    perform(&view, cx, Inline(0, 4));
+    bounds(cx, "multiline-editor");
+    cx.simulate_keystrokes("ctrl-home end shift-enter x");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let edit = view.read(cx).edit.as_ref().unwrap();
+        assert_eq!(
+            edit.fields[4].value(cx),
+            Some("第一行🙂\nx\r\n\r\nsecond line\n第三行\rlast\n")
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 4), text));
+    perform(&view, cx, Inline(0, 3));
+    cx.simulate_keystrokes("a shift-enter b");
+    cx.run_until_parked();
+    bounds(cx, "multiline-editor");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 3), "a\nb"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn temporal_controls_follow_column_types_in_query_results(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let sql = "CREATE TABLE appointments(day DATE, starts TIME, notes TEXT);
+        INSERT INTO appointments VALUES ('2024-02-20', '23:59:00.100', '2024-02-29');
+        SELECT * FROM appointments;";
+    perform(&view, cx, Open("".into(), sql.into()));
+    perform(&view, cx, RunAll);
+    perform(&view, cx, Inline(0, 0));
+    assert!(cx.debug_bounds("clock-0-chevron-up").is_none());
+    click_control(cx, "day-2024-02-29");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("month-chevron-right").is_none());
+    click_control(cx, "clock-2-chevron-down");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("temporal-picker").is_none());
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let data = &view.read(cx).tab().data;
+        assert_eq!(data.visible(0, 0), "2024-02-29");
+        assert_eq!(data.visible(0, 1), "23:59:59.100");
+        assert_eq!(data.visible(0, 2), "2024-02-29");
     });
 }

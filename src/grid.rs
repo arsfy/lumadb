@@ -8,6 +8,21 @@ fn thumb_height(track: f32, content: f32) -> Option<f32> {
     (content > track && track > 16.).then(|| (track * track / content).max(16.))
 }
 
+// Only the fixed-height grid flattens line breaks. Copy, inspect and edit
+// continue to use the original value, including its line endings.
+pub(super) fn cell_preview(mut value: String) -> String {
+    // Limit shaping and replacement work for large text/JSON columns.
+    if value.len() > 4096 {
+        value.truncate(value.floor_char_boundary(4096));
+        value.push('…');
+    }
+    if input::CELL_BREAK.is_match(&value) {
+        input::CELL_BREAK.replace_all(&value, " ↵ ").into_owned()
+    } else {
+        value
+    }
+}
+
 fn fit_column(out: &Output, i: usize, w: &Window) -> f32 {
     let style = w.text_style();
     let measure = |text: &str, weight| {
@@ -34,13 +49,11 @@ fn fit_column(out: &Output, i: usize, w: &Window) -> f32 {
         if width >= 700. {
             break;
         }
-        let value = out.visible(r, i);
+        let value = cell_preview(out.visible(r, i));
         if value.chars().nth(256).is_some() {
             return 700.;
         }
-        for line in value.lines() {
-            width = width.max(measure(line, FontWeight::NORMAL) + 2. * PADDING + 22.);
-        }
+        width = width.max(measure(&value, FontWeight::NORMAL) + 2. * PADDING + 22.);
     }
     width.round().clamp(56., 700.)
 }
@@ -803,8 +816,8 @@ impl Workspace {
         let grid = uniform_list(
             ("rows", tab.id),
             row_count,
-            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
-                range.map(|r| s.record(r, &columns, cx)).collect()
+            cx.processor(move |s, range: std::ops::Range<usize>, w, cx| {
+                range.map(|r| s.record(r, &columns, w, cx)).collect()
             }),
         )
         .track_scroll(&tab.scroll)
@@ -892,7 +905,13 @@ impl Workspace {
             .child(rail)
     }
 
-    fn record(&self, index: usize, cols: &[(usize, String, f32)], cx: &Cx) -> AnyElement {
+    fn record(
+        &self,
+        index: usize,
+        cols: &[(usize, String, f32)],
+        w: &Window,
+        cx: &Cx,
+    ) -> AnyElement {
         let p = self.theme;
         let tab = self.tab();
         let out = &tab.data;
@@ -1016,11 +1035,89 @@ impl Workspace {
                 let meta = &out.editable.as_ref().unwrap().fields[i];
                 let options = !out.cols[i].enum_values.is_empty();
                 let can_null = meta.nullable && !(meta.linked && row_index.is_none());
-                cell = cell
-                    .pr(px(
-                        (if options { 20. } else { 0. }) + (if can_null { 22. } else { 5. })
-                    ))
-                    .child(gap().h_full().child(f.input.clone()));
+                cell = cell.pr(px(
+                    (if options { 20. } else { 0. }) + (if can_null { 22. } else { 5. })
+                ));
+                let expanded = f.input.read(cx).expanded_cell();
+                let panel = if expanded {
+                    let text = cell_preview(f.input.read(cx).value.clone());
+                    cell = cell.child(div().truncate().child(text));
+                    Some(
+                        col()
+                            .w(px(380.))
+                            .p(px(10.))
+                            .gap(px(8.))
+                            .debug_selector(|| "multiline-editor".into())
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(out.cols[i].name.clone()),
+                            )
+                            .child(
+                                field_box(p, &f.input)
+                                    .flex_none()
+                                    .h(px(120.))
+                                    .border_color(accent),
+                            )
+                            .child(
+                                row()
+                                    .child(
+                                        div()
+                                            .text_color(p.dim)
+                                            .text_size(px(11.))
+                                            .child("Shift + Enter for a new line"),
+                                    )
+                                    .child(gap())
+                                    .child(btn(p, "", "Cancel", Cancel, cx))
+                                    .child(
+                                        primary("Save", Submit, cx)
+                                            .debug_selector(|| "multiline-save".into()),
+                                    ),
+                            ),
+                    )
+                } else {
+                    cell = cell.child(gap().h_full().child(f.input.clone()));
+                    f.temporal
+                        .map(|kind| self.temporal_picker(kind, f.value(cx), cx))
+                };
+                if let Some(panel) = panel {
+                    let bounds = Bounds::new(
+                        Point::default(),
+                        size(px(width), px(self.settings.row_height())),
+                    );
+                    // A calendar cannot always fit above or below a row in a short window.
+                    let (corner, offset) = if f.temporal.is_some_and(|kind| kind.has_date())
+                        && w.viewport_size().height < px(700.)
+                    {
+                        (Anchor::TopRight, point(px(4.), px(0.)))
+                    } else {
+                        (Anchor::BottomLeft, point(px(0.), px(4.)))
+                    };
+                    cell = cell.child(
+                        div().absolute().top_0().left_0().child(deferred(
+                            anchored()
+                                .position_mode(AnchoredPositionMode::Local)
+                                .attach(bounds, corner)
+                                .offset(offset)
+                                .snap_to_window_with_margin(px(6.))
+                                .child(
+                                    panel
+                                        .occlude()
+                                        .bg(p.bar)
+                                        .text_color(p.ink)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .rounded(px(9.))
+                                        .shadow_lg()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_scroll(|_, _, cx| cx.stop_propagation()),
+                                ),
+                        )),
+                    );
+                }
                 if can_null {
                     cell = cell.child(hit(
                         row()
@@ -1091,14 +1188,14 @@ impl Workspace {
                             .text_color(color(a, b))
                             .bg(color(c, d))
                             .child(dot(color(a, e), 6.))
-                            .child(text),
+                            .child(cell_preview(text)),
                     )
                 } else {
                     cell.child(
                         div()
                             .truncate()
                             .when(null, |s| s.italic().text_color(p.dim))
-                            .child(text),
+                            .child(cell_preview(text)),
                     )
                 };
                 if writable {

@@ -271,115 +271,150 @@ impl Workspace {
     }
     fn welcome(&self, cx: &Cx) -> Div {
         let p = self.theme;
+        let target = &self.tab().target;
         let connected = self.session().is_some();
-        let empty = self.settings.profiles.is_empty();
-        let (title, subtitle) = if empty {
-            (
-                "LumaDB".to_owned(),
-                "Create a connection or open a SQL editor to get started.".to_owned(),
-            )
-        } else if connected {
-            (
-                self.tab().target.db.clone(),
-                format!(
-                    "Connected to {}  ·  {}{}",
-                    self.profile().name,
-                    self.profile().kind,
-                    if self.profile().ssh.enabled {
-                        "  ·  SSH"
-                    } else {
-                        ""
-                    }
-                ),
-            )
+        let profile = self.settings.profiles.get(target.profile);
+        let modifier = if cfg!(target_os = "macos") {
+            "⌘"
         } else {
-            (
-                "LumaDB".to_owned(),
-                format!(
-                    "Open {} or choose another connection in the sidebar.",
-                    self.profile().name
-                ),
-            )
+            "Ctrl"
         };
-        let shortcut = |name: &'static str, label: &'static str, action, hint: &'static str| {
+        let shortcut = |symbol, label: &'static str, action, key: Option<&'static str>| {
             hit(
                 row()
-                    .w(px(314.))
-                    .h(px(40.))
+                    .id(label)
+                    .debug_selector(|| format!("welcome-{label}"))
+                    .h(px(34.))
+                    .rounded(px(7.))
                     .px(px(12.))
-                    .rounded(px(8.))
-                    .gap(px(11.))
+                    .gap(px(10.))
                     .hover(move |s| s.bg(p.hover))
-                    .child(icon(name, 16., p.blue))
+                    .child(icon(symbol, 15., p.dim))
                     .child(label)
                     .child(gap())
-                    .child(div().text_size(px(12.)).text_color(p.dim).child(hint)),
+                    .when_some(key, |r, key| {
+                        r.child(
+                            row()
+                                .gap(px(3.))
+                                .text_color(p.dim)
+                                .text_size(px(11.))
+                                .children([modifier, key].map(|k| {
+                                    row()
+                                        .min_w(px(19.))
+                                        .h(px(18.))
+                                        .px(px(4.))
+                                        .justify_center()
+                                        .bg(p.head)
+                                        .border_1()
+                                        .border_color(p.grid)
+                                        .rounded(px(4.))
+                                        .child(k)
+                                })),
+                        )
+                    }),
                 action,
                 cx,
             )
+        };
+        let actions = col()
+            .mt(px(10.))
+            .gap(px(2.))
+            .child(if connected {
+                shortcut("table-2", "New Table", NewTable, None)
+            } else {
+                shortcut("square-terminal", "New Query", NewQuery, Some("T"))
+            })
+            .when(profile.is_some(), |d| {
+                d.child(shortcut("plus", "New Connection", NewConnection, None))
+            })
+            .child(shortcut("settings", "Preferences", Preferences, Some(",")));
+
+        let main = if let Some(profile) = profile {
+            let (label, action) = if connected {
+                ("New Query", NewQuery)
+            } else {
+                ("Connect", Use(target.clone()))
+            };
+            let status = if !connected {
+                "Disconnected".to_owned()
+            } else if target.db.is_empty() {
+                "Connected".to_owned()
+            } else {
+                format!("Connected  ·  {}", target.db)
+            };
+            let button = if !connected && self.busy.is_some() {
+                div().text_color(p.dim).child("Please wait…")
+            } else {
+                primary(label, action, cx)
+                    .debug_selector(|| "welcome-primary".into())
+                    .h(px(28.))
+                    .rounded(px(7.))
+            };
+            row()
+                .debug_selector(|| "welcome-connection".into())
+                .h(px(64.))
+                .px(px(14.))
+                .gap(px(12.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(p.grid)
+                .bg(p.head)
+                .child(self.logo(&profile.kind, 28., true))
+                .child(
+                    col()
+                        .flex_1()
+                        .gap(px(3.))
+                        .child(
+                            row()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(profile.name.clone()),
+                                )
+                                .when(profile.ssh.enabled, |r| {
+                                    r.child(icon("lock-keyhole", 12., p.dim))
+                                }),
+                        )
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .text_color(p.dim)
+                                .text_size(px(11.))
+                                .child(dot(if connected { p.green } else { p.dim }, 6.))
+                                .child(div().truncate().child(status)),
+                        ),
+                )
+                .child(button)
+        } else {
+            primary("New Connection", NewConnection, cx)
+                .debug_selector(|| "welcome-primary".into())
+                .h(px(34.))
+                .rounded(px(8.))
         };
         col()
             .debug_selector(|| "empty-workspace".into())
             .flex_1()
             .items_center()
             .justify_center()
-            .pb(px(50.))
-            .gap(px(13.))
-            .child(
-                row()
-                    .size(px(56.))
-                    .justify_center()
-                    .rounded(px(16.))
-                    .bg(p.selected)
-                    .child(icon("database", 28., p.blue)),
-            )
-            .child(
-                div()
-                    .text_size(px(21.))
-                    .line_height(px(26.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(div().text_color(p.dim).child(subtitle))
+            .pb(px(32.))
             .child(
                 col()
-                    .mt(px(9.))
-                    .border_t_1()
-                    .border_color(p.line)
-                    .pt(px(8.))
-                    .when_else(
-                        connected,
-                        |d| d.child(shortcut("table-2", "New Table", NewTable, "")),
-                        |d| d.child(shortcut("unplug", "New Connection", NewConnection, "")),
+                    .w(px(332.))
+                    .max_w_full()
+                    .child(
+                        row().justify_center().mb(px(20.)).child(
+                            div()
+                                .text_size(px(23.))
+                                .line_height(px(30.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("LumaDB"),
+                        ),
                     )
-                    .child(shortcut(
-                        "square-pen",
-                        "New Query",
-                        NewQuery,
-                        if cfg!(target_os = "macos") {
-                            "⌘ T"
-                        } else {
-                            "Ctrl T"
-                        },
-                    ))
-                    .when(!empty && !connected, |d| {
-                        d.child(shortcut(
-                            "plug",
-                            "Connect",
-                            Use(self.tab().target.clone()),
-                            "",
-                        ))
-                    })
-                    .child(shortcut(
-                        "settings",
-                        "Preferences",
-                        Preferences,
-                        if cfg!(target_os = "macos") {
-                            "⌘ ,"
-                        } else {
-                            "Ctrl ,"
-                        },
-                    )),
+                    .child(main)
+                    .child(actions),
             )
     }
     fn tabs(&self, cx: &Cx) -> Div {

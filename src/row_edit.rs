@@ -5,6 +5,7 @@ use rusqlite::{Connection, params_from_iter, types::Value};
 pub struct Draft {
     pub row: Option<usize>,
     pub active: usize,
+    pub month: Option<chrono::NaiveDate>,
     pub fields: Vec<Cell>,
     pub error: Option<CellError>,
 }
@@ -15,6 +16,7 @@ pub struct CellError {
 }
 pub struct Cell {
     pub input: Input,
+    pub temporal: Option<temporal::Kind>,
     initial: Option<String>,
     null: bool,
     pub writable: bool,
@@ -93,6 +95,11 @@ impl Draft {
                     return Err((i, format!("Choose a value from the {name} enum.")));
                 }
                 Value::Text(s.to_owned())
+            } else if let Some(kind) = cell.temporal {
+                if matches!(db, Database::Local(_)) && !kind.valid(s) {
+                    return Err((i, format!("{name} must be a valid {} value.", kind.hint())));
+                }
+                Value::Text(s.into())
             } else if matches!(db, Database::Remote(_)) {
                 Value::Text(s.into())
             } else if ty.contains("INT") {
@@ -113,21 +120,6 @@ impl Draft {
                         .ok_or_else(|| (i, format!("{name} must be a valid number.")))?,
                 )
             } else {
-                if ty == "DATETIME"
-                    && let Database::Local(db) = db
-                    && !db
-                        .query_row("SELECT datetime(?1, '+0 seconds') IS ?1", [s], |r| {
-                            r.get::<_, bool>(0)
-                        })
-                        .unwrap_or(false)
-                {
-                    return Err((
-                        i,
-                        format!(
-                            "{name} must be a valid date and time in YYYY-MM-DD HH:mm:ss format."
-                        ),
-                    ));
-                }
                 Value::Text(s.to_owned())
             };
             changes.push((i, value));
@@ -350,6 +342,7 @@ impl Workspace {
                 && !(row.is_none() && f.linked && f.key)
                 && !f.readonly
                 && out.cols[i].ty != "BLOB";
+            let temporal = temporal::Kind::for_column(&out.cols[i]);
             let hint = if row.is_some() {
                 "NULL"
             } else if f.automatic {
@@ -361,7 +354,7 @@ impl Workspace {
             };
             let input = Field::new(cx, initial.as_deref().unwrap_or_default(), hint, false);
             input.update(cx, |field, _| {
-                field.multiline = field.value.contains('\n');
+                field.multiline = temporal.is_none() && out.cols[i].enum_values.is_empty();
                 field.grid_cell = true;
             });
             cx.observe(&input, move |s, input, cx| {
@@ -379,6 +372,7 @@ impl Workspace {
             })
             .detach();
             fields.push(Cell {
+                temporal,
                 null: initial.is_none(),
                 input,
                 initial,
@@ -401,6 +395,7 @@ impl Workspace {
             first
         };
         self.edit = Some(Draft {
+            month: None,
             row,
             active,
             fields,
@@ -414,6 +409,7 @@ impl Workspace {
             return;
         }
         d.active = column;
+        d.month = None;
         let row = d.row;
         d.fields[column].input.update(cx, |f, cx| {
             f.select_all();

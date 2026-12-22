@@ -27,6 +27,7 @@ mod results;
 mod row_edit;
 use removal::Removal;
 mod schema;
+mod temporal;
 #[cfg(test)]
 mod tests;
 mod transfer;
