@@ -1,5 +1,12 @@
 mod db;
-mod demo;
+mod driver;
+#[cfg(test)]
+mod driver_integration;
+#[cfg(test)]
+#[path = "../tests/fixtures/mod.rs"]
+mod fixtures;
+mod server;
+use driver::Database;
 mod design;
 mod dialogs;
 mod explorer;
@@ -41,14 +48,22 @@ type Input = Entity<Field>;
 struct Target {
     profile: usize,
     db: String,
-    analytics: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    schema: String,
 }
 impl Target {
     fn new(profile: usize, db: &str) -> Self {
         Self {
             profile,
             db: db.into(),
-            analytics: false,
+            schema: String::new(),
+        }
+    }
+    fn schema_name<'a>(&'a self, p: &'a Profile) -> &'a str {
+        if self.schema.is_empty() {
+            p.opt("Schema", "public")
+        } else {
+            &self.schema
         }
     }
     fn key(&self) -> String {
@@ -68,14 +83,16 @@ struct Profile {
     options: HashMap<String, String>,
     #[serde(skip)]
     online: bool,
+    #[serde(skip)]
+    password: String,
+    #[cfg(test)]
+    #[serde(skip)]
+    fixture: bool,
 }
-const PROVIDERS: [(&str, &str, &str); 6] = [
+const PROVIDERS: [(&str, &str, &str); 3] = [
     ("MySQL", "3306", "root"),
     ("PostgreSQL", "5432", "postgres"),
-    ("MariaDB", "3306", "root"),
     ("SQLite", "", ""),
-    ("MongoDB", "27017", ""),
-    ("Redis", "6379", "default"),
 ];
 impl Profile {
     fn new(idx: usize, name: &str, dbs: &[&str]) -> Self {
@@ -90,6 +107,9 @@ impl Profile {
             options: Default::default(),
             databases: dbs.iter().map(|s| s.to_string()).collect(),
             online: false,
+            password: String::new(),
+            #[cfg(test)]
+            fixture: false,
         }
     }
 }
@@ -98,7 +118,6 @@ impl Profile {
 struct Settings {
     profiles: Vec<Profile>,
     groups: Vec<String>,
-    empty: HashSet<String>,
     table_groups: HashMap<String, std::collections::BTreeMap<String, Vec<String>>>,
     saved: HashMap<String, std::collections::BTreeMap<String, String>>,
     dark: Option<bool>,
@@ -111,13 +130,8 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            profiles: vec![
-                Profile::new(0, "Local MySQL", &["shop_db", "analytics", "staging"]),
-                Profile::new(1, "Production", &["commerce", "reporting"]),
-                Profile::new(3, "Local SQLite", &["demo"]),
-            ],
+            profiles: vec![],
             groups: vec![],
-            empty: HashSet::new(),
             table_groups: Default::default(),
             saved: HashMap::new(),
             dark: None,
@@ -139,18 +153,34 @@ impl Settings {
             } else {
                 ".config/lumadb"
             })
-            .join("workspace.json"),
+            .join("connections.json"),
         )
     }
+    #[cfg(not(test))]
     fn load() -> Self {
-        let mut settings: Self = Self::path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        if settings.profiles.is_empty() || settings.profiles.iter().any(|p| p.databases.is_empty())
-        {
-            settings = Self::default()
-        }
+        let Some(path) = Self::path() else {
+            return Self::default();
+        };
+        let read = |p: PathBuf| {
+            std::fs::read(p)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+        };
+        let mut settings = read(path.clone()).unwrap_or_else(|| {
+            // Keep the old workspace intact. Only import appearance and page settings.
+            let old = read(path.with_file_name("workspace.json")).unwrap_or_default();
+            Self {
+                font: old.font,
+                dark: old.dark,
+                dense: old.dense,
+                sidebar: old.sidebar,
+                limit: old.limit,
+                ..Default::default()
+            }
+        });
+        settings.profiles.retain(|p| {
+            !p.databases.is_empty() && PROVIDERS.iter().any(|(name, _, _)| *name == p.kind)
+        });
         settings.limit = settings.limit.clamp(1, 10000);
         settings
     }
@@ -168,7 +198,11 @@ impl Settings {
 }
 #[derive(Default)]
 struct Session {
-    db: Option<rusqlite::Connection>,
+    db: Option<Database>,
+    version: String,
+    details: Vec<(&'static str, String)>,
+    schemas: Vec<String>,
+    databases: Vec<String>,
     schema: Schema,
     transaction: bool,
     history: Vec<Entry>,

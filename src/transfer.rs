@@ -288,13 +288,25 @@ impl Workspace {
                     } else {
                         let tab = self.tab();
                         let out = &tab.data;
-                        if values[3].starts_with("All") && out.total > out.rows.len() {
+                        if values[3].starts_with("All")
+                            && out.total > out.rows.len()
+                            && let Some(rows) = &out.local_rows
+                        {
+                            t.source = Output {
+                                cols: out.cols.clone(),
+                                rows: rows.clone(),
+                                ..Default::default()
+                            };
+                            let mut page = out.page.clone();
+                            page.index = 0;
+                            page.size = rows.len();
+                            t.source.refine(page);
+                        } else if values[3].starts_with("All") && out.total > out.rows.len() {
                             let db = self
                                 .session()
                                 .and_then(|s| s.db.as_ref())
                                 .context("Database busy")?;
-                            t.source = db::execute(
-                                db,
+                            t.source = db.execute(
                                 &out.source,
                                 Page {
                                     size: out.total,

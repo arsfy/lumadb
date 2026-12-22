@@ -46,7 +46,7 @@ impl Draft {
     fn validate(
         &self,
         out: &Output,
-        db: &Connection,
+        db: &Database,
         cx: &App,
     ) -> std::result::Result<Vec<(usize, Value)>, (usize, String)> {
         let plan = out.editable.as_ref().unwrap();
@@ -93,6 +93,8 @@ impl Draft {
                     return Err((i, format!("Choose a value from the {name} enum.")));
                 }
                 Value::Text(s.to_owned())
+            } else if matches!(db, Database::Remote(_)) {
+                Value::Text(s.into())
             } else if ty.contains("INT") {
                 Value::Integer(
                     s.trim()
@@ -112,6 +114,7 @@ impl Draft {
                 )
             } else {
                 if ty == "DATETIME"
+                    && let Database::Local(db) = db
                     && !db
                         .query_row("SELECT datetime(?1, '+0 seconds') IS ?1", [s], |r| {
                             r.get::<_, bool>(0)
@@ -161,6 +164,9 @@ pub(super) fn check_row(db: &Connection, out: &Output, row: usize) -> Result<()>
 }
 pub fn delete_sql(out: &Output, row: usize) -> Result<String> {
     let source = out.editable.as_ref().context("Read-only result")?;
+    if source.base.rowid.is_empty() {
+        return server::delete_sql(out, row);
+    }
     let id = source.ids.get(row).context("Select a row")?;
     Ok(format!(
         "DELETE FROM main.{} WHERE {} = {id};",
@@ -470,8 +476,11 @@ impl Workspace {
             let db = session.db.as_mut().ok_or_else(|| err("Database busy"))?;
             let start = Instant::now();
             let changes = edit.validate(&t.data, db, cx)?;
-            let (data, id, sql) =
-                save(db, &t.data, edit.row, changes).map_err(|e| err(&e.to_string()))?;
+            let (data, id, sql) = match db {
+                Database::Local(db) => save(db, &t.data, edit.row, changes),
+                Database::Remote(c) => c.save(&t.data, edit.row, changes),
+            }
+            .map_err(|e| err(&e.to_string()))?;
             session.record_write(sql, start);
             Ok((data, id))
         })();

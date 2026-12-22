@@ -433,16 +433,14 @@ impl Workspace {
                     ));
                     items.push(entry(
                         "Remove Connection…",
-                        enabled(
-                            self.settings.profiles.len() > 1,
-                            Remove(Removal::Connection(i)),
-                        ),
+                        enabled(true, Remove(Removal::Connection(i))),
                     ));
                     (p.name.clone(), items)
                 }
             }
             Node::Database(t) => {
-                let can_delete = self.settings.profiles[t.profile].databases.len() > 1
+                let can_delete = self.settings.profiles[t.profile].kind != "SQLite"
+                    && self.settings.profiles[t.profile].databases.len() > 1
                     && !self.has_transaction(t.profile, Some(&t.db));
                 (
                     t.db.clone(),
@@ -580,6 +578,11 @@ impl Workspace {
             .ddl
             .get(n)
             .cloned()
+            .or_else(|| {
+                let db = self.sessions[&t].db.as_ref()?;
+                let m = db.model(n).ok()?;
+                server::preview(&m, &m, false).ok()
+            })
             .unwrap_or_default();
         let mut copy = vec![
             entry("Copy Name", Copy(name.clone())),
@@ -694,7 +697,7 @@ impl Workspace {
                 for t in &targets {
                     self.ensure_db(t)?;
                     let session = self.sessions.get_mut(t).unwrap();
-                    session.schema = db::catalog(session.db.as_ref().context("Database busy")?)?;
+                    session.schema = session.db.as_ref().context("Database busy")?.catalog()?;
                     self.invalidate(t, None, cx);
                 }
                 if targets.contains(&self.tab().target) && self.tab().stale {
@@ -705,7 +708,7 @@ impl Workspace {
             Cmd::Dump(t, names, mode) => {
                 self.ensure_db(&t)?;
                 let db = self.sessions[&t].db.as_ref().context("Database busy")?;
-                let sql = db::dump_tables(db, names.as_deref(), mode)?;
+                let sql = db.dump(names.as_deref(), mode)?;
                 let stem = names
                     .as_ref()
                     .filter(|v| v.len() == 1)
@@ -723,7 +726,7 @@ impl Workspace {
                 ensure!(!names.is_empty(), "No tables to export");
                 let mut bytes = vec![b'{'];
                 for name in names {
-                    let out = db::all_rows(db, name)?;
+                    let out = db.all_rows(name)?;
                     if bytes.len() > 1 {
                         bytes.push(b',');
                     }
@@ -746,9 +749,9 @@ impl Workspace {
                     if importing {
                         d.title = "Import Data".into();
                         d.button = "Append Rows".into();
-                        transfer.columns = db::writable_columns(db, n)?;
+                        transfer.columns = db.columns(n)?;
                     } else {
-                        transfer.source = db::all_rows(db, n)?;
+                        transfer.source = db.all_rows(n)?;
                     }
                 }
                 transfer.scope = Some(t);

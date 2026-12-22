@@ -24,14 +24,7 @@ impl Session {
         ms: f64,
     ) {
         let id = self.history.first().map_or(1, |e| e.id + 1);
-        let time = self
-            .db
-            .as_ref()
-            .and_then(|db| {
-                db.query_row("SELECT datetime('now','localtime')", [], |r| r.get(0))
-                    .ok()
-            })
-            .unwrap_or_default();
+        let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         self.history.insert(
             0,
             Entry {
@@ -88,12 +81,10 @@ impl Workspace {
             Some(false) => "Success",
             Some(true) => "Failed",
         };
-        let suffix = if tab.target.analytics {
-            ".analytics"
-        } else if profile.kind == "PostgreSQL" {
-            ".public"
+        let suffix = if profile.kind == "PostgreSQL" {
+            format!(".{}", tab.target.schema_name(profile))
         } else {
-            ""
+            String::new()
         };
         let tools = row()
             .flex_none()

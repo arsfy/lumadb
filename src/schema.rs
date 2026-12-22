@@ -37,6 +37,7 @@ pub struct Item<T> {
     pub required: bool,
     pub auto: bool,
     pub raw: String,
+    pub members: Vec<String>,
 }
 pub type Record = Item<String>;
 pub const COL: usize = 0;
@@ -47,6 +48,8 @@ pub const TRIGGER: usize = 4;
 pub const PREVIEW: usize = 5;
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct Model {
+    pub dialect: Option<crate::server::Dialect>,
+    pub primary_name: String,
     pub name: String,
     pub rows: [Vec<Record>; 5],
     pub reason: String,
@@ -61,6 +64,7 @@ impl<T> Item<T> {
             required: self.required,
             auto: self.auto,
             raw: self.raw.clone(),
+            members: self.members.clone(),
         }
     }
 }

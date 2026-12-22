@@ -1,7 +1,7 @@
 use crate::{Action, Action::*, Target, Workspace};
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
 
-fn perform(view: &Entity<Workspace>, cx: &mut VisualTestContext, action: Action) {
+pub(super) fn perform(view: &Entity<Workspace>, cx: &mut VisualTestContext, action: Action) {
     cx.update(|w, cx| view.update(cx, |s, cx| s.action(action, w, cx)));
     cx.run_until_parked();
 }
@@ -15,7 +15,7 @@ fn bounds(cx: &mut VisualTestContext, name: &'static str) -> gpui::Bounds<gpui::
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn table_switch_keeps_its_frame_and_hit_targets(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     let layout = |cx: &mut VisualTestContext| {
@@ -35,7 +35,7 @@ fn table_switch_keeps_its_frame_and_hit_targets(cx: &mut TestAppContext) {
 #[gpui::test]
 fn double_click_edits_one_cell_without_moving_the_grid(cx: &mut TestAppContext) {
     use gpui::{MouseButton::Left, MouseDownEvent};
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     let header = bounds(cx, "header-1");
@@ -116,7 +116,7 @@ fn double_click_edits_one_cell_without_moving_the_grid(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn invalid_edit_stays_visible_and_blocks_row_change(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     perform(&view, cx, Inline(6, 2));
@@ -148,7 +148,7 @@ fn invalid_edit_stays_visible_and_blocks_row_change(cx: &mut TestAppContext) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn grid_tools_keep_menu_position_and_skip_hidden_fields(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     let click = |cx: &mut VisualTestContext, key| {
@@ -195,7 +195,7 @@ fn grid_tools_keep_menu_position_and_skip_hidden_fields(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn clearing_an_inflight_filter_does_not_leave_hidden_results(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     cx.update(|w, cx| {
@@ -216,7 +216,7 @@ fn clearing_an_inflight_filter_does_not_leave_hidden_results(cx: &mut TestAppCon
 
 #[gpui::test]
 fn saved_selection_tracks_the_record_and_distinguishes_sql_null(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     perform(&view, cx, Sort(0));
@@ -256,7 +256,7 @@ fn sidebar_color(cx: &mut VisualTestContext, y: f32, color: gpui::Rgba) -> bool 
 
 #[gpui::test]
 fn sidebar_hover_without_scrolling(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let theme = cx.update(|_, cx| view.read(cx).theme);
     assert!(sidebar_color(cx, 346., theme.selected));
@@ -271,7 +271,7 @@ fn sidebar_hover_without_scrolling(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn sidebar_click_without_scrolling(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let theme = cx.update(|_, cx| view.read(cx).theme);
     let customers = point(px(115.), px(282.));
@@ -290,7 +290,7 @@ fn sidebar_click_without_scrolling(cx: &mut TestAppContext) {
 }
 #[gpui::test]
 fn create_and_alter_table(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, NewTable);
     use crate::design::Cmd;
@@ -330,10 +330,15 @@ fn create_and_alter_table(cx: &mut TestAppContext) {
 }
 #[gpui::test]
 fn connections_and_preferences(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, NewConnection);
-    perform(&view, cx, Provider(3));
+    perform(&view, cx, Provider(2));
+    perform(
+        &view,
+        cx,
+        Panel(crate::dialogs::Cmd::Set(3, ":memory:".into())),
+    );
     perform(&view, cx, Submit);
     cx.update(|_, cx| {
         let s = view.read(cx);
@@ -366,7 +371,7 @@ fn connections_and_preferences(cx: &mut TestAppContext) {
 #[gpui::test]
 fn confirm_removal_in_the_selected_database(cx: &mut TestAppContext) {
     use crate::Removal;
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let shop = Target::new(0, "shop_db");
     let other = Target::new(0, "staging");
@@ -423,7 +428,7 @@ fn confirm_removal_in_the_selected_database(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn run_sql_from_keyboard(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 2193));
     cx.simulate_keystrokes("ctrl-j");
@@ -438,7 +443,7 @@ fn run_sql_from_keyboard(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn navigate_orders_and_filter(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     cx.simulate_click(point(px(453.), px(72.)), Modifiers::default());
     cx.run_until_parked();
@@ -462,7 +467,7 @@ fn navigate_orders_and_filter(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn edit_transaction_and_isolation(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Sql("BEGIN".into()));
     perform(&view, cx, Inline(0, 1));
@@ -477,7 +482,7 @@ fn edit_transaction_and_isolation(cx: &mut TestAppContext) {
         Use(Target {
             profile: 1,
             db: "commerce".into(),
-            analytics: true,
+            schema: "analytics".into(),
         }),
     );
     perform(
@@ -487,7 +492,7 @@ fn edit_transaction_and_isolation(cx: &mut TestAppContext) {
             Target {
                 profile: 1,
                 db: "commerce".into(),
-                analytics: true,
+                schema: "analytics".into(),
             },
             "events".into(),
             false,
@@ -499,7 +504,7 @@ fn edit_transaction_and_isolation(cx: &mut TestAppContext) {
 #[gpui::test]
 fn structure_switch_draft_and_shortcuts(cx: &mut TestAppContext) {
     use crate::design::Cmd;
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     cx.simulate_click(point(px(399.), px(115.)), Modifiers::default());
@@ -537,7 +542,7 @@ fn structure_switch_draft_and_shortcuts(cx: &mut TestAppContext) {
 #[gpui::test]
 fn dialog_pages_and_export_mapping(cx: &mut TestAppContext) {
     use crate::dialogs::Cmd;
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Preferences);
     for page in 0..4 {
@@ -549,10 +554,11 @@ fn dialog_pages_and_export_mapping(cx: &mut TestAppContext) {
     perform(&view, cx, Provider(1));
     perform(&view, cx, Panel(Cmd::Advanced));
     perform(&view, cx, Panel(Cmd::Set(6, "demo-secret".into())));
+    perform(&view, cx, OptionToggle);
     perform(&view, cx, Submit);
     cx.update(|_, cx| {
         let s = view.read(cx);
-        assert_eq!(s.profile().kind, "PostgreSQL");
+        assert_eq!(s.settings.profiles.last().unwrap().kind, "PostgreSQL");
         assert!(
             !serde_json::to_string(&s.settings)
                 .unwrap()
@@ -592,7 +598,7 @@ fn dialog_pages_and_export_mapping(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn saving_a_row_opens_the_log_and_preserves_the_page(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     for action in [
         Switch(1),
@@ -656,7 +662,7 @@ fn saving_a_row_opens_the_log_and_preserves_the_page(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn writes_and_rollback_survive_cross_tab_refresh(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     for action in [
         Switch(1),
@@ -702,7 +708,7 @@ fn writes_and_rollback_survive_cross_tab_refresh(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn linked_update_is_atomic_and_logs_only_the_committed_pair(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let query = "SELECT o.id, o.total_amount, c.name AS person FROM orders AS o INNER JOIN customers AS c ON o.customer_id=c.id ORDER BY o.id DESC LIMIT 10;";
     for action in [
@@ -717,7 +723,7 @@ fn linked_update_is_atomic_and_logs_only_the_committed_pair(cx: &mut TestAppCont
     }
     cx.update(|_,cx|{
         let s=view.read(cx);
-        let db=s.session().unwrap().db.as_ref().unwrap();
+        let db=s.session().unwrap().db.as_ref().unwrap().local().unwrap();
         db.execute_batch("CREATE TRIGGER reject_name BEFORE UPDATE ON customers BEGIN SELECT RAISE(ABORT, 'invalid customer'); END;").unwrap();
     });
     perform(&view, cx, Submit);
@@ -736,7 +742,7 @@ fn linked_update_is_atomic_and_logs_only_the_committed_pair(cx: &mut TestAppCont
                 .message
                 .contains("invalid customer")
         );
-        let db = session.db.as_ref().unwrap();
+        let db = session.db.as_ref().unwrap().local().unwrap();
         assert_eq!(
             db.query_row("SELECT total_amount FROM orders WHERE id=10086", [], |r| {
                 r.get::<_, f64>(0)
@@ -760,7 +766,7 @@ fn linked_update_is_atomic_and_logs_only_the_committed_pair(cx: &mut TestAppCont
 
 #[gpui::test]
 fn linked_insert_checks_names_and_records_both_statements(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Edit(None, 0));
     perform(&view, cx, CellValue(Some("New O'Brien".into())));
@@ -774,7 +780,7 @@ fn linked_insert_checks_names_and_records_both_statements(cx: &mut TestAppContex
         assert_eq!(h[0].sql.matches("INSERT INTO").count(), 2);
         assert!(h[0].sql.contains("New O''Brien"));
         assert_eq!(s.tab().data.total, 2194);
-        let db = s.session().unwrap().db.as_ref().unwrap();
+        let db = s.session().unwrap().db.as_ref().unwrap().local().unwrap();
         db.execute_batch("INSERT INTO customers(name) VALUES ('same'), ('same')")
             .unwrap();
     });
@@ -802,7 +808,7 @@ fn linked_insert_checks_names_and_records_both_statements(cx: &mut TestAppContex
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn history_filters_previews_and_reopens_original_sql(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let click = |cx: &mut VisualTestContext, selector| {
         let p = bounds(cx, selector).center();
@@ -858,7 +864,7 @@ fn history_filters_previews_and_reopens_original_sql(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn execution_modes_and_background_refresh_never_replay_writes(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let script =
         "INSERT INTO customers(name) VALUES ('one off');\nSELECT COUNT(*) AS n FROM customers;";
@@ -903,7 +909,7 @@ fn execution_modes_and_background_refresh_never_replay_writes(cx: &mut TestAppCo
 
 #[gpui::test]
 fn view_sql_reproduces_a_filtered_page_without_internal_columns(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     for action in [
         Switch(1),
@@ -928,7 +934,7 @@ fn view_sql_reproduces_a_filtered_page_without_internal_columns(cx: &mut TestApp
 
 #[gpui::test]
 fn click_outside_edit_saves_before_navigation(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     perform(&view, cx, Inline(0, 1));
@@ -958,7 +964,7 @@ fn click_outside_edit_saves_before_navigation(cx: &mut TestAppContext) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn sidebar_context_submenus_and_multiselect(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let right_click = |cx: &mut VisualTestContext, key| {
         let p = bounds(cx, key).center();
@@ -1023,7 +1029,7 @@ fn sidebar_context_submenus_and_multiselect(cx: &mut TestAppContext) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn submenu_icons_cover_dynamic_and_grouped_items(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     cx.update(|w, cx| {
         view.update(cx, |s, cx| {
@@ -1057,7 +1063,7 @@ fn submenu_icons_cover_dynamic_and_grouped_items(cx: &mut TestAppContext) {
 #[gpui::test]
 fn preview_switch_and_rename_indexed_column(cx: &mut TestAppContext) {
     use crate::{design::Cmd::*, schema::Prop::Name};
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     perform(&view, cx, Design(true));
@@ -1109,7 +1115,7 @@ fn preview_switch_and_rename_indexed_column(cx: &mut TestAppContext) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn sparse_columns_do_not_stretch(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     for i in [1, 2, 4, 5] {
@@ -1124,7 +1130,7 @@ fn sparse_columns_do_not_stretch(cx: &mut TestAppContext) {
 #[gpui::test]
 fn explorer_scopes_groups_indexes_and_exports(cx: &mut TestAppContext) {
     use crate::explorer::Cmd::*;
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let other = Target::new(0, "staging");
     perform(
@@ -1201,7 +1207,7 @@ fn explorer_scopes_groups_indexes_and_exports(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn scoped_append_mapping_and_batch_rollback(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let t = Target::new(0, "staging");
     cx.update(|_, cx| {
@@ -1283,14 +1289,14 @@ fn scoped_append_mapping_and_batch_rollback(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         let s = view.read(cx);
         assert!(!s.dialog.as_ref().unwrap().error.is_empty());
-        let db = s.sessions[&t].db.as_ref().unwrap();
+        let db = s.sessions[&t].db.as_ref().unwrap().local().unwrap();
         assert_eq!(crate::db::all_rows(db, "items").unwrap().total, 1);
     });
 }
 
 #[gpui::test]
 fn saved_query_conflict_and_open_draft(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let target = Target::new(0, "shop_db");
     perform(&view, cx, Save);
@@ -1334,7 +1340,7 @@ fn saved_query_conflict_and_open_draft(cx: &mut TestAppContext) {
 #[gpui::test]
 fn export_script_and_database_options(cx: &mut TestAppContext) {
     use crate::dialogs::Cmd::Set;
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Export);
     perform(&view, cx, Panel(Set(1, "SQL".into())));
@@ -1390,7 +1396,7 @@ fn menu_click(cx: &mut VisualTestContext, name: &'static str) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn editor_context_preserves_selection_and_keyboard_focus(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let sql = "select 1;\nselect 42 as score;";
     perform(&view, cx, Open("Demo".into(), sql.into()));
@@ -1435,7 +1441,7 @@ fn editor_context_preserves_selection_and_keyboard_focus(cx: &mut TestAppContext
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn result_context_copies_raw_rows_and_filters_by_display(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(
         &view,
@@ -1489,14 +1495,17 @@ fn result_context_copies_raw_rows_and_filters_by_display(cx: &mut TestAppContext
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn tab_menu_uses_clicked_query_and_confirms_drafts(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Switch(1));
     right_click(cx, "tab-0");
     menu_click(cx, "menu-Duplicate Query");
     cx.update(|_, cx| {
         let s = view.read(cx);
-        assert_eq!(s.tab().editor.read(cx).value, crate::demo::RECENT.trim());
+        assert_eq!(
+            s.tab().editor.read(cx).value,
+            crate::fixtures::RECENT.trim()
+        );
         assert!(s.tab().saved_name.is_none());
     });
     right_click(cx, "tab-1");
@@ -1524,7 +1533,7 @@ fn tab_menu_uses_clicked_query_and_confirms_drafts(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn local_filter_and_sort_never_replay_returning(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view,cx,Open("Local".into(),"CREATE TABLE numbers(n INTEGER); INSERT INTO numbers VALUES (20),(3),(11) RETURNING n;".into()));
     for a in [RunAll, SortBy(Some((0, false))), FilterValue(0, "1".into())] {
@@ -1546,6 +1555,8 @@ fn local_filter_and_sort_never_replay_returning(cx: &mut TestAppContext) {
                 .db
                 .as_ref()
                 .unwrap()
+                .local()
+                .unwrap()
                 .query_row("SELECT count(*) FROM numbers", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
             3
@@ -1555,7 +1566,7 @@ fn local_filter_and_sort_never_replay_returning(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn custom_limit_validates_and_can_be_cancelled(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(&view, cx, Limit(0));
     cx.simulate_keystrokes("0 enter");
@@ -1581,7 +1592,7 @@ fn custom_limit_validates_and_can_be_cancelled(cx: &mut TestAppContext) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn column_keyboard_resize_and_fit(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     menu_click(cx, "resize-0");
     let right = bounds(cx, "resize-0").center().x;
@@ -1632,7 +1643,7 @@ fn multiline_sql_runs_keep_utf8_boundaries() {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn strings_use_plain_cells_even_for_sample_names(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     assert!(cx.debug_bounds("enum-badge-0-3").is_none());
     for (i, picker) in [
@@ -1659,7 +1670,7 @@ fn strings_use_plain_cells_even_for_sample_names(cx: &mut TestAppContext) {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn only_driver_enum_members_enable_badges_and_picker(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     perform(
         &view,
@@ -1710,7 +1721,7 @@ fn only_driver_enum_members_enable_badges_and_picker(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn join_edit_and_insert_follow_the_projection_and_database_defaults(cx: &mut TestAppContext) {
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let sql = "CREATE TABLE teams(code INTEGER PRIMARY KEY, label VARCHAR(30));
         CREATE TABLE tasks(task INTEGER PRIMARY KEY, team INTEGER NOT NULL,
@@ -1748,7 +1759,7 @@ fn foreign_key_draft_waits_for_a_table_then_uses_its_primary_key(cx: &mut TestAp
         design::Cmd,
         schema::{FK, Prop},
     };
-    let (view, cx) = cx.add_window_view(Workspace::new);
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     for a in [
         Sql("CREATE TABLE lookup(label TEXT, code INTEGER PRIMARY KEY);".into()),

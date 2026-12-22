@@ -345,11 +345,7 @@ impl Workspace {
         let page = &out.page;
         let size = page.size.max(1);
         let total = out.total;
-        let count = if out.source.is_empty() {
-            1
-        } else {
-            total.div_ceil(size).max(1)
-        };
+        let count = total.div_ceil(size).max(1);
         let first = page.index * size;
         let last = first + out.rows.len();
         let left = page.index > 0 && self.busy.is_none();
@@ -469,7 +465,7 @@ impl Workspace {
         }
         footer
             .child(gap())
-            .when(!out.source.is_empty(), |d| {
+            .when(!out.source.is_empty() || out.local_rows.is_some(), |d| {
                 if let Some(input) = &self.limit_input {
                     d.child(
                         row()

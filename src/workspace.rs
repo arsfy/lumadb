@@ -11,11 +11,23 @@ enum RunMode {
 
 impl Workspace {
     pub(super) fn new(w: &mut Window, cx: &mut Cx) -> Self {
-        let mut settings = if cfg!(test) {
-            Settings::default()
-        } else {
-            Settings::load()
-        };
+        #[cfg(not(test))]
+        let settings = Settings::load();
+        #[cfg(test)]
+        let settings = Settings::default();
+        Self::from_settings(settings, w, cx)
+    }
+    #[cfg(test)]
+    pub(super) fn with_fixtures(w: &mut Window, cx: &mut Cx) -> Self {
+        let mut app = Self::from_settings(fixtures::settings(), w, cx);
+        let (tabs, selected) = fixtures::tabs(&app.tab().target, cx);
+        app.serial = tabs.len();
+        app.tabs = tabs;
+        app.selected_node = selected;
+        app.run(fixtures::RECENT.into(), app.first(), RunMode::Editor, cx);
+        app
+    }
+    fn from_settings(settings: Settings, w: &mut Window, cx: &mut Cx) -> Self {
         cx.observe_window_bounds(w, |s, _, cx| {
             if s.menu.take().is_some() {
                 cx.notify();
@@ -28,29 +40,19 @@ impl Workspace {
             }
         })
         .detach();
-        settings.profiles[0].online = true;
-        let target = Target::new(0, &settings.profiles[0].databases[0]);
+        let target = settings
+            .profiles
+            .first()
+            .map(|p| p.target(0, &p.databases[0]))
+            .unwrap_or_else(|| Target::new(0, ""));
         let focus = cx.focus_handle();
         focus.focus(w, cx);
         let search = Field::new(cx, "", "Search objects", false);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
-        let demo = !settings.empty.contains(&target.key());
-        let sql = if demo { demo::RECENT } else { "" };
-        let mut tabs = vec![Tab::new(1, target.clone(), "Query 1", sql.trim(), None, cx)];
-        let mut selected_node = target.key();
-        if demo {
-            for name in demo::TABLES {
-                tabs.push(Tab::new(
-                    tabs.len() + 1,
-                    target.clone(),
-                    name,
-                    "",
-                    Some(name.into()),
-                    cx,
-                ));
-            }
-            selected_node.push_str(demo::TABLES[0]);
-        }
+        let (tabs, selected_node) = (
+            vec![Tab::new(1, target.clone(), "Query 1", "", None, cx)],
+            String::new(),
+        );
         let mut app = Self {
             logos: ui::ProviderLogos::new(cx),
             settings,
@@ -80,10 +82,8 @@ impl Workspace {
             theme: Theme::new(true),
             tab_scroll: ScrollHandle::new(),
         };
-        if demo {
-            app.run(sql.into(), app.first(), RunMode::Editor, cx);
-        } else if let Err(e) = app.ensure_db(&target) {
-            app.toast(e.to_string(), cx);
+        if app.settings.profiles.is_empty() {
+            app.panel_action(NewConnection, w, cx)
         }
         app
     }
@@ -100,7 +100,15 @@ impl Workspace {
         }
     }
     pub(super) fn profile(&self) -> &Profile {
-        &self.settings.profiles[self.tab().target.profile]
+        static OFFLINE: std::sync::LazyLock<Profile> = std::sync::LazyLock::new(|| {
+            let mut p = Profile::new(2, "New Connection", &[""]);
+            p.kind = "Disconnected".into();
+            p
+        });
+        self.settings
+            .profiles
+            .get(self.tab().target.profile)
+            .unwrap_or(&OFFLINE)
     }
     pub(super) fn session(&self) -> Option<&Session> {
         self.sessions.get(&self.tab().target)
@@ -128,31 +136,6 @@ impl Workspace {
         .detach();
         cx.notify();
     }
-    pub(super) fn ensure_db(&mut self, target: &Target) -> anyhow::Result<()> {
-        if !self.sessions.contains_key(target) {
-            let count = if self
-                .settings
-                .empty
-                .contains(&Target::new(target.profile, &target.db).key())
-            {
-                0
-            } else if target.profile == 0 {
-                2256
-            } else {
-                256
-            };
-            let db = db::open(count, target.analytics)?;
-            self.sessions.insert(
-                target.clone(),
-                Session {
-                    schema: db::catalog(&db)?,
-                    db: Some(db),
-                    ..Default::default()
-                },
-            );
-        }
-        Ok(())
-    }
     fn run(&mut self, sql: String, page: Page, mode: RunMode, cx: &mut Cx) {
         if self.busy.is_some() {
             self.toast("A query is already running", cx);
@@ -160,7 +143,7 @@ impl Workspace {
         }
         let target = self.tab().target.clone();
         if !self.profile().online {
-            self.toast("Connect this profile first", cx);
+            self.toast("Double-click the connection in the sidebar to connect.", cx);
             return;
         }
         if let Err(e) = self.ensure_db(&target) {
@@ -174,24 +157,14 @@ impl Workspace {
         self.busy = Some(flag.clone());
         let task = cx.background_executor().spawn(async move {
             let start = Instant::now();
-            let changes = db.total_changes();
-            let version = || {
-                db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
-                    .ok()
-            };
-            let before = version();
-            let in_transaction = !db.is_autocommit();
-            let result = db::execute(&db, &sql, page, flag);
+            let (result, changed, transaction) =
+                db.query(&sql, page, flag, mode == RunMode::Transaction);
             let elapsed = start.elapsed().as_secs_f64() * 1000.;
-            let changed = changes != db.total_changes()
-                || version() != before
-                || (in_transaction && db.is_autocommit() && mode != RunMode::Transaction)
-                || (in_transaction && sql.to_ascii_uppercase().contains("ROLLBACK"));
-            let schema = db::catalog(&db);
-            (db, sql, result, schema, elapsed, changed)
+            let schema = if changed { db.catalog().ok() } else { None };
+            (db, sql, result, schema, elapsed, changed, transaction)
         });
         cx.spawn(async move |view, cx| {
-            let (db, sql, result, schema, elapsed, changed) = task.await;
+            let (db, sql, result, schema, elapsed, changed, transaction) = task.await;
             let _ = view.update(cx, |s, cx| {
                 s.busy = None;
                 if s.menu.as_ref().is_some_and(|m| {
@@ -203,9 +176,9 @@ impl Workspace {
                     s.menu = None;
                 }
                 let session = s.sessions.get_mut(&target).unwrap();
-                session.transaction = !db.is_autocommit();
+                session.transaction = transaction;
                 session.db = Some(db);
-                if let Ok(schema) = schema {
+                if let Some(schema) = schema {
                     session.schema = schema
                 }
                 let error = result.as_ref().err().map(ToString::to_string);
@@ -377,6 +350,27 @@ impl Workspace {
     }
     pub(super) fn action(&mut self, mut action: Action, w: &mut Window, cx: &mut Cx) {
         self.resize_column = None;
+        if self.settings.profiles.is_empty()
+            && matches!(
+                action,
+                PickProfile
+                    | PickDb
+                    | Info(_)
+                    | Database(_)
+                    | Run
+                    | RunAll
+                    | RunSelection
+                    | Explain
+                    | NewTable
+                    | Import
+                    | Export
+                    | Save
+                    | Transaction
+                    | History
+            )
+        {
+            action = NewConnection;
+        }
         let previous_menu = self.menu.take();
         if !matches!(action, ApplyLimit | CancelLimit | Noop) {
             self.limit_input = None;
@@ -550,24 +544,28 @@ impl Workspace {
                 self.persist(cx)
             }
             Connect(i) => {
-                let p = &mut self.settings.profiles[i];
-                p.online = !p.online;
+                let p = &self.settings.profiles[i];
                 if p.online {
-                    self.opened.insert(format!("p{i}"));
+                    if let Err(e) = self.disconnect(i, cx) {
+                        self.toast(e.to_string(), cx)
+                    } else {
+                        self.opened.remove(&format!("p{i}"));
+                    }
                 } else {
-                    self.opened.remove(&format!("p{i}"));
+                    let t = p.target(i, &p.databases[0]);
+                    self.action(Use(t), w, cx)
                 }
             }
             Use(t) => {
-                self.settings.profiles[t.profile].online = true;
+                if !self.sessions.contains_key(&t) {
+                    self.open_session(t.clone(), Use(t), w, cx);
+                    return;
+                }
                 self.opened.extend([
                     format!("p{}", t.profile),
                     t.key(),
                     format!("{}Tables", t.key()),
                 ]);
-                if let Err(e) = self.ensure_db(&t) {
-                    self.toast(e.to_string(), cx)
-                }
                 if self.tab().table.is_some() || self.tab().history {
                     self.query(t, String::new(), String::new(), cx)
                 } else {
@@ -594,7 +592,7 @@ impl Workspace {
                     .profiles
                     .iter()
                     .enumerate()
-                    .map(|(i, p)| (p.name.clone(), Use(Target::new(i, &p.databases[0]))))
+                    .map(|(i, p)| (p.name.clone(), Use(p.target(i, &p.databases[0]))))
                     .collect(),
             ),
             PickDb => {
@@ -602,29 +600,29 @@ impl Workspace {
                     .profile()
                     .databases
                     .iter()
-                    .map(|d| (d.clone(), Use(Target::new(profile, d))))
+                    .map(|d| (d.clone(), Use(self.profile().target(profile, d))))
                     .collect();
                 entries.push(("+  New Database".into(), Database(profile)));
                 self.popup(w, entries)
             }
             PickSchema => self.popup(
                 w,
-                vec![
-                    (
-                        "public".into(),
-                        Use(Target {
-                            analytics: false,
-                            ..target.clone()
-                        }),
-                    ),
-                    (
-                        "analytics".into(),
-                        Use(Target {
-                            analytics: true,
-                            ..target
-                        }),
-                    ),
-                ],
+                self.session()
+                    .map(|s| {
+                        s.schemas
+                            .iter()
+                            .map(|name| {
+                                (
+                                    name.clone(),
+                                    Use(Target {
+                                        schema: name.clone(),
+                                        ..target.clone()
+                                    }),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             ),
             Run | RunAll | RunSelection | Explain => {
                 let field = editor.read(cx);
@@ -643,7 +641,19 @@ impl Workspace {
                     return;
                 }
                 if matches!(action, Explain) {
-                    sql = format!("EXPLAIN QUERY PLAN {sql}")
+                    if sql.trim_end().trim_end_matches(';').contains(';') {
+                        self.toast("Explain accepts one statement", cx);
+                        return;
+                    }
+                    sql = if self.profile().kind == "SQLite"
+                        || self
+                            .session()
+                            .is_some_and(|s| matches!(s.db, Some(Database::Local(_))))
+                    {
+                        format!("EXPLAIN QUERY PLAN {sql}")
+                    } else {
+                        format!("EXPLAIN {sql}")
+                    }
                 }
                 self.run(sql, self.first(), RunMode::Editor, cx)
             }
@@ -688,7 +698,7 @@ impl Workspace {
                         ("Roll Back".into(), Sql("ROLLBACK;".into())),
                     ]
                 } else {
-                    vec![("Start Transaction".into(), Sql("BEGIN TRANSACTION;".into()))]
+                    vec![("Start Transaction".into(), Sql("BEGIN;".into()))]
                 },
             ),
             Sql(sql) => self.run(sql, self.first(), RunMode::Transaction, cx),

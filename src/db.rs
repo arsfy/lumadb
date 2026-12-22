@@ -1,9 +1,5 @@
 use anyhow::{Result, bail, ensure};
-use rusqlite::{
-    Batch, Connection, Statement,
-    hooks::{AuthAction, AuthContext, Authorization},
-    types::ValueRef,
-};
+use rusqlite::{Batch, Connection, Statement, types::ValueRef};
 use std::{
     sync::{
         Arc,
@@ -75,6 +71,7 @@ pub struct Join {
 
 #[derive(Default, PartialEq, Eq)]
 pub struct RowSource {
+    pub dialect: Option<crate::server::Dialect>,
     pub base: WriteTarget,
     pub join: Option<Join>,
     pub fields: Vec<FieldInfo>,
@@ -309,7 +306,7 @@ fn row_source(db: &Connection, base: &str, names: &[String]) -> Option<(RowSourc
     ))
 }
 
-fn statement_start(mut text: &str) -> &str {
+pub fn statement_start(mut text: &str) -> &str {
     loop {
         text = text.trim();
         if let Some(rest) = text.strip_prefix("--") {
@@ -418,8 +415,16 @@ impl Output {
                 if desc { cmp.reverse() } else { cmp }
             });
         }
-        self.rows = chosen.into_iter().cloned().collect();
-        self.total = self.rows.len();
+        self.total = chosen.len();
+        let mut page = page;
+        page.size = page.size.max(1);
+        page.index = page.index.min(self.total.saturating_sub(1) / page.size);
+        self.rows = chosen
+            .into_iter()
+            .skip(page.index * page.size)
+            .take(page.size)
+            .cloned()
+            .collect();
         self.page = page;
     }
     fn json_object(
@@ -475,13 +480,15 @@ impl Output {
     }
 }
 
+#[cfg(test)]
 pub fn open(count: usize, analytics: bool) -> Result<Connection> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let db = Connection::open_in_memory()?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
     if count > 0 {
-        crate::demo::populate(&db, count, analytics)?;
+        crate::fixtures::populate(&db, count, analytics)?;
     }
-    // A demo profile must never attach or create external databases.
+    // Keep test SQL isolated from the host filesystem.
     db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
         AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
         _ => Authorization::Allow,
@@ -712,6 +719,10 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
             } else {
                 let changes = db.total_changes();
                 let mut out = read(&mut stmt, 10000)?;
+                out.page = page.clone();
+                if page.size > 0 && out.rows.len() > page.size {
+                    out.refine(page.clone());
+                }
                 affected += db.total_changes() - changes;
                 out.explain = word == "EXPLAIN";
                 out.executed = text;
@@ -962,7 +973,7 @@ mod tests {
     #[test]
     fn matches_prototype() -> Result<()> {
         let db = open(2256, false)?;
-        let out = run(&db, crate::demo::RECENT, 0)?;
+        let out = run(&db, crate::fixtures::RECENT, 0)?;
         assert_eq!(out.total, 2193);
         assert_eq!(out.visible(0, 1), "Olivia Martin");
         assert_eq!(out.visible(1, 5), "2025-06-18 14:21:13");

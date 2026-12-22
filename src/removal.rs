@@ -45,8 +45,8 @@ impl Removal {
             Self::TableGroup(t,g)=>(t.db.clone(),format!("Remove “{g}” from the sidebar? Its tables will stay in the database.")),
             Self::Tables(t,names,empty)=>(format!("{} · {} tables",t.db,names.len()),if *empty{"Remove all rows from these tables? Table structures will be preserved."}else{"Delete these tables and all their data? This cannot be undone after commit."}.into()),
             Self::Group(name)=>(String::new(),format!("Remove “{name}” from the sidebar? Its connections will return to Connections. No data will be deleted.")),
-            Self::Connection(i)=>(s.settings.profiles[*i].name.clone(),"Remove this connection, its saved queries and all its in-memory databases? Table tabs will close. Query drafts will move to another connection.".into()),
-            Self::Database(t)=>(format!("{} / {}",s.settings.profiles[t.profile].name,t.db),"Delete all objects, saved queries and data in this demo database? Its table tabs will close. Query drafts will move to another database.".into()),
+            Self::Connection(i)=>(s.settings.profiles[*i].name.clone(),"Remove this connection, and its saved queries? Databases and files will be kept. Table tabs will close. Query drafts will move to another connection.".into()),
+            Self::Database(t)=>(format!("{} / {}",s.settings.profiles[t.profile].name,t.db),"Permanently drop this database and all of its data on the server? Its table tabs will close. Query drafts will move to another database.".into()),
             Self::Query(_,name)=>(String::new(),format!("Delete “{name}” from saved queries? Open drafts will be kept.")),
             Self::Empty(t,_)=>(format!("{} · 1 table",t.db),"Remove all rows from this table? The table structure will be preserved.".into()),
             Self::Table(t,_)|Self::View(t,_)|Self::Index(t,_)=>{
@@ -131,6 +131,18 @@ impl Workspace {
                         .any(|t| closing(t) && t.designer.as_ref().is_some_and(|d| d.dirty(cx))),
                     "Apply or discard unsaved structure changes first"
                 );
+                let sql = if let Removal::Index(_, index) = object
+                    && self.settings.profiles[target.profile].kind == "MySQL"
+                    && self
+                        .sessions
+                        .get(target)
+                        .is_some_and(|s| matches!(s.db, Some(Database::Remote(_))))
+                {
+                    let (table, name) = index.rsplit_once('.').context("Missing index owner")?;
+                    format!("DROP INDEX {} ON {}", ident(name), ident(table))
+                } else {
+                    sql
+                };
                 self.apply_write_at(target.clone(), &sql, cx)?;
                 if let Some(groups) = self.settings.table_groups.get_mut(&target.key()) {
                     let tables = &self.sessions[target].schema.tables;
@@ -179,6 +191,18 @@ impl Workspace {
                     && tab.designer.as_ref().is_some_and(|d| d.dirty(cx))),
             "Apply or discard unsaved structure changes first"
         );
+        if let Some(name) = db {
+            ensure!(
+                self.settings.profiles[profile].databases.len() > 1,
+                "Keep at least one database"
+            );
+            self.sessions.retain(|t, _| !affected(t));
+            self.database_command(
+                profile,
+                Some(name),
+                &format!("DROP DATABASE {}", ident(name)),
+            )?;
+        }
         let profiles = &mut self.settings.profiles;
         if let Some(name) = db {
             let p = &mut profiles[profile];
@@ -190,11 +214,13 @@ impl Workspace {
             p.options
                 .retain(|key, _| !key.starts_with(&format!("{name}/")));
         } else {
-            ensure!(profiles.len() > 1, "Keep at least one connection");
             profiles.remove(profile);
         }
         let index = if db.is_some() { profile } else { 0 };
-        let fallback = Target::new(index, &profiles[index].databases[0]);
+        let fallback = profiles
+            .get(index)
+            .map(|p| p.target(index, &p.databases[0]))
+            .unwrap_or_else(|| Target::new(0, ""));
         let remap = |mut t: Target| {
             if affected(&t) {
                 return None;
@@ -227,10 +253,6 @@ impl Workspace {
             .into_iter()
             .filter_map(|(k, v)| Some((key(k)?, v)))
             .collect();
-        self.settings.empty = std::mem::take(&mut self.settings.empty)
-            .into_iter()
-            .filter_map(key)
-            .collect();
         self.settings.widths = std::mem::take(&mut self.settings.widths)
             .into_iter()
             .filter_map(|(k, v)| Some((key(k)?, v)))
@@ -260,8 +282,7 @@ impl Workspace {
             format!("{}Tables", fallback.key()),
         ]);
         self.selected_node.clear();
-        self.settings.profiles[index].online = true;
-        self.ensure_db(&fallback)?;
+
         if self.tabs.is_empty() {
             self.query(fallback, String::new(), String::new(), cx);
         }

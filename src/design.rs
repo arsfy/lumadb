@@ -153,6 +153,16 @@ fn value<'a>(e: &'a Entry, k: Prop, cx: &'a App) -> &'a str {
 fn set(e: &Entry, k: Prop, v: &str, cx: &mut App) {
     e.fields[&k].update(cx, |f, cx| f.set(v.into(), cx));
 }
+fn auto_type(dialect: Option<server::Dialect>, ty: &str) -> bool {
+    match dialect {
+        None => ty == "INTEGER",
+        Some(server::Dialect::Postgres) => matches!(ty, "SMALLINT" | "INTEGER" | "BIGINT"),
+        Some(server::Dialect::MySql) => matches!(
+            ty.split_whitespace().next(),
+            Some("TINYINT" | "SMALLINT" | "MEDIUMINT" | "INTEGER" | "INT" | "BIGINT")
+        ),
+    }
+}
 impl Designer {
     fn new(base: Model, cx: &mut Cx) -> Self {
         let name = field(cx, &base.name, "Table name");
@@ -183,6 +193,9 @@ impl Designer {
     }
     pub(super) fn preview_sql(&self, cx: &App) -> Result<String> {
         let draft = self.snapshot(cx);
+        if draft.dialect.is_some() {
+            return server::preview(&draft, &self.base, self.changes_only);
+        }
         if !self.changes_only {
             draft.create_script(&self.base)
         } else if draft == self.base {
@@ -223,11 +236,32 @@ impl Designer {
         for (i, e) in keys.into_iter().enumerate() {
             e.key = i + 1;
             e.required = true;
-            e.auto &= single && value(e, Type, cx) == "INTEGER";
+            e.auto &= auto_type(self.base.dialect, value(e, Type, cx))
+                && (single || self.base.dialect.is_some());
         }
     }
     fn choices(&self, k: Prop, s: &Workspace, cx: &App) -> Vec<String> {
         let items: &[_] = match k {
+            Type if self.base.dialect == Some(server::Dialect::Postgres) => &[
+                "INTEGER",
+                "TEXT",
+                "REAL",
+                "BYTEA",
+                "NUMERIC",
+                "VARCHAR",
+                "CHAR",
+                "DECIMAL",
+                "BOOLEAN",
+                "DATE",
+                "TIMESTAMP",
+                "TIMESTAMPTZ",
+                "BIGINT",
+                "SMALLINT",
+                "DOUBLE PRECISION",
+                "JSON",
+                "JSONB",
+                "UUID",
+            ],
             Type => &[
                 "INTEGER",
                 "TEXT",
@@ -249,6 +283,9 @@ impl Designer {
             ],
             Mode => &["None", "Value", "Expression", "NULL"],
             Collation => &["BINARY", "NOCASE", "RTRIM"],
+            Generated if self.base.dialect == Some(server::Dialect::Postgres) => {
+                &["None", "Stored"]
+            }
             Generated => &["None", "Virtual", "Stored"],
             Order => &["ASC", "DESC"],
             Timing => &["BEFORE", "AFTER"],
@@ -293,20 +330,38 @@ impl Workspace {
         self.session()?
             .db
             .as_ref()?
-            .query_row(
-                "SELECT name FROM pragma_table_info(?1) WHERE pk=?2",
-                rusqlite::params![table, position + 1],
-                |r| r.get(0),
-            )
-            .ok()
+            .model(table)
+            .ok()?
+            .keys()
+            .get(position)
+            .map(|key| key.to_string())
     }
     pub(super) fn new_design(&mut self, w: &mut Window, cx: &mut Cx) {
         self.design_in(self.tab().target.clone(), w, cx)
     }
     pub(super) fn design_in(&mut self, t: Target, w: &mut Window, cx: &mut Cx) {
         self.serial += 1;
-        let mut tab = Tab::new(self.serial, t, "New Table", "", Some(String::new()), cx);
-        let d = Designer::new(Model::blank(), cx);
+        let mut tab = Tab::new(
+            self.serial,
+            t.clone(),
+            "New Table",
+            "",
+            Some(String::new()),
+            cx,
+        );
+        let mut model = Model::blank();
+        model.dialect = match self.settings.profiles[t.profile].kind.as_str() {
+            "MySQL" => Some(server::Dialect::MySql),
+            "PostgreSQL" => Some(server::Dialect::Postgres),
+            _ => None,
+        };
+        if matches!(
+            self.sessions.get(&t).and_then(|s| s.db.as_ref()),
+            Some(Database::Local(_))
+        ) {
+            model.dialect = None;
+        }
+        let d = Designer::new(model, cx);
         d.name.read(cx).focus.clone().focus(w, cx);
         tab.structure = true;
         tab.designer = Some(d);
@@ -323,7 +378,7 @@ impl Workspace {
         let Some(db) = self.session().and_then(|s| s.db.as_ref()) else {
             return;
         };
-        match Model::read(db, &table) {
+        match db.model(&table) {
             Ok(m) => self.tab_mut().designer = Some(Designer::new(m, cx)),
             Err(e) => self.tab_mut().error = e.to_string(),
         }
@@ -360,12 +415,12 @@ impl Workspace {
         let session = self.sessions.get_mut(&target).unwrap();
         let db = session.db.as_mut().context("Database busy")?;
         let start = Instant::now();
-        let sql = m.apply(db, &d.base)?;
-        session.schema = db::catalog(db)?;
+        let sql = db.apply(&m, &d.base)?;
+        session.schema = db.catalog()?;
         let saved = if d.creating() {
             None
         } else {
-            Model::read(db, &m.name).ok()
+            db.model(&m.name).ok()
         };
         session.record_write(sql, start);
         self.invalidate(&target, Some(self.tab().id), cx);
@@ -501,6 +556,10 @@ impl Workspace {
                 if let Some(i) = d.selected {
                     let e = &mut d.rows[COL][i];
                     e.auto = !e.auto;
+                    if e.auto && d.base.dialect.is_some() {
+                        set(e, Mode, "None", cx);
+                        set(e, DefaultValue, "", cx);
+                    }
                 }
             }
             Choose(i, k) => {
@@ -538,6 +597,9 @@ impl Workspace {
                     set(e, Expression, "", cx);
                 }
                 if k == Type {
+                    if d.base.dialect == Some(server::Dialect::MySql) {
+                        set(e, Collation, "BINARY", cx);
+                    }
                     set(e, Length, "", cx);
                     set(e, Decimals, "", cx);
                     d.normalize_keys(cx);
@@ -556,15 +618,7 @@ impl Workspace {
                     } else {
                         self.session()
                             .and_then(|s| s.db.as_ref())
-                            .and_then(|db| {
-                                let mut stmt = db
-                                    .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
-                                    .ok()?;
-                                stmt.query_map([value(e, References, cx)], |r| r.get(0))
-                                    .ok()?
-                                    .collect::<rusqlite::Result<Vec<String>>>()
-                                    .ok()
-                            })
+                            .and_then(|db| db.columns(value(e, References, cx)).ok())
                             .unwrap_or_default()
                     };
                     self.popup(
@@ -1332,7 +1386,7 @@ impl Designer {
             COL => {
                 let generated = v(Generated) != "None";
                 let auto = r.key == 1
-                    && v(Type) == "INTEGER"
+                    && auto_type(self.base.dialect, v(Type))
                     && self.rows[COL].iter().filter(|c| c.key > 0).count() == 1;
                 detail.child(
                     line()
@@ -1352,7 +1406,12 @@ impl Designer {
                             .flex_grow(2.)
                             .when(generated, |s| s.opacity(0.4)),
                         )
-                        .child(label("Collation", choice(Collation)))
+                        .when(self.base.dialect.is_none(), |s| {
+                            s.child(label("Collation", choice(Collation)))
+                        })
+                        .when(self.base.dialect == Some(server::Dialect::MySql), |s| {
+                            s.child(label("Collation", input(Collation)))
+                        })
                         .child(
                             label("Generated type", choice(Generated))
                                 .when(r.key > 0, |s| s.opacity(0.4)),

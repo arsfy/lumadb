@@ -1,0 +1,301 @@
+use super::*;
+use crate::server::Server;
+use anyhow::{Context as _, Result, ensure};
+use rusqlite::{Connection, OpenFlags};
+use std::time::Duration;
+
+pub enum Database {
+    Local(Connection),
+    Remote(Box<Server>),
+}
+impl Database {
+    pub fn connect(p: &Profile, t: &Target, testing: bool) -> Result<Self> {
+        #[cfg(test)]
+        if p.fixture {
+            return Ok(Self::Local(db::open(
+                if t.profile == 0 { 2256 } else { 256 },
+                t.schema == "analytics",
+            )?));
+        }
+        if p.kind != "SQLite" {
+            return Ok(Self::Remote(Box::new(Server::connect(p, t)?)));
+        }
+        let path = p.opt("Database file", "");
+        ensure!(!path.is_empty(), "Choose a SQLite database file");
+        let flags = match p.opt("Access mode", "Read / Write") {
+            "Read Only" => OpenFlags::SQLITE_OPEN_READ_ONLY,
+            "Create if Missing" if !testing => {
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+            }
+            _ => OpenFlags::SQLITE_OPEN_READ_WRITE,
+        };
+        let db = Connection::open_with_flags(path, flags)?;
+        db.busy_timeout(Duration::from_secs(p.timeout()))?;
+        db.execute_batch("PRAGMA foreign_keys=ON;")?;
+        db.query_row("PRAGMA schema_version", [], |_| Ok(()))?;
+        Ok(Self::Local(db))
+    }
+    #[cfg(test)]
+    pub fn local(&self) -> Result<&Connection> {
+        match self {
+            Self::Local(c) => Ok(c),
+            _ => anyhow::bail!("Requires SQLite"),
+        }
+    }
+    pub fn catalog(&self) -> Result<Schema> {
+        match self {
+            Self::Local(c) => db::catalog(c),
+            Self::Remote(c) => c.catalog(),
+        }
+    }
+    pub fn execute(&self, sql: &str, page: Page, cancel: Arc<AtomicBool>) -> Result<Output> {
+        match self {
+            Self::Local(c) => db::execute(c, sql, page, cancel),
+            Self::Remote(c) => c.execute(sql, page, cancel),
+        }
+    }
+    pub fn query(
+        &self,
+        sql: &str,
+        page: Page,
+        cancel: Arc<AtomicBool>,
+        command: bool,
+    ) -> (Result<Output>, bool, bool) {
+        match self {
+            Self::Local(db) => {
+                let changes = db.total_changes();
+                let version = || {
+                    db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+                        .ok()
+                };
+                let before = version();
+                let was = !db.is_autocommit();
+                let result = self.execute(sql, page, cancel);
+                let changed = changes != db.total_changes()
+                    || version() != before
+                    || (was && db.is_autocommit() && !command)
+                    || (was && sql.to_ascii_uppercase().contains("ROLLBACK"));
+                (result, changed, !db.is_autocommit())
+            }
+            Self::Remote(c) => {
+                let result = self.execute(sql, page, cancel);
+                let changed = c.may_write(sql);
+                (result, changed, c.in_transaction())
+            }
+        }
+    }
+    pub fn write(&mut self, sql: &str) -> Result<()> {
+        match self {
+            Self::Local(db) => {
+                let tx = db.savepoint()?;
+                tx.execute_batch(sql)?;
+                tx.commit()?;
+            }
+            Self::Remote(c) => c.batch(sql)?,
+        }
+        Ok(())
+    }
+    pub fn model(&self, name: &str) -> Result<schema::Model> {
+        match self {
+            Self::Local(c) => schema::Model::read(c, name),
+            Self::Remote(c) => c.model(name),
+        }
+    }
+    pub fn apply(&mut self, model: &schema::Model, base: &schema::Model) -> Result<String> {
+        match self {
+            Self::Local(c) => model.apply(c, base),
+            Self::Remote(c) => c.apply(model, base),
+        }
+    }
+    pub fn columns(&self, table: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Local(c) => db::writable_columns(c, table),
+            Self::Remote(_) => Ok(self.model(table)?.rows[schema::COL]
+                .iter()
+                .filter(|c| c.val(schema::Prop::Generated) == "None")
+                .map(|c| c.val(schema::Prop::Name).into())
+                .collect()),
+        }
+    }
+    pub fn all_rows(&self, name: &str) -> Result<Output> {
+        match self {
+            Self::Local(c) => db::all_rows(c, name),
+            Self::Remote(_) => self.execute(
+                &select(name),
+                Page {
+                    size: 100_001,
+                    ..Default::default()
+                },
+                Default::default(),
+            ),
+        }
+    }
+    pub fn dump(&self, names: Option<&[String]>, mode: db::DumpMode) -> Result<String> {
+        match self {
+            Self::Local(c) => db::dump_tables(c, names, mode),
+            Self::Remote(c) => c.dump(names, mode),
+        }
+    }
+}
+impl Profile {
+    pub fn opt<'a>(&'a self, k: &str, default: &'a str) -> &'a str {
+        self.options.get(k).map_or(default, String::as_str)
+    }
+    pub fn timeout(&self) -> u64 {
+        self.opt("Timeout", "30")
+            .parse::<u64>()
+            .unwrap_or(30)
+            .clamp(1, 600)
+    }
+    pub fn target(&self, i: usize, name: &str) -> Target {
+        let mut t = Target::new(i, name);
+        if self.kind == "PostgreSQL" {
+            t.schema = self.opt("Schema", "public").trim().to_owned();
+            if t.schema.is_empty() {
+                t.schema = "public".into();
+            }
+        }
+        t
+    }
+}
+impl Session {
+    pub fn connect(p: &Profile, t: &Target, testing: bool) -> Result<Self> {
+        let db = Database::connect(p, t, testing)?;
+        let schema = db.catalog()?;
+        let details = match &db {
+            Database::Remote(c) => c.details()?,
+            Database::Local(c) => vec![
+                (
+                    "Encoding",
+                    c.query_row("PRAGMA encoding", [], |row| row.get(0))?,
+                ),
+                (
+                    "Page Size",
+                    c.query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))?
+                        .to_string(),
+                ),
+            ],
+        };
+        let (version, databases, schemas) = match &db {
+            Database::Remote(c) => (c.version.clone(), c.databases.clone(), c.schemas.clone()),
+            Database::Local(_) => (
+                rusqlite::version().to_owned(),
+                vec![t.db.clone()],
+                Vec::new(),
+            ),
+        };
+        Ok(Self {
+            db: Some(db),
+            schema,
+            version,
+            details,
+            databases,
+            schemas,
+            ..Default::default()
+        })
+    }
+}
+impl Workspace {
+    pub fn open_session(&mut self, t: Target, after: Action, w: &mut Window, cx: &mut Cx) {
+        if self.busy.is_some() {
+            self.toast("Wait for the current query", cx);
+            return;
+        }
+        let p = self.settings.profiles[t.profile].clone();
+        let index = t.profile;
+        let tab_id = self.tab().id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.busy = Some(cancel.clone());
+        let task = cx.background_executor().spawn(async move {
+            let session = Session::connect(&p, &t, false);
+            (t, session)
+        });
+        cx.spawn_in(w, async move |view, cx| {
+            let (target, session) = task.await;
+            let _ = view.update_in(cx, |s, w, cx| {
+                s.busy = None;
+                cx.notify();
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                match session {
+                    Ok(session) => {
+                        s.attach(target, session);
+                        s.opened.insert(format!("p{index}"));
+                        if s.tab().id == tab_id && s.dialog.is_none() {
+                            s.action(after, w, cx);
+                        }
+                    }
+                    Err(e) => {
+                        if s.dialog.is_none() && !s.settings.profiles[index].online {
+                            s.panel_action(Profile(index), w, cx);
+                            if let Some(d) = s.dialog.as_mut() {
+                                d.error = e.to_string();
+                                d.option = true;
+                            }
+                        } else {
+                            s.toast(e.to_string(), cx)
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    pub fn ensure_db(&mut self, t: &Target) -> Result<()> {
+        if self.sessions.contains_key(t) {
+            return Ok(());
+        }
+        let p = self
+            .settings
+            .profiles
+            .get(t.profile)
+            .context("Add a connection first")?;
+        let session = Session::connect(p, t, false)?;
+        self.attach(t.clone(), session);
+        Ok(())
+    }
+    pub fn attach(&mut self, t: Target, session: Session) {
+        let p = &mut self.settings.profiles[t.profile];
+        p.online = true;
+        if matches!(session.db, Some(Database::Remote(_))) {
+            let default = p.databases[0].clone();
+            p.databases = vec![default.clone()];
+            p.databases
+                .extend(session.databases.iter().filter(|d| **d != default).cloned());
+        }
+        self.sessions.insert(t, session);
+    }
+    pub fn disconnect(&mut self, i: usize, cx: &App) -> Result<()> {
+        ensure!(self.busy.is_none(), "Wait for the current query");
+        ensure!(!self.has_transaction(i, None), "Commit or roll back first");
+        ensure!(
+            !self
+                .tabs
+                .iter()
+                .any(|tab| tab.target.profile == i
+                    && tab.designer.as_ref().is_some_and(|d| d.dirty(cx))),
+            "Apply or discard pending structure changes before disconnecting."
+        );
+        self.sessions.retain(|t, _| t.profile != i);
+        self.settings.profiles[i].online = false;
+        for tab in &mut self.tabs {
+            if tab.target.profile == i {
+                tab.data = Output::default();
+                tab.selected = None;
+                tab.hidden.clear();
+                tab.filter = None;
+                tab.log = false;
+                if tab
+                    .designer
+                    .as_ref()
+                    .is_some_and(|d| !d.dirty(cx) && tab.table.as_deref() != Some(""))
+                {
+                    tab.designer = None;
+                }
+            }
+        }
+        Ok(())
+    }
+}

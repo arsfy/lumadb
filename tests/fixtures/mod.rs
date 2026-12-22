@@ -1,16 +1,16 @@
-//! Sample workspace content, independent of result presentation and editing.
+//! SQLite fixtures for deterministic UI tests only.
 use anyhow::Result;
 use rusqlite::Connection;
 
-pub const RECENT: &str = include_str!("../assets/recent.sql");
+pub const RECENT: &str = include_str!("recent.sql");
 pub const TABLES: [&str; 2] = ["orders", "customers"];
 
 pub fn populate(db: &Connection, count: usize, analytics: bool) -> Result<()> {
     if analytics {
-        db.execute_batch(include_str!("../assets/analytics.sql"))?;
+        db.execute_batch(include_str!("analytics.sql"))?;
     } else {
         let tx = db.unchecked_transaction()?;
-        tx.execute_batch(include_str!("../assets/shop.sql"))?;
+        tx.execute_batch(include_str!("shop.sql"))?;
         tx.execute_batch("UPDATE customers SET email=lower(replace(name,' ','.'))||'@example.com', city=CASE (id-1)%5 WHEN 0 THEN 'London' WHEN 1 THEN 'Tokyo' WHEN 2 THEN 'Berlin' WHEN 3 THEN 'San Francisco' ELSE 'Paris' END;
         INSERT INTO users SELECT id,lower(replace(name,' ','.')),email,CASE WHEN id=1 THEN 'admin' WHEN id<=6 THEN 'editor' ELSE 'member' END FROM customers;
         INSERT INTO reviews SELECT id,1+(id-1)%6,id,5-(id-1)%3,CASE (id-1)%3 WHEN 0 THEN 'Great value' WHEN 1 THEN 'Very useful' ELSE 'As expected' END FROM customers;")?;
@@ -49,4 +49,42 @@ pub fn populate(db: &Connection, count: usize, analytics: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub fn settings() -> crate::Settings {
+    use crate::Profile;
+    let mut profiles = vec![
+        Profile::new(0, "Local MySQL", &["shop_db", "analytics", "staging"]),
+        Profile::new(1, "Production", &["commerce", "reporting"]),
+        Profile::new(2, "Local SQLite", &["demo"]),
+    ];
+    for p in &mut profiles {
+        p.fixture = true;
+    }
+    profiles[0].online = true;
+    crate::Settings {
+        profiles,
+        ..Default::default()
+    }
+}
+pub fn tabs(t: &crate::Target, cx: &mut crate::Cx) -> (Vec<crate::Tab>, String) {
+    let mut tabs = vec![crate::Tab::new(
+        1,
+        t.clone(),
+        "Query 1",
+        RECENT.trim(),
+        None,
+        cx,
+    )];
+    for name in TABLES {
+        tabs.push(crate::Tab::new(
+            tabs.len() + 1,
+            t.clone(),
+            name,
+            "",
+            Some(name.into()),
+            cx,
+        ));
+    }
+    (tabs, format!("{}{}", t.key(), TABLES[0]))
 }

@@ -79,11 +79,6 @@ impl ProviderLogos {
                 // Lift the darker brand colors on the charcoal sidebar.
                 let dark = match kind {
                     "MySQL" => render(&source.replace("#00546b", "#25afd5")),
-                    "MariaDB" => render(
-                        &source
-                            .replace("#002b64", "#2968be")
-                            .replace("#c49a6c", "#efbf88"),
-                    ),
                     "PostgreSQL" => render(&source.replace("#336791", "#4281b3")),
                     "SQLite" => render(
                         &source
@@ -473,7 +468,7 @@ impl Workspace {
                 d.child(pick(
                     icon("layers", 16., p.blue).into_any_element(),
                     "Schema",
-                    if t.analytics { "analytics" } else { "public" },
+                    t.schema_name(profile),
                     PickSchema,
                 ))
             })
@@ -618,9 +613,9 @@ impl Workspace {
                     continue;
                 }
                 for db in &profile.databases {
-                    let mut t = Target::new(idx, db);
+                    let mut t = profile.target(idx, db);
                     if self.tab().target.profile == idx && self.tab().target.db == *db {
-                        t.analytics = self.tab().target.analytics
+                        t.schema = self.tab().target.schema.clone()
                     }
                     let k = t.key();
                     let opened = self.opened.contains(&k) || search;
@@ -637,10 +632,12 @@ impl Workspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, _, w, cx| {
-                                if let Err(e) = s.ensure_db(&target) {
-                                    s.toast(e.to_string(), cx)
+                                let action = Toggle(target.key());
+                                if s.sessions.contains_key(&target) {
+                                    s.action(action, w, cx)
+                                } else {
+                                    s.open_session(target.clone(), action, w, cx)
                                 }
-                                s.action(Toggle(target.key()), w, cx)
                             }),
                         );
                     list = list.child(context(folder, Node::Database(t.clone()), cx));
@@ -875,8 +872,8 @@ impl Workspace {
                     .child(dot(if profile.online { p.green } else { p.dim }, 8.))
                     .child(if !profile.online {
                         "Disconnected".to_string()
-                    } else if profile.kind == "MySQL" {
-                        "MySQL 8.0.36".into()
+                    } else if let Some(s) = self.session() {
+                        format!("{} {}", profile.kind, s.version)
                     } else {
                         profile.kind.clone()
                     })

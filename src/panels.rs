@@ -64,26 +64,17 @@ fn profile_dialog(existing: Option<usize>, p: Profile, cx: &mut App) -> Dialog {
         d.field("Host", &p.host, cx);
         d.field("Port", &p.port, cx);
         d.field("Username", &p.user, cx);
-        d.field("Password", "", cx);
+        d.field("Password", &p.password, cx);
         d.fields[6].1.update(cx, |f, _| {
-            f.hint = "Use a demo password".into();
+            f.hint = "Session only".into();
             f.masked = true;
         });
         for (label, default) in [
             match p.kind.as_str() {
                 "PostgreSQL" => ("Schema", "public"),
-                "Redis" => ("Client name", ""),
-                "MongoDB" => ("Authentication database", "admin"),
                 _ => ("Character Set", "utf8mb4"),
             },
-            (
-                "SSL mode",
-                if matches!(p.kind.as_str(), "Redis" | "MongoDB") {
-                    "Disabled"
-                } else {
-                    "Preferred"
-                },
-            ),
+            ("SSL mode", "Preferred"),
             ("Timeout", "30"),
         ] {
             d.field(
@@ -93,8 +84,7 @@ fn profile_dialog(existing: Option<usize>, p: Profile, cx: &mut App) -> Dialog {
             );
         }
     }
-    d.info =
-        "This demo uses sample data. It never contacts a server or saves your password.".into();
+    d.info = "Passwords are held in memory only.".into();
     d.option = p.online;
     d
 }
@@ -120,15 +110,8 @@ fn check_profile(kind: &str, vals: &[String]) -> Result<()> {
                 && vals[4].parse::<u16>().is_ok_and(|n| n > 0),
             "Port must be between 1 and 65535"
         );
-        if !matches!(kind, "Redis" | "MongoDB") {
-            ensure!(!vals[5].trim().is_empty(), "Enter a username");
-        }
-        if kind == "Redis" {
-            ensure!(
-                !vals[1].is_empty() && vals[1].bytes().all(|b| b.is_ascii_digit()),
-                "Use a non-negative database index"
-            );
-        }
+        ensure!(!vals[1].trim().is_empty(), "Enter the database name");
+        ensure!(!vals[5].trim().is_empty(), "Enter a username");
     }
     ensure!(
         vals[if file { 5 } else { 9 }]
@@ -159,6 +142,14 @@ impl Workspace {
                 return;
             }
             Submit => {
+                if self
+                    .dialog
+                    .as_ref()
+                    .is_some_and(|d| matches!(d.kind, Form::Profile(..)))
+                {
+                    self.connect_dialog(false, cx);
+                    return;
+                }
                 if let Some(mut d) = self.dialog.take() {
                     if let Err(e) = self.submit(&d, w, cx) {
                         d.error = e.to_string();
@@ -170,18 +161,7 @@ impl Workspace {
                 return;
             }
             Check => {
-                if let Some(d) = self.dialog.as_mut() {
-                    let Form::Profile(_, kind) = &d.kind else {
-                        return;
-                    };
-                    match check_profile(kind, &d.values(cx)) {
-                        Ok(()) => {
-                            d.error.clear();
-                            d.info = "Settings valid  ·  Demo only, no network request".into()
-                        }
-                        Err(e) => d.error = e.to_string(),
-                    }
-                }
+                self.connect_dialog(true, cx);
                 return;
             }
             OptionToggle => {
@@ -196,15 +176,8 @@ impl Workspace {
             Preferences => Dialog::new(Form::Prefs, "Preferences", "Done"),
             NewConnection => Dialog::new(Form::Providers, "New Connection", ""),
             Provider(i) => {
-                let mut p = Profile::new(
-                    i,
-                    PROVIDERS[i].0,
-                    &[if PROVIDERS[i].0 == "Redis" {
-                        "0"
-                    } else {
-                        "demo"
-                    }],
-                );
+                let mut p =
+                    Profile::new(i, PROVIDERS[i].0, &[if i == 1 { "postgres" } else { "" }]);
                 p.online = true;
                 if let Some(d) = self
                     .dialog
@@ -219,6 +192,7 @@ impl Workspace {
                 let mut p = self.settings.profiles[i].clone();
                 let duplicate = matches!(a, Duplicate(_));
                 if duplicate {
+                    p.password.clear();
                     p.name.push_str(" copy");
                     p.online = false;
                 }
@@ -232,16 +206,12 @@ impl Workspace {
             }
             Database(i) => {
                 let p = &self.settings.profiles[i];
+                if p.kind == "SQLite" {
+                    self.panel_action(Provider(2), w, cx);
+                    return;
+                }
                 let mut d = Dialog::new(Form::Database(i), "New Database", "Create Database");
-                d.field(
-                    if p.kind == "Redis" {
-                        "Database index"
-                    } else {
-                        "Database Name"
-                    },
-                    "",
-                    cx,
-                );
+                d.field("Database Name", "", cx);
                 d.fields[0]
                     .1
                     .update(cx, |f, _| f.hint = "Enter database name".into());
@@ -361,142 +331,47 @@ impl Workspace {
                 let sql = self.duplicate_sql(t, old, name, d.option)?;
                 let session = self.sessions.get_mut(t).context("Connect first")?;
                 let db = session.db.as_mut().context("Database busy")?;
-                let tx = db.savepoint()?;
-                tx.execute_batch(&sql)?;
-                tx.commit()?;
-                session.schema = db::catalog(db)?;
+                db.write(&sql)?;
+                session.schema = db.catalog()?;
                 self.action(Table(t.clone(), name.into(), false), w, cx)
             }
             Form::Info(_) | Form::Prefs => {}
-            Form::Profile(index, kind) => {
-                check_profile(kind, &vals)?;
-                let i = index.unwrap_or(self.settings.profiles.len());
-                ensure!(
-                    !self
-                        .settings
-                        .profiles
-                        .iter()
-                        .enumerate()
-                        .any(|(k, p)| k != i && p.name.eq_ignore_ascii_case(name)),
-                    "Name already in use"
-                );
-                let db = if !vals[1].trim().is_empty() {
-                    vals[1].trim().to_string()
-                } else if kind == "SQLite" {
-                    vals[3]
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or("main")
-                        .to_owned()
-                } else {
-                    "main".into()
-                };
-                let group = vals[2].trim().to_string();
-                if d.fields[2].0 == "New group name" {
-                    ensure!(!group.is_empty(), "Enter a group name");
-                    ensure!(
-                        !self
-                            .settings
-                            .groups
-                            .iter()
-                            .any(|g| g.eq_ignore_ascii_case(&group)),
-                        "Group already exists"
-                    );
-                }
-                let mut databases = vec![db.clone()];
-                if let Some(n) = index {
-                    for old in &self.settings.profiles[*n].databases {
-                        if old != &db {
-                            databases.push(old.clone())
-                        }
-                    }
-                }
-                if !group.is_empty() {
-                    self.opened.insert(format!("group:{group}"));
-                    if !self.settings.groups.contains(&group) {
-                        self.settings.groups.push(group.clone())
-                    }
-                }
-                let p = Profile {
-                    name: name.into(),
-                    kind: kind.clone(),
-                    databases,
-                    group,
-                    online: d.option,
-                    options: {
-                        let mut opts = index
-                            .map(|i| self.settings.profiles[i].options.clone())
-                            .unwrap_or_default();
-                        for (k, f) in d.fields.iter().skip(if kind == "SQLite" { 3 } else { 7 }) {
-                            opts.insert(k.clone(), f.read(cx).value.clone());
-                        }
-                        opts
-                    },
-                    host: if kind == "SQLite" {
-                        String::new()
-                    } else {
-                        vals[3].trim().into()
-                    },
-                    port: if kind == "SQLite" {
-                        String::new()
-                    } else {
-                        vals[4].clone()
-                    },
-                    user: if kind == "SQLite" {
-                        String::new()
-                    } else {
-                        vals[5].trim().into()
-                    },
-                };
-                let t = Target::new(i, &db);
-                if index.is_none() || !self.settings.profiles[i].databases.contains(&db) {
-                    self.settings.empty.insert(t.key());
-                }
-                if index.is_some() {
-                    self.settings.profiles[i] = p
-                } else {
-                    self.settings.profiles.push(p)
-                }
-                if d.option {
-                    self.ensure_db(&t)?;
-                    self.opened
-                        .extend([format!("p{i}"), t.key(), format!("{}Tables", t.key())]);
-                    if index.is_none() {
-                        self.query(t, String::new(), String::new(), cx)
-                    }
-                }
-                self.persist(cx)
-            }
+            Form::Profile(..) => bail!("Use the connection form"),
             Form::Database(i) => {
-                let p = &mut self.settings.profiles[*i];
-                if p.kind == "Redis" {
-                    ensure!(
-                        name.bytes().all(|b| b.is_ascii_digit()),
-                        "Use a numeric database index"
-                    );
-                }
-                if let Some(i) = d
-                    .fields
-                    .iter()
-                    .position(|(label, _)| label == "Connection Limit")
-                {
-                    ensure!(
-                        d.val(i, cx).trim().parse::<i32>().is_ok_and(|v| v >= -1),
-                        "Use -1 for unlimited connections or enter a nonnegative integer"
-                    );
-                }
+                let p = &self.settings.profiles[*i];
                 ensure!(
                     !p.databases.iter().any(|n| n == name),
                     "Database already exists"
                 );
+                let t = p.target(*i, name);
+                let mut sql = format!("CREATE DATABASE {}", ident(name));
                 for (k, f) in d.fields.iter().skip(1) {
-                    p.options
-                        .insert(format!("{name}/{k}"), f.read(cx).value.clone());
+                    let value = f.read(cx).value.trim();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    sql += &match k.as_str() {
+                        "Owner" => format!(" OWNER {}", ident(value)),
+                        "Encoding" => format!(" ENCODING {}", literal(value)),
+                        "Collation Order" => format!(" LC_COLLATE {}", literal(value)),
+                        "Character Classification" => format!(" LC_CTYPE {}", literal(value)),
+                        "Template" => format!(" TEMPLATE {}", ident(value)),
+                        "Tablespace" => format!(" TABLESPACE {}", ident(value)),
+                        "Character Set" => format!(" CHARACTER SET {}", ident(value)),
+                        "Collation" => format!(" COLLATE {}", ident(value)),
+                        "Connection Limit" => {
+                            let limit = value.parse::<i32>()?;
+                            ensure!(
+                                limit >= -1,
+                                "Use -1 for unlimited connections or enter a nonnegative integer"
+                            );
+                            format!(" CONNECTION LIMIT {limit}")
+                        }
+                        _ => String::new(),
+                    }
                 }
-                p.databases.push(name.into());
-                let t = Target::new(*i, name);
-                self.settings.empty.insert(t.key());
+                self.database_command(*i, None, &sql)?;
+                self.settings.profiles[*i].databases.push(name.into());
                 self.action(Use(t), w, cx);
                 self.persist(cx);
             }
@@ -537,11 +412,24 @@ impl Workspace {
                     .session()
                     .and_then(|s| s.db.as_ref())
                     .context("Database busy")?;
-                row_edit::check_row(db, &self.tab().data, *row)?;
-                self.apply_write(sql, cx)?;
+                match db {
+                    Database::Local(c) => {
+                        row_edit::check_row(c, &self.tab().data, *row)?;
+                        self.apply_write(sql, cx)?;
+                    }
+                    Database::Remote(c) => {
+                        let start = Instant::now();
+                        c.remove(&self.tab().data, *row)?;
+                        self.sessions
+                            .get_mut(&target)
+                            .unwrap()
+                            .record_write(sql.clone(), start);
+                        self.invalidate(&target, None, cx);
+                    }
+                }
                 let missing = self.tab().table.as_ref().is_some_and(|name| {
                     self.session()
-                        .is_some_and(|session| !session.schema.ddl.contains_key(name))
+                        .is_some_and(|session| !session.schema.tables.contains(name))
                 });
                 if missing {
                     self.action(Close(self.active), w, cx);
@@ -569,7 +457,7 @@ impl Workspace {
     ) -> Result<()> {
         ensure!(self.busy.is_none(), "Wait for the query to finish");
         let session = self.sessions.get_mut(t).context("Connect first")?;
-        let db = session.db.as_ref().context("Database busy")?;
+        let db = session.db.as_mut().context("Database busy")?;
         ensure!(
             !self.tabs.iter().any(|tab| &tab.target == t
                 && tab.table.as_deref() == Some(old)
@@ -577,8 +465,8 @@ impl Workspace {
             "Apply or discard the table design before renaming it"
         );
         let start = Instant::now();
-        db.execute(sql, [])?;
-        session.schema = db::catalog(db)?;
+        db.write(sql)?;
+        session.schema = db.catalog()?;
         session.record_write(sql.into(), start);
         self.invalidate(t, None, cx);
         for tab in &mut self.tabs {
@@ -607,10 +495,8 @@ impl Workspace {
         let session = self.sessions.get_mut(&target).unwrap();
         let db = session.db.as_mut().unwrap();
         let start = Instant::now();
-        let tx = db.savepoint()?;
-        tx.execute_batch(sql)?;
-        tx.commit()?;
-        session.schema = db::catalog(db)?;
+        db.write(sql)?;
+        session.schema = db.catalog()?;
         session.record_write(sql.into(), start);
         self.invalidate(&target, None, cx);
         cx.notify();
@@ -910,6 +796,209 @@ impl Workspace {
                 Ok(Some(path)) => s.toast(format!("Exported {}", path.display()), cx),
                 Err(e) => s.toast(e.to_string(), cx),
                 _ => {}
+            });
+        })
+        .detach();
+    }
+}
+
+impl Workspace {
+    pub(super) fn database_command(
+        &mut self,
+        i: usize,
+        excluding: Option<&str>,
+        sql: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.busy.is_none() && !self.has_transaction(i, None),
+            "Finish the current query or transaction first"
+        );
+        let p = &self.settings.profiles[i];
+        #[cfg(test)]
+        if p.fixture {
+            return Ok(());
+        }
+        let name = p
+            .databases
+            .iter()
+            .find(|n| Some(n.as_str()) != excluding)
+            .context("No maintenance database available")?;
+        let t = p.target(i, name);
+        self.ensure_db(&t)?;
+        let session = self.sessions.get_mut(&t).context("Connect first")?;
+        let Some(Database::Remote(c)) = &session.db else {
+            bail!("Server connection required")
+        };
+        let now = Instant::now();
+        c.database_command(sql)?;
+        session.record_write(sql.into(), now);
+        Ok(())
+    }
+    fn read_profile(
+        &self,
+        d: &Dialog,
+        cx: &App,
+        testing: bool,
+    ) -> Result<(Option<usize>, Profile)> {
+        let Form::Profile(index, kind) = &d.kind else {
+            bail!("No profile")
+        };
+        let vals = d.values(cx);
+        check_profile(kind, &vals)?;
+        let name = vals[0].trim();
+        ensure!(
+            testing
+                || !self
+                    .settings
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| Some(i) != *index && p.name.eq_ignore_ascii_case(name)),
+            "Name already in use"
+        );
+        let file = kind == "SQLite";
+        let db = if vals[1].trim().is_empty() {
+            vals[3].rsplit(['/', '\\']).next().unwrap_or("main")
+        } else {
+            vals[1].trim()
+        };
+        let provider = PROVIDERS
+            .iter()
+            .position(|p| p.0 == kind)
+            .context("Unknown database")?;
+        let mut p = Profile::new(provider, name, &[db]);
+        p.group = vals[2].trim().into();
+        if d.fields[2].0 == "New group name" {
+            ensure!(
+                !p.group.is_empty()
+                    && !self
+                        .settings
+                        .groups
+                        .iter()
+                        .any(|g| g.eq_ignore_ascii_case(&p.group)),
+                "Enter a new group name"
+            );
+        }
+        p.online = d.option;
+        if !file {
+            p.host = vals[3].trim().into();
+            p.port = vals[4].clone();
+            p.user = vals[5].trim().into();
+            p.password = vals[6].clone();
+        }
+        for (k, f) in d.fields.iter().skip(if file { 3 } else { 7 }) {
+            p.options.insert(k.clone(), f.read(cx).value.clone());
+        }
+        Ok((*index, p))
+    }
+    fn connect_dialog(&mut self, testing: bool, cx: &mut Cx) {
+        let Some(d) = self.dialog.as_ref() else {
+            return;
+        };
+        if d.info == "Connecting…" {
+            return;
+        }
+        let prepared = self.read_profile(d, cx, testing);
+        let (existing, p) = match prepared {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.dialog.as_mut().unwrap().error = e.to_string();
+                return;
+            }
+        };
+        let i = existing.unwrap_or(self.settings.profiles.len());
+        let target = p.target(i, &p.databases[0]);
+        let token = d.fields[0].1.clone();
+        let vals = d.values(cx);
+        let enabled = d.option;
+        let d = self.dialog.as_mut().unwrap();
+        d.info = "Connecting…".into();
+        d.error.clear();
+        let task = cx.background_executor().spawn(async move {
+            let result = if testing || enabled {
+                Session::connect(&p, &target, testing).map(Some)
+            } else {
+                Ok(None)
+            };
+            (p, target, result)
+        });
+        cx.spawn(async move |view, cx| {
+            let (p, t, result) = task.await;
+            let _ = view.update(cx, |s, cx| {
+                cx.notify();
+                let Some(d) = s
+                    .dialog
+                    .as_mut()
+                    .filter(|d| d.fields.first().is_some_and(|f| f.1 == token))
+                else {
+                    return;
+                };
+                d.info = "Passwords are held in memory only.".into();
+                if vals != d.values(cx) || enabled != d.option {
+                    return;
+                }
+                let session = match result {
+                    Err(e) => {
+                        d.error = e.to_string();
+                        return;
+                    }
+                    Ok(v) => v,
+                };
+                if testing {
+                    if let Some(session) = session {
+                        d.info = format!("Connected · {} {}", p.kind, session.version);
+                    }
+                    return;
+                }
+                if existing.is_some() {
+                    let old = &s.settings.profiles[i];
+                    let retarget = old.host != p.host
+                        || old.port != p.port
+                        || old.databases.first() != p.databases.first()
+                        || old.opt("Schema", "public") != p.opt("Schema", "public")
+                        || old.opt("Database file", "") != p.opt("Database file", "");
+                    if let Err(e) = s.disconnect(i, cx) {
+                        s.dialog.as_mut().unwrap().error = e.to_string();
+                        return;
+                    }
+                    for tab in &mut s.tabs {
+                        if tab.target.profile == i && retarget {
+                            tab.table = None;
+                            tab.structure = false;
+                            tab.designer = None;
+                            tab.history = false;
+                            tab.title = "Query".into();
+                            tab.target = t.clone();
+                            tab.saved_name = None;
+                        }
+                    }
+                }
+                if !p.group.is_empty() && !s.settings.groups.contains(&p.group) {
+                    s.settings.groups.push(p.group.clone());
+                }
+                let first = s.settings.profiles.is_empty();
+                if existing.is_some() {
+                    s.settings.profiles[i] = p
+                } else {
+                    s.settings.profiles.push(p)
+                }
+                if first {
+                    for tab in &mut s.tabs {
+                        tab.target = t.clone();
+                    }
+                }
+                s.dialog = None;
+                if let Some(session) = session {
+                    s.attach(t.clone(), session);
+                    s.opened
+                        .extend([format!("p{i}"), t.key(), format!("{}Tables", t.key())]);
+                    if !first && existing.is_none() {
+                        s.query(t, String::new(), String::new(), cx)
+                    } else {
+                        s.activate(s.active, cx)
+                    }
+                }
+                s.persist(cx);
             });
         })
         .detach();

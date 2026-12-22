@@ -30,14 +30,14 @@ pub fn database_options(p: &Profile) -> Vec<(&'static str, &str)> {
     match p.kind.as_str() {
         "PostgreSQL" => vec![
             ("Owner", &p.user),
-            ("Collation Order", "C.UTF-8"),
-            ("Character Classification", "C.UTF-8"),
+            ("Collation Order", ""),
+            ("Character Classification", ""),
             ("Template", "template1"),
-            ("Tablespace", "pg_default"),
-            ("Encoding", "UTF8"),
+            ("Tablespace", ""),
+            ("Encoding", ""),
             ("Connection Limit", "-1"),
         ],
-        "MySQL" | "MariaDB" => {
+        "MySQL" => {
             let charset = p
                 .options
                 .get("Character Set")
@@ -47,8 +47,6 @@ pub fn database_options(p: &Profile) -> Vec<(&'static str, &str)> {
                 ("Collation", collations(charset)[0]),
             ]
         }
-        "SQLite" => vec![("Encoding", "UTF-8"), ("Page Size", "4096")],
-        "MongoDB" => vec![("Default Locale", "simple"), ("Read Preference", "Primary")],
         _ => vec![],
     }
 }
@@ -156,7 +154,7 @@ impl Dialog {
                 }
                 order.extend([3, 4, 5, 6]);
                 order.push(1);
-                if matches!(kind.as_str(), "PostgreSQL" | "Redis" | "MongoDB") {
+                if kind == "PostgreSQL" {
                     order.push(7);
                 }
                 if self.advanced && kind != "SQLite" {
@@ -172,7 +170,13 @@ impl Dialog {
                 .filter(|(_, f)| {
                     matches!(
                         f.0.as_str(),
-                        "Database Name" | "Connection Limit" | "Database index" | "Collection"
+                        "Database Name"
+                            | "Connection Limit"
+                            | "Owner"
+                            | "Tablespace"
+                            | "Collation Order"
+                            | "Character Classification"
+                            | "Encoding"
                     )
                 })
                 .map(|(i, _)| i)
@@ -343,11 +347,7 @@ impl Workspace {
                     let Ok(Ok(Some(paths))) = picker.await else {
                         return;
                     };
-                    if let Some(name) = paths
-                        .first()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                    {
+                    if let Some(name) = paths.first().and_then(|p| p.to_str()) {
                         let _ = view.update(cx, |s, cx| {
                             if let Some(d) = &s.dialog
                                 && d.fields.get(3).is_some_and(|(_, f)| *f == token)
@@ -381,6 +381,9 @@ impl Workspace {
         rows: bool,
     ) -> Result<String> {
         let session = self.sessions.get(t).context("Connect first")?;
+        if let Some(Database::Remote(c)) = &session.db {
+            return c.duplicate(old, name, rows);
+        }
         let ddl = session.schema.ddl.get(old).context("Table missing")?;
         let start = ddl.find('(').context("No column definitions")?;
         ensure!(
@@ -390,10 +393,7 @@ impl Workspace {
         let mut sql = format!("CREATE TABLE {} {};", ident(name), &ddl[start..]);
         if rows {
             let db = session.db.as_ref().context("Database busy")?;
-            let fields = db
-                .prepare("SELECT name FROM pragma_table_info(?1)")?
-                .query_map([old], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let fields = db.columns(old)?;
             let names = fields
                 .iter()
                 .map(|s| ident(s))
@@ -890,13 +890,11 @@ impl Workspace {
                             .child(d.input(4, p, cx)),
                     )
                     .child(pair().child(d.input(5, p, cx)).child(d.input(6, p, cx)))
-                    .child(pair().child(d.input(1, p, cx)).child(
-                        if matches!(kind.as_str(), "MySQL" | "MariaDB") {
-                            d.combo(7, &["utf8mb4", "utf8", "latin1", "ascii", "binary"], p, cx)
-                        } else {
-                            d.input(7, p, cx)
-                        },
-                    ))
+                    .child(pair().child(d.input(1, p, cx)).child(if kind == "MySQL" {
+                        d.combo(7, &["utf8mb4", "utf8", "latin1", "ascii", "binary"], p, cx)
+                    } else {
+                        d.input(7, p, cx)
+                    }))
                     .child(hit(
                         row()
                             .gap(px(8.))
@@ -926,17 +924,13 @@ impl Workspace {
                         pair()
                             .child(d.combo(
                                 8,
-                                if matches!(kind.as_str(), "Redis" | "MongoDB") {
-                                    &["Disabled", "Required", "Verify Full"]
-                                } else {
-                                    &[
-                                        "Disabled",
-                                        "Preferred",
-                                        "Required",
-                                        "Verify CA",
-                                        "Verify Full",
-                                    ]
-                                },
+                                &[
+                                    "Disabled",
+                                    "Preferred",
+                                    "Required",
+                                    "Verify CA",
+                                    "Verify Full",
+                                ],
                                 p,
                                 cx,
                             ))
@@ -952,7 +946,7 @@ impl Workspace {
             );
             footer = footer
                 .child(
-                    btn(p, "plug", "Check Settings", Check, cx)
+                    btn(p, "plug", "Test Connection", Check, cx)
                         .border_1()
                         .border_color(p.line)
                         .bg(p.input)
@@ -1034,7 +1028,7 @@ impl Workspace {
                 .child(cards);
             footer = footer
                 .child(icon("info", 14., p.dim))
-                .child(muted(p, "Demo mode uses local sample data."))
+                .child(muted(p, "Choose a database driver."))
                 .child(gap())
                 .child(secondary(p, "Cancel", Cancel, cx));
         }
@@ -1073,17 +1067,18 @@ impl Workspace {
                         .text_color(p.blue)
                         .bg(p.selected)
                         .text_size(px(11.))
-                        .child("Demo"),
+                        .child(if profile.online {
+                            "Connected"
+                        } else {
+                            "Disconnected"
+                        }),
                 ),
         );
         let info = matches!(d.kind, Form::Info(_));
         let footer = footer(p)
             .when_else(
                 info,
-                |r| {
-                    r.child(muted(p, "Session settings · No remote server"))
-                        .child(gap())
-                },
+                |r| r.child(muted(p, "Connection settings")).child(gap()),
                 |r| r.child(gap()).child(secondary(p, "Cancel", Cancel, cx)),
             )
             .child(primary(&d.button, Submit, cx).min_w(px(66.)));
@@ -1124,12 +1119,25 @@ impl Workspace {
                     .map_or_else(|| fallback.to_owned(), Clone::clone)
             };
             let db = d.val(0, cx);
+            let active = self
+                .sessions
+                .iter()
+                .find(|(t, _)| t.profile == i && t.db == db && *t == &self.tab().target)
+                .or_else(|| {
+                    self.sessions
+                        .iter()
+                        .find(|(t, _)| t.profile == i && t.db == db)
+                });
+            let engine = active.map_or_else(
+                || profile.kind.clone(),
+                |(_, s)| format!("{} {}", profile.kind, s.version),
+            );
             let connection = if profile.kind == "SQLite" {
                 vec![
                     ("File", opt("Database file", db)),
                     ("Access mode", opt("Access mode", "Read / Write")),
                     ("Timeout", format!("{} s", opt("Timeout", "30"))),
-                    ("Engine", "SQLite · Local".into()),
+                    ("Engine", engine),
                 ]
             } else {
                 vec![
@@ -1138,28 +1146,13 @@ impl Workspace {
                     ("User", profile.user.clone()),
                     ("SSL mode", opt("SSL mode", "Preferred")),
                     ("Timeout", format!("{} s", opt("Timeout", "30"))),
-                    ("Engine", "SQLite · Local".into()),
+                    ("Engine", engine),
                 ]
             };
-            let mut options = database_options(profile)
-                .into_iter()
-                .map(|(k, v)| (k, opt(&format!("{db}/{k}"), v)))
-                .collect::<Vec<_>>();
-            if profile.kind == "MongoDB" {
-                options.insert(
-                    0,
-                    (
-                        "Authentication database",
-                        opt("Authentication database", "admin"),
-                    ),
-                );
-            }
-            if profile.kind == "Redis" {
-                options.insert(0, ("Client name", opt("Client name", "")));
-            }
-            if profile.kind == "PostgreSQL" {
-                options.insert(0, ("Schema", opt("Schema", "public")));
-            }
+            let options = active.map_or_else(
+                || vec![("Status", "Not connected".into())],
+                |(_, s)| s.details.clone(),
+            );
             body = body
                 .child(pairs(connection))
                 .child(
@@ -1179,22 +1172,7 @@ impl Workspace {
             templates.extend(profile.databases.iter().map(String::as_str));
             let field = |i: usize| {
                 let choices: &[&str] = match d.fields[i].0.as_str() {
-                    "Owner" => &[&profile.user, "postgres", "app_admin", "reporting"],
-                    "Collation Order" | "Character Classification" => &[
-                        "C.UTF-8",
-                        "C",
-                        "en_US.UTF-8",
-                        "de_DE.UTF-8",
-                        "zh_CN.UTF-8",
-                        "ja_JP.UTF-8",
-                    ],
                     "Template" => &templates,
-                    "Tablespace" => &["pg_default", "app_data", "archive"],
-                    "Encoding" if profile.kind == "SQLite" => &["UTF-8", "UTF-16le", "UTF-16be"],
-                    "Encoding" => &["UTF8", "LATIN1", "SQL_ASCII"],
-                    "Page Size" => &["1024", "2048", "4096", "8192", "16384", "32768", "65536"],
-                    "Default Locale" => &["simple", "en", "zh", "fr", "ja"],
-                    "Read Preference" => &["Primary", "Secondary", "Nearest"],
                     "Character Set" => &["utf8mb4", "utf8", "latin1", "ascii", "binary"],
                     "Collation" => collations(d.val(1, cx)),
                     _ => &[],
@@ -1214,7 +1192,15 @@ impl Workspace {
                 body = body.child(row().gap(px(14.)).child(field(i)).child(field(i + 1)));
                 i += 2;
             }
-            body=body.child(row().gap(px(8.)).child(icon("info",14.,p.dim)).child(muted(p,"Creates an empty local database. Server options are stored with this profile.")));
+            body = body.child(
+                row()
+                    .gap(px(8.))
+                    .child(icon("info", 14., p.dim))
+                    .child(muted(
+                        p,
+                        "Creates a database on this server with the selected options.",
+                    )),
+            );
         }
         col()
             .w(px(596.))
