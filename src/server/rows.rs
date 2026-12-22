@@ -146,11 +146,7 @@ impl Server {
         }
         let result = self.run(&executed, &cancel);
         self.track_transaction(base, result.is_ok());
-        let dialect = if self.dialect == Postgres {
-            sql::Dialect::Pg
-        } else {
-            sql::Dialect::My
-        };
+        let dialect = self.editor_dialect();
         let mut data = match result {
             Ok(data) => data,
             Err(error) => {
@@ -172,10 +168,11 @@ impl Server {
             let mut results = self.completed_results(parts, sql, &spans, &page, true);
             let mut last = results.pop().unwrap();
             last.previous = results;
-            last.elapsed = start.elapsed().as_secs_f64() * 1000.;
             return Ok(last);
         }
-        if data.cols.is_empty() && matches!(head.as_str(), "SELECT" | "WITH") && !base.contains(';')
+        if data.cols.is_empty()
+            && matches!(head.as_str(), "SELECT" | "WITH")
+            && sql::statements(base, dialect).len() == 1
         {
             data.cols = described.unwrap_or_else(|| self.describe(base).unwrap_or_default());
         }
@@ -208,20 +205,7 @@ impl Server {
             }
         }
         if self.dialect == Postgres && out.model.is_none() {
-            let mut types = HashMap::new();
-            for col in out.cols.iter_mut().filter(|c| c.pg_oid >= 16384) {
-                let oid = col.pg_oid;
-                if let std::collections::hash_map::Entry::Vacant(e) = types.entry(oid) {
-                    let data = self.raw(&format!("SELECT format_type({oid},NULL), json_agg(enumlabel ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid={oid}"))?;
-                    let labels: Vec<String> = data.rows[0][1]
-                        .as_deref()
-                        .map(serde_json::from_str)
-                        .transpose()?
-                        .unwrap_or_default();
-                    e.insert((data.first()?.to_owned(), labels));
-                }
-                (col.ty, col.enum_values) = types[&oid].clone();
-            }
+            self.pg_types(&mut out.cols, &mut HashMap::new())?;
         }
         out.info = if out.cols.is_empty() {
             format!("{} rows affected", data.affected)
@@ -231,6 +215,26 @@ impl Server {
         out.elapsed = start.elapsed().as_secs_f64() * 1000.;
         Ok(out)
     }
+    fn pg_types(
+        &self,
+        cols: &mut [Column],
+        types: &mut HashMap<u32, (String, Vec<String>)>,
+    ) -> Result<()> {
+        for col in cols.iter_mut().filter(|c| c.pg_oid >= 16384) {
+            let oid = col.pg_oid;
+            if let std::collections::hash_map::Entry::Vacant(e) = types.entry(oid) {
+                let data = self.raw(&format!("SELECT format_type({oid},NULL), json_agg(enumlabel ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid={oid}"))?;
+                let labels: Vec<String> = data.rows[0][1]
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default();
+                e.insert((data.first()?.to_owned(), labels));
+            }
+            (col.ty, col.enum_values) = types[&oid].clone();
+        }
+        Ok(())
+    }
     fn completed_results(
         &self,
         sets: Vec<Data>,
@@ -239,6 +243,7 @@ impl Server {
         page: &Page,
         describe: bool,
     ) -> Vec<Output> {
+        let mut types = HashMap::new();
         sets.into_iter()
             .enumerate()
             .map(|(i, mut data)| {
@@ -248,8 +253,19 @@ impl Server {
                     .next()
                     .unwrap_or_default();
                 // Simple protocol reports no row metadata when a SELECT is empty.
-                if describe && data.cols.is_empty() && head.eq_ignore_ascii_case("select") {
+                if describe
+                    && data.cols.is_empty()
+                    && matches!(
+                        head.to_ascii_uppercase().as_str(),
+                        "SELECT" | "WITH" | "VALUES"
+                    )
+                {
                     data.cols = self.describe(executed).unwrap_or_default();
+                }
+                if describe && self.dialect == Postgres {
+                    // Later DDL may have removed a type. Keep the rows even if
+                    // the server can no longer describe it after the script.
+                    let _ = self.pg_types(&mut data.cols, &mut types);
                 }
                 let total = data.rows.len();
                 let info = if data.cols.is_empty() {
@@ -261,6 +277,7 @@ impl Server {
                     cols: data.cols,
                     rows: data.rows,
                     executed: executed.into(),
+                    elapsed: data.elapsed,
                     info,
                     total,
                     ..Default::default()

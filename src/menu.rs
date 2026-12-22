@@ -145,6 +145,7 @@ fn symbol(label: &str, a: &Action) -> Option<&'static str> {
         }),
         _ => match label {
             "Run Selection" => "play",
+            "Query History" => "rotate-ccw-clock",
             "Format SQL" => "text-align-start",
             "New Query" | "Open Query" => "square-terminal",
             "Open Tab" => "panel-left",
@@ -167,8 +168,10 @@ fn symbol(label: &str, a: &Action) -> Option<&'static str> {
 pub fn shortcut(label: &str) -> Option<&'static str> {
     match label {
         "Save Query…" => Some("⌘ S"),
+        "Query History" => Some("⇧ ⌘ H"),
         "Run All" => Some("⇧ ⌘ Enter"),
         "Select All" => Some("⌘ A"),
+        "Complete SQL" => Some("Ctrl Space"),
         "Copy Value" => Some("⌘ C"),
         "Go to Row…" => Some("⌘ G"),
         "Close Tab" => Some("⌘ W"),
@@ -269,8 +272,10 @@ impl Workspace {
                             entry("Explain", enabled(ready, Explain)),
                         ],
                         vec![
+                            entry("Complete SQL", CompleteSql),
                             entry("Format SQL", enabled(!f.value.trim().is_empty(), Format)),
                             entry("Save Query…", Save),
+                            entry("Query History", History),
                         ],
                         vec![
                             entry("Copy SQL", enabled(!text.is_empty(), Copy(text.to_owned()))),

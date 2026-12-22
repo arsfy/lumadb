@@ -203,6 +203,8 @@ impl Workspace {
                 &format!("DROP DATABASE {}", ident(name)),
             )?;
         }
+        self.store
+            .remove_history(&self.settings.profiles[profile], db)?;
         let profiles = &mut self.settings.profiles;
         if let Some(name) = db {
             let p = &mut profiles[profile];

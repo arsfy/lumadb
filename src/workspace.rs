@@ -91,6 +91,7 @@ impl Workspace {
             resize_column: None,
             selection: Default::default(),
             menu: None,
+            completion: None,
             grid_menu_anchors: Default::default(),
             dialog: None,
             edit: None,
@@ -220,6 +221,18 @@ impl Workspace {
                         sql.clone()
                     };
                     session.record(original, executed, error.clone(), elapsed);
+                    if let Ok(o) = &result {
+                        session.history[0].outcome = if o.previous.is_empty() {
+                            if o.cols.is_empty() {
+                                o.info.clone()
+                            } else {
+                                format!("{} rows", o.total)
+                            }
+                        } else {
+                            format!("{} results", o.previous.len() + 1)
+                        };
+                    }
+                    s.sync_history(&target, cx);
                 }
                 let command = mode == RunMode::Transaction;
                 if changed {
@@ -361,6 +374,7 @@ impl Workspace {
         }
     }
     pub(super) fn activate(&mut self, i: usize, cx: &mut Cx) {
+        self.completion = None;
         if self.tabs.is_empty() {
             self.active = 0;
             self.selected_node.clear();
@@ -451,6 +465,7 @@ impl Workspace {
         {
             action = NewConnection;
         }
+        self.completion = None;
         let previous_menu = self.menu.take();
         if !matches!(action, ApplyLimit | CancelLimit | Noop) {
             self.limit_input = None;
@@ -555,10 +570,34 @@ impl Workspace {
                     ("Failed".into(), HistoryFilter(Some(true))),
                 ],
             ),
-            HistoryFilter(status) => self.tab_mut().history_status = status,
+            HistoryFilter(status) => {
+                self.tab_mut().history_status = status;
+                self.tab_mut().preview_executed = false;
+            }
+            HistoryPreview => self.tab_mut().preview_executed = !self.tab().preview_executed,
+            HistoryKeep => self.toggle_history(&target, cx),
+            HistoryClearMenu => self.popup(
+                w,
+                vec![
+                    (
+                        "Clear all history for this database".into(),
+                        HistoryRemove(None),
+                    ),
+                    ("Cancel".into(), Noop),
+                ],
+            ),
+            HistoryRemove(id) => {
+                if let Some(session) = self.sessions.get_mut(&target) {
+                    session.history.retain(|e| id.is_some_and(|id| e.id != id));
+                    self.tab_mut().history_selection = None;
+                    self.tab_mut().preview_executed = false;
+                    self.sync_history(&target, cx);
+                }
+            }
             HistorySelect(id) => {
                 self.focus.focus(w, cx);
                 self.tab_mut().history_selection = Some(id);
+                self.tab_mut().preview_executed = false;
             }
             Table(t, name, structure) => {
                 if !self.sessions.contains_key(&t) && self.settings.profiles[t.profile].online {
@@ -712,6 +751,10 @@ impl Workspace {
                     })
                     .unwrap_or_default(),
             ),
+            CompleteSql => {
+                editor.read(cx).focus.clone().focus(w, cx);
+                self.update_completion(true, cx);
+            }
             Run | RunCurrent | RunAll | RunSelection | Explain => {
                 let field = editor.read(cx);
                 if matches!(action, RunSelection) && field.selection().trim().is_empty() {
@@ -1286,6 +1329,7 @@ impl Workspace {
                     GoToRow
                 }
                 "j" | "t" => NewQuery,
+                "h" if k.modifiers.shift => History,
                 "enter" if self.tab().table.is_none() && !self.tab().history => {
                     if k.modifiers.shift { RunAll } else { Run }
                 }

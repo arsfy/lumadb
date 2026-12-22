@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct Entry {
     pub id: usize,
     pub time: String,
@@ -7,6 +8,7 @@ pub(super) struct Entry {
     pub executed: Option<String>,
     pub error: Option<String>,
     pub ms: f64,
+    pub outcome: String,
 }
 
 impl Entry {
@@ -34,6 +36,7 @@ impl Session {
                 executed,
                 error,
                 ms,
+                outcome: String::new(),
             },
         );
         self.history.truncate(120);
@@ -45,6 +48,58 @@ impl Session {
 }
 
 impl Workspace {
+    pub(super) fn sync_history(&mut self, t: &Target, cx: &mut Cx) {
+        if self
+            .sessions
+            .get(t)
+            .is_some_and(|s| s.history_revision.is_some())
+        {
+            self.write_history(t, true, cx);
+        }
+    }
+    pub(super) fn toggle_history(&mut self, t: &Target, cx: &mut Cx) {
+        if let Some(session) = self.sessions.get(t) {
+            self.write_history(t, session.history_revision.is_none(), cx);
+        }
+    }
+    fn write_history(&mut self, t: &Target, keep: bool, cx: &mut Cx) {
+        let session = self.sessions.get_mut(t).unwrap();
+        // Bound disk usage and serialization cost for large scripts. Never
+        // truncate SQL text into an incomplete, executable statement.
+        let mut remaining = 1024 * 1024usize;
+        let entries = session
+            .history
+            .iter()
+            .filter(|e| {
+                let bytes = e.sql.len()
+                    + e.executed.as_ref().map_or(0, String::len)
+                    + e.error.as_ref().map_or(0, String::len);
+                if bytes > remaining {
+                    return false;
+                }
+                remaining -= bytes;
+                true
+            })
+            .collect::<Vec<_>>();
+        let skipped = session
+            .history
+            .first()
+            .is_some_and(|e| entries.first().is_none_or(|saved| saved.id != e.id));
+        match self.store.save_history(
+            &self.settings.profiles[t.profile],
+            t,
+            session.history_revision,
+            keep.then_some(&entries),
+        ) {
+            Ok(rev) => {
+                session.history_revision = rev;
+                if keep && skipped {
+                    self.toast("Large query kept in memory only", cx)
+                }
+            }
+            Err(e) => self.toast(e.to_string(), cx),
+        }
+    }
     pub(super) fn matching_history(&self, cx: &App) -> Vec<&Entry> {
         let tab = self.tab();
         let q = tab.editor.read(cx).value.trim().to_lowercase();
@@ -58,6 +113,9 @@ impl Workspace {
             .filter(|e| {
                 q.is_empty()
                     || e.sql.to_lowercase().contains(&q)
+                    || e.executed
+                        .as_ref()
+                        .is_some_and(|s| s.to_lowercase().contains(&q))
                     || e.error
                         .as_ref()
                         .is_some_and(|msg| msg.to_lowercase().contains(&q))
@@ -311,6 +369,11 @@ impl Workspace {
                 .child(col().w(px(total)).h_full().child(header).child(rows)),
         );
         if let Some(entry) = current {
+            let preview = if tab.preview_executed {
+                entry.statement()
+            } else {
+                &entry.sql
+            };
             root = root.child(
                 col()
                     .flex_none()
@@ -321,22 +384,40 @@ impl Workspace {
                         row()
                             .flex_none()
                             .bg(p.head)
+                            .flex_wrap()
                             .gap(px(8.))
                             .px(px(16.))
                             .py(px(8.))
                             .child(div().font_weight(FontWeight::SEMIBOLD).child("SQL Preview"))
+                            .child(div().text_color(p.dim).child(entry.outcome.clone()))
                             .child(gap())
+                            .when(entry.statement() != entry.sql, |d| {
+                                d.child(
+                                    btn(
+                                        p,
+                                        "square-terminal",
+                                        if tab.preview_executed {
+                                            "Show Original"
+                                        } else {
+                                            "Show Executed"
+                                        },
+                                        HistoryPreview,
+                                        cx,
+                                    )
+                                    .debug_selector(|| "history-toggle-sql".into()),
+                                )
+                            })
                             .child(
-                                btn(p, "copy", "Copy SQL", Copy(entry.sql.clone()), cx)
+                                btn(p, "trash", "Delete", HistoryRemove(Some(entry.id)), cx)
+                                    .debug_selector(|| "history-delete".into()),
+                            )
+                            .child(
+                                btn(p, "copy", "Copy SQL", Copy(preview.into()), cx)
                                     .debug_selector(|| "history-copy".into()),
                             )
                             .child(
-                                primary(
-                                    "Open in Query",
-                                    Open(String::new(), entry.sql.clone()),
-                                    cx,
-                                )
-                                .debug_selector(|| "history-open".into()),
+                                primary("Open in Query", Open(String::new(), preview.into()), cx)
+                                    .debug_selector(|| "history-open".into()),
                             ),
                     )
                     .child(
@@ -356,7 +437,7 @@ impl Workspace {
                                 )
                             })
                             .child(
-                                ui::sql_code(p, &entry.sql, self.settings.font)
+                                ui::sql_code(p, preview, self.settings.font)
                                     .px(px(18.))
                                     .py(px(13.)),
                             ),
@@ -372,10 +453,31 @@ impl Workspace {
                 .border_color(p.line)
                 .bg(p.head)
                 .text_color(p.dim)
-                .child(format!(
-                    "{} of {count} statements · Current session",
-                    entries.len()
-                )),
+                .child(format!("{} of {count} executions", entries.len()))
+                .child(gap())
+                .when(self.session().is_some(), |d| {
+                    let keep = self.session().unwrap().history_revision.is_some();
+                    d.child(
+                        btn(
+                            p,
+                            if keep { "square-check" } else { "square" },
+                            "Keep encrypted history",
+                            HistoryKeep,
+                            cx,
+                        )
+                        .debug_selector(|| "history-keep".into()),
+                    )
+                    .child(
+                        btn(
+                            p,
+                            "trash",
+                            "Clear history",
+                            if count > 0 { HistoryClearMenu } else { Noop },
+                            cx,
+                        )
+                        .debug_selector(|| "history-clear".into()),
+                    )
+                }),
         )
     }
 }

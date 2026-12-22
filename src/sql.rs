@@ -185,17 +185,306 @@ pub fn statements(sql: &str, d: Dialect) -> Vec<Range<usize>> {
 
 pub fn current(sql: &str, cursor: usize, d: Dialect) -> Option<&str> {
     let ranges = statements(sql, d);
-    let cursor = cursor.min(sql.len());
+    let cursor = sql.floor_char_boundary(cursor);
     let range = ranges
         .iter()
-        .find(|r| r.contains(&cursor))
+        .find(|r| {
+            r.contains(&cursor)
+                || (r.end <= cursor
+                    && sql[r.end..cursor]
+                        .bytes()
+                        .all(|c| matches!(c, b' ' | b'\t'))
+                    && sql[cursor..].starts_with(char::is_whitespace))
+        })
         .or_else(|| ranges.last().filter(|r| sql[r.end..].trim().is_empty()))?;
     Some(sql[range.clone()].trim())
+}
+
+pub struct Suggestion {
+    pub label: String,
+    pub insert: String,
+    pub detail: String,
+}
+pub struct Completion {
+    pub range: Range<usize>,
+    pub items: Vec<Suggestion>,
+    pub index: usize,
+}
+const KEYWORDS: &str = "SELECT FROM WHERE JOIN LEFT RIGHT INNER OUTER CROSS FULL ON AS AND OR NOT NULL IS LIKE IN BETWEEN EXISTS ORDER BY GROUP HAVING LIMIT OFFSET ASC DESC DISTINCT UNION ALL WITH RECURSIVE CASE WHEN THEN ELSE END OVER PARTITION INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE VIEW INDEX ALTER DROP PRIMARY KEY FOREIGN REFERENCES DEFAULT UNIQUE CHECK BEGIN COMMIT ROLLBACK EXPLAIN TRUE FALSE";
+const FUNCTIONS: &str = "COUNT SUM AVG MIN MAX COALESCE NULLIF CAST ROUND LOWER UPPER LENGTH SUBSTR TRIM REPLACE ABS CONCAT";
+
+fn name(text: &str) -> String {
+    if text.starts_with(['"', char::from(96), '['])
+        && text.len() >= 2
+        && text.ends_with(if text.starts_with('[') {
+            "]"
+        } else {
+            &text[..1]
+        })
+    {
+        let q = &text[..1];
+        text[1..text.len() - 1].replace(&q.repeat(2), q)
+    } else {
+        text.into()
+    }
+}
+fn identifier(text: &str, d: Dialect) -> String {
+    if text.starts_with(|c: char| c.is_ascii_digit())
+        || text.chars().any(|c| !c.is_alphanumeric() && c != '_')
+        || (d == Dialect::Pg && text.chars().any(char::is_uppercase))
+        || KEYWORDS
+            .split_whitespace()
+            .chain([
+                "USER", "VALUE", "SCHEMA", "DATABASE", "COLUMN", "ROW", "ROWS", "TRIGGER",
+                "INTERVAL",
+            ])
+            .any(|k| text.eq_ignore_ascii_case(k))
+    {
+        crate::ident(text)
+    } else {
+        text.into()
+    }
+}
+
+pub fn complete(
+    sql: &str,
+    at: usize,
+    d: Dialect,
+    schema: &crate::Schema,
+    namespace: &str,
+    explicit: bool,
+) -> Option<Completion> {
+    if !sql.is_char_boundary(at) || (!explicit && sql.len() > 256_000) {
+        return None;
+    }
+    let spans = statements(sql, d);
+    let span = spans
+        .iter()
+        .find(|r| r.contains(&at) || (r.end == at && !sql[r.start..r.end].ends_with(';')));
+    let offset = span.map_or_else(|| spans.last().map_or(0, |r| r.end), |r| r.start);
+    let source = &sql[offset..span.map_or(sql.len(), |r| r.end)];
+    let pos = at.checked_sub(offset)?;
+    let tokens = tokens(source, d);
+    let mut start = pos;
+    let mut end = pos;
+    for token in &tokens {
+        if token.range.start < pos && token.range.end >= pos {
+            match token.kind {
+                Kind::Comment | Kind::String | Kind::Quoted => return None,
+                Kind::Word => {
+                    start = token.range.start;
+                    end = token.range.end;
+                }
+                _ => {}
+            }
+        }
+    }
+    let prefix = source[start..pos].to_lowercase();
+    if prefix.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let parts = tokens
+        .iter()
+        .filter(|t| !matches!(t.kind, Kind::String | Kind::Comment))
+        .collect::<Vec<_>>();
+    let before = parts.partition_point(|t| t.range.end <= start);
+    let get = |i: usize| parts.get(i).map_or("", |t| &source[t.range.clone()]);
+    let prev = before.checked_sub(1).map_or("", get);
+    let qualifier = (prev == "." && before >= 2).then(|| name(get(before - 2)));
+    if !explicit && qualifier.is_none() && prefix.chars().count() < 2 {
+        return None;
+    }
+    let table_context = matches!(
+        prev.to_ascii_uppercase().as_str(),
+        "FROM" | "JOIN" | "UPDATE" | "INTO" | "TABLE" | "REFERENCES"
+    );
+    let mut aliases = Vec::new();
+    for i in 0..parts.len() {
+        if !matches!(
+            get(i).to_ascii_uppercase().as_str(),
+            "FROM" | "JOIN" | "UPDATE" | "INTO"
+        ) {
+            continue;
+        }
+        let mut j = i + 1;
+        if get(j + 1) == "." {
+            if !name(get(j)).eq_ignore_ascii_case(namespace) {
+                continue;
+            }
+            j += 2;
+        }
+        let table = name(get(j));
+        if table.is_empty() || table == "(" {
+            continue;
+        }
+        j += 1;
+        if get(j).eq_ignore_ascii_case("AS") {
+            j += 1
+        }
+        let alias = if parts
+            .get(j)
+            .is_some_and(|t| matches!(t.kind, Kind::Word | Kind::Quoted))
+            && !KEYWORDS
+                .split_whitespace()
+                .any(|s| s.eq_ignore_ascii_case(get(j)))
+        {
+            name(get(j))
+        } else {
+            table.clone()
+        };
+        aliases.push((alias, table));
+    }
+    let mut items = Vec::new();
+    let matches = |label: &str| {
+        prefix.is_empty()
+            || label
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(&prefix))
+            || (!label.is_ascii() && label.to_lowercase().starts_with(&prefix))
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |label: &str, detail: &str, insert: String| {
+        if items.len() < 100
+            && matches(label)
+            && (explicit || insert != source[start..end])
+            && seen.insert(insert.clone())
+        {
+            items.push(Suggestion {
+                label: label.into(),
+                detail: detail.into(),
+                insert,
+            });
+        }
+    };
+    let schema_prefix = qualifier
+        .as_ref()
+        .is_some_and(|s| s.eq_ignore_ascii_case(namespace));
+    if !table_context && !schema_prefix {
+        if let Some(q) = &qualifier
+            && !aliases.iter().any(|(a, _)| a.eq_ignore_ascii_case(q))
+        {
+            aliases.push((q.clone(), q.clone()));
+        }
+        for (alias, table) in &aliases {
+            if qualifier
+                .as_ref()
+                .is_some_and(|q| !q.eq_ignore_ascii_case(alias))
+            {
+                continue;
+            }
+            if let Some(cols) = schema.columns.get(table).or_else(|| {
+                schema
+                    .columns
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(table))
+                    .map(|(_, cols)| cols)
+            }) {
+                for c in cols.iter().filter(|c| matches(c)).take(100) {
+                    let insert = if qualifier.is_none() && aliases.len() > 1 {
+                        format!("{}.{}", identifier(alias, d), identifier(c, d))
+                    } else {
+                        identifier(c, d)
+                    };
+                    add(c, alias, insert);
+                }
+            }
+        }
+        if qualifier.is_none() {
+            for keyword in KEYWORDS.split_whitespace().chain(
+                match d {
+                    Dialect::Pg => "RETURNING ILIKE CONFLICT LATERAL",
+                    Dialect::My => "DUPLICATE REPLACE SHOW DESCRIBE",
+                    Dialect::Lite => "RETURNING PRAGMA CONFLICT",
+                }
+                .split_whitespace(),
+            ) {
+                add(keyword, "Keyword", keyword.into());
+            }
+            for fun in FUNCTIONS.split_whitespace() {
+                let suffix = if source[end..].trim_start().starts_with('(') {
+                    ""
+                } else {
+                    "()"
+                };
+                add(fun, "Function", format!("{fun}{suffix}"));
+            }
+        }
+    }
+    if qualifier.is_none() || schema_prefix {
+        for table in schema.tables.iter().filter(|t| matches(t)).take(100) {
+            add(table, "Table", identifier(table, d));
+        }
+        for view in schema.views.iter().filter(|t| matches(t)).take(100) {
+            add(view, "View", identifier(view, d));
+        }
+    }
+
+    (!items.is_empty()).then_some(Completion {
+        range: offset + start..offset + end,
+        items,
+        index: 0,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Dialect::*, current, statements};
+    #[test]
+    fn caret_at_separator_and_trailing_comment() {
+        let text = "SELECT 1;   \nDELETE FROM x; -- end";
+        for cursor in [8, 9, 10, 12] {
+            assert_eq!(current(text, cursor, Pg), Some("SELECT 1;"));
+        }
+        assert_eq!(current(text, 13, Pg), Some("DELETE FROM x;"));
+        assert_eq!(current(text, text.len(), Pg), None);
+    }
+    #[test]
+    fn scoped_completion_quotes_identifiers_and_ignores_literals() {
+        let schema = crate::Schema {
+            tables: vec!["Order".into(), "orders".into()],
+            views: vec!["sales".into()],
+            columns: std::collections::HashMap::from([
+                ("Order".into(), vec!["订单编号".into(), "Order ID".into()]),
+                ("orders".into(), vec!["total".into(), "user".into()]),
+            ]),
+            ..Default::default()
+        };
+        let suggest = |s: &str| {
+            let pos = s.find('|').unwrap();
+            super::complete(&s.replace('|', ""), pos, Pg, &schema, "public", true)
+        };
+        for (text, expected) in [
+            ("SELECT a.订| FROM public.\"Order\" AS a", "订单编号"),
+            ("SELECT o.or| FROM \"Order\" o", "\"Order ID\""),
+            ("SELECT * FROM public.sa|", "sales"),
+            ("SELECT t.| FROM orders t", "total"),
+            (
+                "SELECT 1 FROM orders t; SELECT t.| FROM \"Order\" t",
+                "订单编号",
+            ),
+            (
+                "SELECT to| FROM orders o JOIN \"Order\" a ON 1=1",
+                "o.total",
+            ),
+            ("SELECT t.us| FROM orders t", "\"user\""),
+            ("SELECT cou|(*)", "COUNT"),
+            ("SELECT * FROM ord|", "\"Order\""),
+        ] {
+            let c = suggest(text).unwrap();
+            assert_eq!(c.items[0].insert, expected, "{text}");
+        }
+        for text in [
+            "-- se|",
+            "SELECT 'fo|'",
+            "SELECT $$ fo| $$",
+            "/* co| */",
+            "SELECT x.| FROM orders t",
+        ] {
+            assert!(suggest(text).is_none(), "{text}");
+        }
+        let c = suggest("SELECT t.to|tal FROM orders t").unwrap();
+        assert_eq!(c.range, 9..14);
+    }
     #[test]
     fn quoted_delimiters_and_routines() {
         for (d, s) in [

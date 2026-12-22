@@ -887,6 +887,9 @@ fn execution_modes_and_background_refresh_never_replay_writes(cx: &mut TestAppCo
     });
     perform(&view, cx, RunSelection);
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "30"));
+    cx.simulate_keystrokes("ctrl-end");
+    perform(&view, cx, Run);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "30"));
     perform(&view, cx, RunAll);
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "31"));
     for action in [
@@ -2006,4 +2009,142 @@ fn click_filters_and_shift_sort(cx: &mut TestAppContext) {
         assert_eq!(o.rows[0][1], None);
         assert_eq!(o.visible(1, 1), "x");
     });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn editor_completion_and_statement_controls(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, NewQuery);
+    let text = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.read(cx).tab().editor.read(cx).value.clone())
+    };
+    cx.simulate_keystrokes("s e l");
+    cx.run_until_parked();
+    menu_click(cx, "sql-suggestion-0");
+    assert_eq!(text(cx), "SELECT");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(cx), "sel");
+    cx.simulate_keystrokes("ctrl-shift-z space c o u tab");
+    assert_eq!(text(cx), "SELECT COUNT()");
+    cx.simulate_keystrokes("1");
+    assert_eq!(text(cx), "SELECT COUNT(1)");
+    cx.simulate_keystrokes("end space ctrl-space down up escape");
+    cx.update(|_, cx| assert!(view.read(cx).completion.is_none()));
+    cx.simulate_keystrokes("ctrl-space");
+    cx.update(|_, cx| assert!(view.read(cx).completion.is_some()));
+    cx.simulate_keystrokes("escape");
+    perform(
+        &view,
+        cx,
+        Open("".into(), "SELECT 1;\nSELECT '水;x';\nSELECT 3;".into()),
+    );
+    cx.simulate_keystrokes("ctrl-home down end cmd-enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().data.visible(0, 0), "水;x");
+        assert_eq!(s.session().unwrap().history[0].sql, "SELECT '水;x';");
+        assert!(s.tab().results.is_empty());
+    });
+    cx.simulate_keystrokes("ctrl-shift-enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().results.len(), 3));
+    menu_click(cx, "result-tab-0");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "1"));
+    menu_click(cx, "result-tab-1");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "水;x"));
+    menu_click(cx, "result-tab-2");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().data.visible(0, 0), "3");
+        assert_eq!(s.session().unwrap().history[0].outcome, "3 results");
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn encrypted_history_is_opt_in_scoped_and_clearable(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.sqlite3");
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, _| {
+            s.store = crate::storage::Store::isolated(&path).unwrap().0
+        })
+    });
+    for a in [
+        Open("".into(), "SELECT 'private-query';".into()),
+        Run,
+        History,
+    ] {
+        perform(&view, cx, a)
+    }
+    let (p, t) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (s.profile().clone(), s.tab().target.clone())
+    });
+    let read = || {
+        crate::storage::Store::isolated(&path)
+            .unwrap()
+            .0
+            .history(&p, &t)
+            .unwrap()
+    };
+    assert!(read().is_none());
+    menu_click(cx, "history-keep");
+    let initial = read().unwrap().1.len();
+    assert_eq!(read().unwrap().1[0].sql, "SELECT 'private-query';");
+    assert!(
+        !std::fs::read(&path)
+            .unwrap()
+            .windows(13)
+            .any(|w| w == b"private-query")
+    );
+    menu_click(cx, "history-toggle-sql");
+    menu_click(cx, "history-copy");
+    cx.update(|_, cx| {
+        assert!(
+            cx.read_from_clipboard()
+                .unwrap()
+                .text()
+                .unwrap()
+                .contains("LIMIT")
+        )
+    });
+    for a in [
+        Open("".into(), "SELECT 1; SELECT 2;".into()),
+        RunAll,
+        History,
+    ] {
+        perform(&view, cx, a)
+    }
+    assert_eq!(read().unwrap().1.len(), initial + 1);
+    let other = crate::Target::new(t.profile, "other");
+    assert!(
+        crate::storage::Store::isolated(&path)
+            .unwrap()
+            .0
+            .history(&p, &other)
+            .unwrap()
+            .is_none()
+    );
+    perform(&view, cx, Connect(t.profile));
+    cx.update(|_, cx| assert!(view.read(cx).session().is_none()));
+    perform(&view, cx, Connect(t.profile));
+    cx.update(|_, cx| {
+        let s = view.read(cx).session().unwrap();
+        assert_eq!(s.history.len(), initial + 1);
+        assert!(s.history_revision.is_some());
+        assert_eq!(s.history[0].outcome, "2 results");
+    });
+    menu_click(cx, "history-delete");
+    assert_eq!(read().unwrap().1.len(), initial);
+    menu_click(cx, "history-clear");
+    menu_click(cx, "menu-label-Clear all history for this database");
+    assert!(read().unwrap().1.is_empty());
+    menu_click(cx, "history-keep");
+    assert!(read().is_none());
 }

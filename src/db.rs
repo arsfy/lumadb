@@ -65,6 +65,7 @@ impl Reference {
 }
 #[derive(Default, Clone)]
 pub struct Schema {
+    pub columns: std::collections::HashMap<String, Vec<String>>,
     pub references: std::collections::HashMap<String, Vec<Reference>>,
     pub tables: Vec<String>,
     pub views: Vec<String>,
@@ -608,6 +609,14 @@ pub fn catalog(db: &Connection) -> Result<Schema> {
         }
         out.ddl.insert(name, r.get(2)?);
     }
+    // Broken views must not prevent the rest of the database from opening.
+    let mut columns =
+        db.prepare("SELECT name FROM pragma_table_xinfo(?1) WHERE hidden<>1 ORDER BY cid")?;
+    for name in out.tables.iter().chain(&out.views) {
+        if let Ok(rows) = columns.query_map([name], |r| r.get(0)) {
+            out.columns.insert(name.clone(), rows.flatten().collect());
+        }
+    }
     // Load SQLite links once per catalog. An omitted target column denotes
     // the corresponding primary-key column in the parent table.
     let mut links = db.prepare(
@@ -814,8 +823,12 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
                 "Explain accepts a single SQL statement"
             );
         }
+        // Snapshot intermediate SELECTs before later statements can change the
+        // table. The final projection keeps normal paging and editable keys.
+        let statements = crate::sql::statements(sql, crate::sql::Dialect::Lite).len();
         let mut bytes = 0usize;
-        for stmt in Batch::new(db, sql) {
+        for (index, stmt) in Batch::new(db, sql).enumerate() {
+            let batch = index + 1 < statements;
             let statement_start_time = Instant::now();
             let mut affected = 0;
             let mut stmt = stmt?;
@@ -826,14 +839,15 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
                 .next()
                 .unwrap_or_default()
                 .to_uppercase();
-            let mut out = if stmt.readonly()
+            let mut out = if !batch
+                && stmt.readonly()
                 && matches!(word.as_str(), "SELECT" | "WITH" | "VALUES")
                 && stmt.column_count() > 0
             {
                 paged(db, &text, page.clone())?
             } else {
                 let changes = db.total_changes();
-                let mut out = read(&mut stmt, 10000)?;
+                let mut out = read(&mut stmt, if batch { 100_000 } else { 10000 })?;
                 out.page = page.clone();
                 if page.size > 0 && out.rows.len() > page.size {
                     out.refine(page.clone());
@@ -849,7 +863,9 @@ pub fn execute(db: &Connection, sql: &str, page: Page, cancel: Arc<AtomicBool>) 
             );
             out.elapsed = statement_start_time.elapsed().as_secs_f64() * 1000.;
             bytes += out
-                .rows
+                .local_rows
+                .as_ref()
+                .unwrap_or(&out.rows)
                 .iter()
                 .flatten()
                 .map(|v| std::mem::size_of::<Option<String>>() + v.as_ref().map_or(0, String::len))
@@ -1151,6 +1167,29 @@ mod tests {
         );
         assert!(run(&db, "EXPLAIN QUERY PLAN SELECT 1; DELETE FROM orders;", 0).is_err());
         assert_eq!(run(&db, "SELECT * FROM orders", 0)?.total, 256);
+        Ok(())
+    }
+    #[test]
+    fn batch_intermediate_pages_survive_later_changes() -> Result<()> {
+        let db = open(0, false)?;
+        let mut results = execute(
+            &db,
+            "CREATE TABLE x(n INTEGER); INSERT INTO x VALUES(1),(2); SELECT n FROM x ORDER BY n; DELETE FROM x; SELECT n FROM x",
+            Page {
+                size: 1,
+                ..Default::default()
+            },
+            Arc::default(),
+        )?;
+        assert_eq!(results.total, 0);
+        let first = &mut results.previous[2];
+        assert!(first.source.is_empty());
+        first.refine(Page {
+            size: 1,
+            index: 1,
+            ..Default::default()
+        });
+        assert_eq!(first.visible(0, 0), "2");
         Ok(())
     }
     #[test]

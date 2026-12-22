@@ -33,9 +33,25 @@ impl Server {
     pub fn catalog(&self) -> Result<Schema> {
         let schema = literal(&self.namespace);
         let mut s = Schema::default();
-        let objects=self.raw(&format!("SELECT table_name,table_type FROM information_schema.tables WHERE table_schema={schema} ORDER BY table_name"))?;
+        // Collect completion metadata as part of the catalog request, never per keypress.
+        let aggregate = if self.dialect == Postgres {
+            "json_agg(column_name ORDER BY ordinal_position)"
+        } else {
+            "JSON_ARRAYAGG(column_name)"
+        };
+        let objects = self.raw(&format!(
+            "SELECT t.table_name,t.table_type,c.names
+          FROM information_schema.tables t LEFT JOIN (
+            SELECT table_schema,table_name,{aggregate} AS names FROM information_schema.columns
+            WHERE table_schema={schema} GROUP BY table_schema,table_name
+          ) c ON c.table_schema=t.table_schema AND c.table_name=t.table_name
+          WHERE t.table_schema={schema} ORDER BY t.table_name"
+        ))?;
         for r in objects.rows {
             let name = field(&r, 0).to_owned();
+            if let Ok(names) = serde_json::from_str(field(&r, 2)) {
+                s.columns.insert(name.clone(), names);
+            }
             if field(&r, 1) == "VIEW" {
                 s.views.push(name)
             } else {

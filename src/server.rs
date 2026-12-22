@@ -72,6 +72,7 @@ struct Data {
     cols: Vec<Column>,
     rows: Vec<Row>,
     affected: u64,
+    elapsed: f64,
 }
 impl Data {
     fn first(&self) -> Result<&str> {
@@ -163,6 +164,7 @@ impl Wire {
         let mut data = Data::default();
         let mut bytes = 0usize;
         let mut completed = Vec::new();
+        let mut started = Instant::now();
         let mut next = true;
         macro_rules! read {
             ($conn:expr,$bytes:ident,$oid:expr) => {
@@ -184,6 +186,8 @@ impl Wire {
                                 data = Data::default();
                             }
                             data.affected = done.rows_affected();
+                            data.elapsed = started.elapsed().as_secs_f64() * 1000.;
+                            started = Instant::now();
                             completed.push(std::mem::take(&mut data));
                             next = true;
                         }
@@ -203,6 +207,11 @@ impl Wire {
                                 data.rows.len() < 100_000,
                                 "Result exceeds 100,000 rows. Add LIMIT or export a smaller range."
                             );
+                            bytes += row.len() * std::mem::size_of::<Option<String>>();
+                            ensure!(
+                                bytes <= 64 * 1024 * 1024,
+                                "Result exceeds 64 MB. Reduce the page size."
+                            );
                             let mut values = Vec::with_capacity(row.len());
                             for i in 0..row.len() {
                                 if row.try_get_raw(i)?.is_null() {
@@ -210,7 +219,7 @@ impl Wire {
                                     continue;
                                 }
                                 let raw = $bytes(&row, i)?;
-                                bytes += raw.len() + std::mem::size_of::<Option<String>>();
+                                bytes += raw.len();
                                 ensure!(
                                     bytes <= 64 * 1024 * 1024,
                                     "Result exceeds 64 MB. Reduce the page size."
@@ -456,7 +465,11 @@ impl Server {
     // Raw SQL transactions bypass SQLx's managed transaction depth. Keep the
     // editor controls in sync even if a later statement in the script fails.
     fn track_transaction(&self, sql: &str, success: bool) {
-        if self.dialect == Postgres && sql.contains(';') {
+        let spans = sql::statements(sql, self.editor_dialect());
+        if self.dialect == Postgres && spans.len() > 1 {
+            if !self.may_write(sql) {
+                return;
+            }
             // In a standalone statement PostgreSQL starts the transaction at
             // statement_timestamp(). A failed explicit transaction rejects the probe.
             let open = self
@@ -466,21 +479,10 @@ impl Server {
             self.transaction.store(open, Ordering::Relaxed);
             return;
         }
-        static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(
-                r#"(?s)'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|/\*.*?\*/|--[^\n]*|#[^\n]*|;"#,
-            )
-            .unwrap()
-        });
-        let mut start = 0;
-        for end in TOKEN
-            .find_iter(sql)
-            .filter(|m| m.as_str() == ";")
-            .map(|m| m.start())
-            .chain(std::iter::once(sql.len()))
-        {
-            let stmt = db::statement_start(&sql[start..end]);
-            start = end + 1;
+        for span in spans {
+            let stmt = db::statement_start(&sql[span])
+                .trim_end_matches(';')
+                .trim_end();
             let mut words = stmt.split_whitespace();
             let head = words.next().unwrap_or("").to_ascii_uppercase();
             let opens = matches!(head.as_str(), "BEGIN" | "START");
@@ -493,17 +495,25 @@ impl Server {
             }
         }
     }
+    fn editor_dialect(&self) -> sql::Dialect {
+        if self.dialect == Postgres {
+            sql::Dialect::Pg
+        } else {
+            sql::Dialect::My
+        }
+    }
     pub fn may_write(&self, sql: &str) -> bool {
-        let head = db::statement_start(sql).trim_end_matches(';');
-        head.contains(';')
-            || !matches!(
-                head.split_whitespace()
+        sql::statements(sql, self.editor_dialect()).iter().any(|r| {
+            !matches!(
+                db::statement_start(&sql[r.clone()])
+                    .split_whitespace()
                     .next()
                     .unwrap_or("")
                     .to_ascii_uppercase()
                     .as_str(),
                 "SELECT" | "SHOW" | "EXPLAIN" | "DESCRIBE"
             )
+        })
     }
     pub(crate) fn verify_context(&self) -> Result<()> {
         let valid = match self.dialect {

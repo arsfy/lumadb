@@ -1130,6 +1130,7 @@ impl Render for Workspace {
             .text_size(px(13.))
             .line_height(px(18.))
             .whitespace_nowrap()
+            .capture_key_down(cx.listener(Self::completion_key))
             .when_else(
                 self.menu.is_some(),
                 |d| d.capture_key_down(cx.listener(Self::key)),
@@ -1211,6 +1212,11 @@ impl Render for Workspace {
                         }),
                     ),
             );
+        }
+        if self.editor_focused(w, cx)
+            && let Some(panel) = self.completion_view(width, height, cx)
+        {
+            view = view.child(panel);
         }
         if self.dialog.is_some() {
             view = view.child(self.dialog_view(width, height, cx))

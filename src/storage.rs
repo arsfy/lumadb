@@ -1,7 +1,7 @@
 //! Only local application state uses SQLCipher. User databases use independent connections.
 use super::{PROVIDERS, Profile, Settings};
 use anyhow::{Context as _, Result, bail, ensure};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     fmt::Write as _,
     fs,
@@ -150,6 +150,11 @@ impl Store {
             1 => {}
             _ => bail!("Unsupported workspace version {schema}"),
         }
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS query_history(
+            endpoint TEXT NOT NULL, db TEXT NOT NULL, namespace TEXT NOT NULL,
+            revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(endpoint,db,namespace))",
+        )?;
         let revision = db.query_row(
             "SELECT coalesce(max(revision),0) FROM preferences",
             [],
@@ -399,6 +404,92 @@ fn validate(s: &Settings) -> Result<()> {
     );
     Ok(())
 }
+
+// Profile positions change on removal. Scope histories to connection identity
+// without including passwords or key material in the lookup key.
+fn endpoint(p: &Profile) -> String {
+    serde_json::to_string(&(
+        &p.name,
+        &p.kind,
+        &p.host,
+        &p.port,
+        &p.user,
+        p.opt("Database file", ""),
+        p.ssh
+            .enabled
+            .then_some((&p.ssh.host, &p.ssh.port, &p.ssh.user)),
+    ))
+    .unwrap()
+}
+fn namespace<'a>(p: &'a Profile, t: &'a super::Target) -> &'a str {
+    if p.kind == "PostgreSQL" {
+        t.schema_name(p)
+    } else {
+        ""
+    }
+}
+impl Store {
+    pub fn history(
+        &self,
+        p: &Profile,
+        t: &super::Target,
+    ) -> Result<Option<(i64, Vec<super::Entry>)>> {
+        let Some(db) = &self.db else { return Ok(None) };
+        let row=db.query_row("SELECT revision,payload FROM query_history WHERE endpoint=? AND db=? AND namespace=?",
+            params![endpoint(p),t.db,namespace(p,t)],|r|Ok((r.get(0)?,r.get::<_,String>(1)?))).optional()?;
+        row.map(|(rev, payload)| Ok((rev, serde_json::from_str(&payload)?)))
+            .transpose()
+    }
+    pub fn remove_history(&self, p: &Profile, name: Option<&str>) -> Result<()> {
+        if let Some(db) = &self.db {
+            db.execute(
+                "DELETE FROM query_history WHERE endpoint=?1 AND (?2 IS NULL OR db=?2)",
+                params![endpoint(p), name],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn save_history(
+        &self,
+        p: &Profile,
+        t: &super::Target,
+        revision: Option<i64>,
+        entries: Option<&[&super::Entry]>,
+    ) -> Result<Option<i64>> {
+        let db = self
+            .db
+            .as_ref()
+            .context("Encrypted workspace is unavailable")?;
+        let Some(entries) = entries else {
+            db.execute(
+                "DELETE FROM query_history WHERE endpoint=? AND db=? AND namespace=?",
+                params![endpoint(p), t.db, namespace(p, t)],
+            )?;
+            return Ok(None);
+        };
+        // An old window must never resurrect cleared or disabled history.
+        let sql = if revision.is_some() {
+            "UPDATE query_history SET revision=random(),payload=?4 WHERE endpoint=?1 AND db=?2 AND namespace=?3 AND revision=?5 RETURNING revision"
+        } else {
+            "INSERT INTO query_history(endpoint,db,namespace,payload,revision) VALUES(?1,?2,?3,?4,coalesce(?5,random())) ON CONFLICT DO NOTHING RETURNING revision"
+        };
+        let rev = db
+            .query_row(
+                sql,
+                params![
+                    endpoint(p),
+                    t.db,
+                    namespace(p, t),
+                    serde_json::to_string(entries)?,
+                    revision
+                ],
+                |r| r.get(0),
+            )
+            .context("Cannot save history. Reconnect if another window changed it.")?;
+        Ok(Some(rev))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

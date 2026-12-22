@@ -336,7 +336,15 @@ impl Workspace {
         self.attach(t.clone(), session);
         Ok(())
     }
-    pub fn attach(&mut self, t: Target, session: Session) {
+    pub fn attach(&mut self, t: Target, mut session: Session) {
+        match self.store.history(&self.settings.profiles[t.profile], &t) {
+            Ok(Some((revision, entries))) => {
+                session.history_revision = Some(revision);
+                session.history = entries;
+            }
+            Ok(None) => {}
+            Err(e) => self.notice = format!("Cannot load history: {e}"),
+        }
         let p = &mut self.settings.profiles[t.profile];
         p.online = true;
         if matches!(session.db, Some(Database::Remote(_))) {

@@ -15,6 +15,7 @@ pub struct Field {
     pub grid_cell: bool,
     anchor: usize,
     pub(super) cursor: usize,
+    suggest: bool,
     marked: Option<Range<usize>>,
     layout: Vec<(usize, Point<Pixels>, ShapedLine)>,
     scroll: Point<Pixels>,
@@ -41,6 +42,7 @@ impl Field {
             multiline: sql,
             grid_cell: false,
             cursor: 0,
+            suggest: false,
             anchor: 0,
             marked: None,
             layout: vec![],
@@ -53,6 +55,43 @@ impl Field {
             undo: vec![],
             redo: vec![],
         })
+    }
+    pub(super) fn can_complete(&self, explicit: bool) -> bool {
+        self.sql
+            && (explicit || self.suggest)
+            && self.anchor == self.cursor
+            && self.marked.is_none()
+            && !self.selecting
+    }
+    pub(super) fn caret(&self) -> Option<Point<Pixels>> {
+        let (start, origin, line) = self
+            .layout
+            .iter()
+            .rev()
+            .find(|(n, _, _)| *n <= self.cursor)?;
+        Some(point(
+            origin.x + line.x_for_index(line.text.floor_char_boundary(self.cursor - *start)),
+            origin.y + self.leading(),
+        ))
+    }
+    pub(super) fn complete(
+        &mut self,
+        r: Range<usize>,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.value.get(r.clone()).is_none() {
+            return;
+        }
+        self.edit(Some(self.utf16(r)), text, w, cx);
+        self.suggest = false;
+        if text.ends_with("()") {
+            self.cursor -= 1;
+            self.anchor = self.cursor;
+        }
+        self.focus.focus(w, cx);
+        w.notify_text_selection_changed(&self.focus);
     }
     fn range(&self) -> Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
@@ -78,6 +117,7 @@ impl Field {
     pub fn set(&mut self, s: String, cx: &mut Context<Self>) {
         self.end_drag();
         self.value = s;
+        self.suggest = false;
         self.cursor = 0;
         self.anchor = 0;
         self.scroll = Point::default();
@@ -153,6 +193,7 @@ impl Field {
         }
         self.undo.push((self.value.clone(), self.cursor));
         self.redo.clear();
+        self.suggest = self.sql && s.chars().count() <= 1;
         self.value.replace_range(r.clone(), &s);
         self.cursor = r.start + s.len();
         self.anchor = self.cursor;
@@ -165,6 +206,7 @@ impl Field {
         if self.marked.is_some() {
             return;
         }
+        self.suggest = false;
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
         let cmd = m.platform || m.control;
@@ -691,6 +733,7 @@ impl Render for Field {
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
                     s.focus.focus(w, cx);
+                    s.suggest = false;
                     s.selecting = true;
                     s.drag_position = None;
                     s.cursor = s.index(e.position);
@@ -734,6 +777,7 @@ impl Render for Field {
             )
             .when(self.multiline, |d| {
                 d.on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
+                    s.suggest = false;
                     s.scroll -= e.delta.pixel_delta(s.leading());
                     cx.notify()
                 }))

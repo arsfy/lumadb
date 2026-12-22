@@ -1,3 +1,4 @@
+mod assist;
 mod db;
 mod driver;
 #[cfg(test)]
@@ -162,6 +163,7 @@ struct Session {
     schema: Schema,
     transaction: bool,
     history: Vec<Entry>,
+    history_revision: Option<i64>,
 }
 struct Tab {
     id: usize,
@@ -173,6 +175,7 @@ struct Tab {
     history: bool,
     history_status: Option<bool>,
     history_selection: Option<usize>,
+    preview_executed: bool,
     stale: bool,
     structure: bool,
     designer: Option<design::Designer>,
@@ -199,18 +202,28 @@ impl Tab {
         title: &str,
         sql: &str,
         table: Option<String>,
-        cx: &mut App,
+        cx: &mut Cx,
     ) -> Self {
+        let editor = Field::new(cx, sql, "Enter SQL and press ⌘ Enter to run", true);
+        if table.is_none() {
+            cx.observe(&editor, move |s, editor, cx| {
+                if s.tab().editor == editor && !s.tab().history {
+                    s.update_completion(false, cx);
+                }
+            })
+            .detach();
+        }
         Self {
             id,
             target,
             title: title.into(),
             saved_name: None,
             table,
-            editor: Field::new(cx, sql, "Enter SQL and press ⌘ Enter to run", true),
+            editor,
             history: false,
             history_status: None,
             history_selection: None,
+            preview_executed: false,
             stale: false,
             structure: false,
             designer: None,
@@ -254,6 +267,7 @@ struct Workspace {
     drag: Option<Drag>,
     resize_column: Option<usize>,
     menu: Option<Menu>,
+    completion: Option<sql::Completion>,
     grid_menu_anchors: std::rc::Rc<std::cell::Cell<[Point<Pixels>; 2]>>,
     dialog: Option<Dialog>,
     edit: Option<row_edit::Draft>,
@@ -292,6 +306,7 @@ enum Action {
     Explain,
     Run,
     RunCurrent,
+    CompleteSql,
     RunSelection,
     SelectSql,
     RefreshTab(usize),
@@ -300,6 +315,10 @@ enum Action {
     HistoryStatusMenu,
     HistoryFilter(Option<bool>),
     HistorySelect(usize),
+    HistoryKeep,
+    HistoryClearMenu,
+    HistoryRemove(Option<usize>),
+    HistoryPreview,
     Stop,
     Transaction,
     Sql(String),

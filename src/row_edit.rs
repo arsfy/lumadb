@@ -501,6 +501,7 @@ impl Workspace {
                     .as_ref()
                     .and_then(|source| source.ids.iter().position(|k| *k == id));
                 let target = self.tab().target.clone();
+                self.sync_history(&target, cx);
                 self.invalidate(&target, Some(self.tab().id), cx);
                 let tab = self.tab_mut();
                 tab.log = true;

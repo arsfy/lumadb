@@ -124,6 +124,17 @@ fn exercise(provider: usize) -> Result<()> {
     assert_eq!(out.cols[1].enum_values, ["Low", "In Progress", "It's done"]);
     assert!(out.cols[2].enum_values.is_empty());
     assert!(out.editable.is_some());
+    if pg {
+        let sets = exec(
+            &db,
+            "SELECT state FROM issues; SELECT state FROM issues WHERE false;",
+        )?;
+        assert_eq!(
+            sets.previous[0].cols[0].enum_values,
+            out.cols[1].enum_values
+        );
+        assert_eq!(sets.cols[0].enum_values, out.cols[1].enum_values);
+    }
     assert!(
         exec(&db, "SELECT state AS label FROM issues LIMIT 1")?.cols[0]
             .enum_values
@@ -812,6 +823,80 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
         assert_eq!(o.total, 1);
         assert_eq!(o.visible(0, 2), "target");
     });
+    // The catalog also serves editor completion without round trips.
+    step(
+        cx,
+        Open(
+            "".into(),
+            "SELECT * FROM workflow_grid AS g WHERE g.pr".into(),
+        ),
+        0,
+    );
+    cx.simulate_keystrokes("ctrl-end");
+    step(cx, CompleteSql, 0);
+    cx.update(|_, cx| {
+        let s = v.read(cx);
+        assert_eq!(
+            s.completion.as_ref().expect("column suggestions").items[0].label,
+            "price",
+            "{engine}"
+        );
+    });
+    cx.simulate_keystrokes("tab");
+    cx.update(|_, cx| assert!(v.read(cx).tab().editor.read(cx).value.ends_with("g.price")));
+    step(
+        cx,
+        Open("".into(), "SELECT 'a;b' AS sample; SELECT 2".into()),
+        0,
+    );
+    step(cx, RunAll, 1);
+    check(cx, 1, &["2"]);
+    step(cx, SelectResult(0), 0);
+    check(cx, 1, &["a;b"]);
+    let batch = "SELECT id FROM workflow_grid ORDER BY id; SELECT id FROM workflow_grid WHERE 1=0;
+       INSERT INTO workflow_children VALUES(3,NULL,NULL); SELECT 'a;b' AS literal_value";
+    step(cx, Open("".into(), batch.into()), 0);
+    perform(&v, cx, RunAll);
+    cx.update(|_, cx| {
+        let t = v.read(cx).tab();
+        assert_eq!(t.results.len(), 4, "{engine} {}", t.error);
+    });
+    check(cx, 1, &["a;b"]);
+    step(cx, SelectResult(0), 0);
+    check(cx, 7, &["1", "2", "3"]);
+    step(cx, Page(1), 0);
+    check(cx, 7, &["4", "5", "6"]);
+    step(cx, SelectResult(1), 0);
+    check(cx, 0, &[]);
+    cx.update(|_, cx| assert_eq!(v.read(cx).tab().data.cols[0].name, "id", "{engine}"));
+    step(cx, SelectResult(2), 0);
+    cx.update(|_, cx| assert!(v.read(cx).tab().messages));
+    step(cx, SelectResult(0), 0);
+    check(cx, 7, &["4", "5", "6"]);
+    step(cx, FilterValue(0, "7".into()), 0);
+    check(cx, 1, &["7"]);
+    step(cx, SelectResult(3), 0);
+    check(cx, 1, &["a;b"]);
+    step(cx, SelectResult(0), 0);
+    check(cx, 1, &["7"]);
+    step(cx, ClearFilter, 0);
+    check(cx, 7, &["1", "2", "3"]);
+    step(
+        cx,
+        Open(
+            "".into(),
+            "SELECT 11 AS n; SELECT * FROM missing_workflow; SELECT 33".into(),
+        ),
+        0,
+    );
+    perform(&v, cx, RunAll);
+    cx.update(|_, cx| {
+        let t = v.read(cx).tab();
+        assert!(!t.error.is_empty());
+        assert_eq!(t.results.len(), 2, "{engine} {}", t.error);
+    });
+    step(cx, SelectResult(0), 0);
+    check(cx, 1, &["11"]);
     perform(&v, cx, Connect(0));
     cx.update(|_, cx| assert!(v.read(cx).sessions.is_empty()));
     eprintln!("{engine} grid and request checks passed");
