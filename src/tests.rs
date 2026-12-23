@@ -12,6 +12,83 @@ fn bounds(cx: &mut VisualTestContext, name: &'static str) -> gpui::Bounds<gpui::
         .unwrap_or_else(|| panic!("Missing {name}"))
 }
 
+// Draw the pending state before GPUI's test executor runs the database worker.
+#[cfg(debug_assertions)]
+fn draw_pending(view: &Entity<Workspace>, cx: &mut VisualTestContext, action: Action) {
+    cx.update(|w, cx| view.update(cx, |s, cx| s.action(action, w, cx)));
+    cx.update(|w, cx| w.draw(cx).clear(cx));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn loading_database_and_first_query(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|w, cx| {
+        let mut settings = crate::fixtures::settings();
+        settings.profiles[0].online = false;
+        Workspace::from_store((Default::default(), settings), w, cx)
+    });
+    cx.run_until_parked();
+    draw_pending(&view, cx, Connect(0));
+    bounds(cx, "welcome-connecting");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("welcome-connecting").is_none());
+
+    perform(&view, cx, Open("Test".into(), "SELECT 1".into()));
+    bounds(cx, "result-empty");
+    draw_pending(&view, cx, Use(Target::new(0, "analytics")));
+    bounds(cx, "result-loading");
+    assert!(cx.debug_bounds("result-empty").is_none());
+    assert!(cx.debug_bounds("go-to-row").is_none());
+    perform(&view, cx, Stop);
+    bounds(cx, "result-empty");
+    assert!(cx.debug_bounds("result-loading").is_none());
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().target.db, "shop_db"));
+
+    draw_pending(&view, cx, Run);
+    bounds(cx, "result-loading");
+    assert!(cx.debug_bounds("result-empty").is_none());
+    cx.run_until_parked();
+    bounds(cx, "row-0");
+    assert!(cx.debug_bounds("result-loading").is_none());
+
+    perform(
+        &view,
+        cx,
+        Open("Bad SQL".into(), "SELECT * FROM missing".into()),
+    );
+    draw_pending(&view, cx, Run);
+    bounds(cx, "result-loading");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("result-loading").is_none());
+    assert!(cx.debug_bounds("result-empty").is_none());
+    cx.update(|_, cx| assert!(!view.read(cx).tab().error.is_empty()));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn loading_table_is_scoped_to_the_active_view(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, NewQuery);
+    draw_pending(&view, cx, Switch(1));
+    bounds(cx, "result-loading");
+    assert!(cx.debug_bounds("result-empty").is_none());
+    draw_pending(&view, cx, Switch(3));
+    bounds(cx, "result-empty");
+    assert!(cx.debug_bounds("busy-indicator").is_none());
+    draw_pending(&view, cx, Switch(2));
+    bounds(cx, "result-loading");
+    cx.run_until_parked();
+    bounds(cx, "row-0");
+    assert!(cx.debug_bounds("result-loading").is_none());
+    draw_pending(&view, cx, Refresh);
+    bounds(cx, "row-0");
+    bounds(cx, "busy-indicator");
+    assert!(cx.debug_bounds("result-loading").is_none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("busy-indicator").is_none());
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn welcome_first_connection_and_shortcuts(cx: &mut TestAppContext) {
@@ -2686,7 +2763,10 @@ fn busy_indicator_does_not_request_workspace_frames(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
-            s.busy = Some(Default::default());
+            s.busy = Some(crate::Busy {
+                operation: crate::Operation::Query(s.tab().id),
+                cancel: Default::default(),
+            });
             cx.notify();
         })
     });

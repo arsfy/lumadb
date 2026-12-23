@@ -170,6 +170,7 @@ impl Workspace {
         self.tab_mut().stale = false;
         self.with_database(
             target.clone(),
+            Operation::Query(id),
             cx,
             move |db, flag| {
                 let start = Instant::now();
@@ -830,8 +831,8 @@ impl Workspace {
                 ],
             ),
             Stop => {
-                if let Some(flag) = &self.busy {
-                    flag.store(true, Ordering::Relaxed)
+                if let Some(busy) = &self.busy {
+                    busy.cancel.store(true, Ordering::Relaxed)
                 }
             }
             Format => editor.update(cx, |f, cx| {

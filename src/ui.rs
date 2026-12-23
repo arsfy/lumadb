@@ -379,20 +379,23 @@ impl Workspace {
             } else {
                 ("Connect", Use(target.clone()))
             };
-            let status = if !connected {
+            let connecting = self.connecting() == Some(target);
+            let status = if connecting {
+                "Connecting…".to_owned()
+            } else if !connected {
                 "Disconnected".to_owned()
             } else if target.db.is_empty() {
                 "Connected".to_owned()
             } else {
                 format!("Connected  ·  {}", target.db)
             };
-            let button = if !connected && self.busy.is_some() {
+            let button = if connecting {
                 row()
-                    .gap(px(6.))
+                    .size(px(28.))
+                    .justify_center()
                     .child(spinner(p))
                     .id("connecting")
-                    .text_color(p.dim)
-                    .child("Please wait…")
+                    .debug_selector(|| "welcome-connecting".into())
             } else {
                 primary(label, action, cx)
                     .debug_selector(|| "welcome-primary".into())
@@ -746,6 +749,7 @@ impl Workspace {
     fn sidebar(&self, width: f32, cx: &Cx) -> Div {
         use explorer::{Node, context};
         let p = self.theme;
+        let connecting = self.connecting();
         let filter = self.search.read(cx).value.to_lowercase();
         let search = !filter.is_empty();
         let mut list = col().flex_1().px(px(10.)).id("tree").overflow_y_scroll();
@@ -797,6 +801,9 @@ impl Workspace {
                     )
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(!profile.online, |d| d.text_color(p.dim))
+                    .when(!open && connecting.is_some_and(|t| t.profile == idx), |d| {
+                        d.child(spinner(p))
+                    })
                     .when(profile.ssh.enabled, |d| {
                         d.child(
                             div()
@@ -849,7 +856,11 @@ impl Workspace {
                             k.clone(),
                             1,
                             db,
-                            icon("database", 15., rgb(0xf2aa21)),
+                            if connecting == Some(&t) {
+                                spinner(p)
+                            } else {
+                                icon("database", 15., rgb(0xf2aa21))
+                            },
                             Some(opened),
                             false,
                         )
@@ -1030,6 +1041,15 @@ impl Workspace {
             }
         }
         let profile = self.profile();
+        let status = if connecting == Some(&self.tab().target) {
+            "Connecting…".to_string()
+        } else if !profile.online {
+            "Disconnected".to_string()
+        } else if let Some(s) = self.session() {
+            format!("{} {}", profile.kind, s.version)
+        } else {
+            profile.kind.clone()
+        };
         col()
             .w(px(width))
             .h_full()
@@ -1096,13 +1116,7 @@ impl Workspace {
                     .text_color(p.dim)
                     .text_size(px(12.))
                     .child(dot(if profile.online { p.green } else { p.dim }, 8.))
-                    .child(gap().truncate().child(if !profile.online {
-                        "Disconnected".to_string()
-                    } else if let Some(s) = self.session() {
-                        format!("{} {}", profile.kind, s.version)
-                    } else {
-                        profile.kind.clone()
-                    }))
+                    .child(gap().truncate().child(status))
                     .child(
                         btn(p, "settings-2", "", Info(self.tab().target.profile), cx)
                             .id("connection-info")

@@ -206,6 +206,22 @@ impl Session {
     }
 }
 impl Workspace {
+    fn start_operation(&mut self, operation: Operation) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.busy = Some(Busy {
+            operation,
+            cancel: cancel.clone(),
+        });
+        cancel
+    }
+
+    pub(super) fn connecting(&self) -> Option<&Target> {
+        match &self.busy.as_ref()?.operation {
+            Operation::Connect { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
     pub(super) fn read_session<T: Send + 'static>(
         &mut self,
         target: Target,
@@ -215,6 +231,7 @@ impl Workspace {
     ) {
         self.with_database(
             target,
+            Operation::Metadata,
             cx,
             move |db, cancel| {
                 let value = read(db)?;
@@ -229,6 +246,7 @@ impl Workspace {
     pub(super) fn with_database<T: Send + 'static>(
         &mut self,
         target: Target,
+        operation: Operation,
         cx: &mut Cx,
         work: impl FnOnce(&Database, Arc<AtomicBool>) -> Result<T> + Send + 'static,
         done: impl FnOnce(&mut Self, Result<T>, &mut Cx) + 'static,
@@ -241,8 +259,7 @@ impl Workspace {
         let profile = db
             .is_none()
             .then(|| self.settings.profiles[target.profile].clone());
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.busy = Some(cancel.clone());
+        let cancel = self.start_operation(operation);
         let t = target.clone();
         let task = cx.background_executor().spawn(async move {
             let mut new_session = match profile {
@@ -291,8 +308,10 @@ impl Workspace {
         let p = self.settings.profiles[t.profile].clone();
         let index = t.profile;
         let tab_id = self.tab().id;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.busy = Some(cancel.clone());
+        let cancel = self.start_operation(Operation::Connect {
+            target: t.clone(),
+            tab_id,
+        });
         let task = cx.background_executor().spawn(async move {
             let session = Session::connect(&p, &t, false);
             (t, session)

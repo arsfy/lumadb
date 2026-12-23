@@ -259,6 +259,17 @@ impl Tab {
         }
     }
 }
+enum Operation {
+    Connect { target: Target, tab_id: usize },
+    Query(usize),
+    Metadata,
+}
+
+struct Busy {
+    operation: Operation,
+    cancel: Arc<AtomicBool>,
+}
+
 struct Workspace {
     logos: ui::ProviderLogos,
     settings: Settings,
@@ -285,7 +296,7 @@ struct Workspace {
     grid_menu_anchors: std::rc::Rc<std::cell::Cell<[Point<Pixels>; 2]>>,
     dialog: Option<Dialog>,
     edit: Option<row_edit::Draft>,
-    busy: Option<Arc<AtomicBool>>,
+    busy: Option<Busy>,
     notice: String,
     notice_id: usize,
     theme: Theme,

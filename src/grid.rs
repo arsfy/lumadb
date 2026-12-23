@@ -222,7 +222,24 @@ impl Workspace {
         }
     }
 
-    fn result_bar(&self, width: f32, cx: &Cx) -> Div {
+    fn result_activity(&self) -> Option<&'static str> {
+        let tab = self.tab();
+        match &self.busy.as_ref()?.operation {
+            Operation::Connect { tab_id, .. } if *tab_id == tab.id => Some("Connecting…"),
+            Operation::Query(id) if *id == tab.id => Some(if tab.table.is_some() {
+                "Loading data…"
+            } else {
+                "Running query…"
+            }),
+            // load_active defers a newly selected table until the worker is free.
+            _ if tab.table.is_some() && tab.data.executed.is_empty() && self.profile().online => {
+                Some("Waiting to load data…")
+            }
+            _ => None,
+        }
+    }
+
+    fn result_bar(&self, width: f32, activity: Option<&'static str>, cx: &Cx) -> Div {
         let t = self.tab();
         let p = self.theme;
         let out = &t.data;
@@ -330,23 +347,19 @@ impl Workspace {
                 .child(gap())
                 .child(actions);
         }
-        let label = if self.busy.is_some() {
-            "Running…".into()
+        let label = if let Some(activity) = activity {
+            activity.into()
         } else if error {
             "Query failed".into()
-        } else if out.executed.is_empty() {
-            "Ready".into()
+        } else if out.cols.is_empty() {
+            format!("Success  ·  {:.1} ms", out.elapsed)
         } else {
-            if out.cols.is_empty() {
-                format!("Success  ·  {:.1} ms", out.elapsed)
-            } else {
-                format!(
-                    "{} row{}  ·  {:.1} ms",
-                    out.rows.len(),
-                    if out.rows.len() == 1 { "" } else { "s" },
-                    out.elapsed
-                )
-            }
+            format!(
+                "{} row{}  ·  {:.1} ms",
+                out.rows.len(),
+                if out.rows.len() == 1 { "" } else { "s" },
+                out.elapsed
+            )
         };
         bar.child(section("Results", "table-2", !t.messages, Messages(false)))
             .child(section(
@@ -355,26 +368,23 @@ impl Workspace {
                 t.messages,
                 Messages(true),
             ))
-            .when(
-                error || self.busy.is_some() || !out.executed.is_empty(),
-                |bar| {
-                    bar.child(vline(p)).child(
-                        row()
-                            .gap(px(7.))
-                            .ml(px(5.))
-                            .text_size(px(12.))
-                            .text_color(p.dim)
-                            .child(if self.busy.is_some() {
-                                ui::spinner(p)
-                            } else if error {
-                                icon("circle-exclamation-point", 14., rgb(0xe9505f))
-                            } else {
-                                icon("circle-check", 14., p.green)
-                            })
-                            .child(label),
-                    )
-                },
-            )
+            .when(error || !out.executed.is_empty(), |bar| {
+                bar.child(vline(p)).child(
+                    row()
+                        .gap(px(7.))
+                        .ml(px(5.))
+                        .text_size(px(12.))
+                        .text_color(p.dim)
+                        .child(if activity.is_some() {
+                            ui::spinner(p)
+                        } else if error {
+                            icon("circle-exclamation-point", 14., rgb(0xe9505f))
+                        } else {
+                            icon("circle-check", 14., p.green)
+                        })
+                        .child(label),
+                )
+            })
             .child(gap())
             .child(actions)
             .child(vline(p))
@@ -387,7 +397,7 @@ impl Workspace {
             ))
     }
 
-    fn footer(&self, cx: &Cx) -> Div {
+    fn footer(&self, loading: bool, cx: &Cx) -> Div {
         let p = self.theme;
         let t = self.tab();
         let out = &t.data;
@@ -463,7 +473,7 @@ impl Workspace {
         }
         footer = footer
             .when_else(
-                self.busy.is_some() && t.table.is_some(),
+                loading && t.table.is_some(),
                 |d| d.child(row().size(px(24.)).justify_center().child(ui::spinner(p))),
                 |d| {
                     d.child(button(
@@ -1513,7 +1523,11 @@ impl Workspace {
         if tab.structure {
             return self.structure(width, cx);
         }
-        let mut root = col().flex_1().bg(p.bg).child(self.result_bar(width, cx));
+        let activity = self.result_activity();
+        let mut root = col()
+            .flex_1()
+            .bg(p.bg)
+            .child(self.result_bar(width, activity, cx));
         if !tab.results.is_empty() {
             root = root.child(self.result_tabs(cx));
         }
@@ -1642,16 +1656,34 @@ impl Workspace {
                     .child(btn(p, "x", "", ClearFilter, cx)),
             );
         }
-        if tab.error.is_empty() && out.executed.is_empty() {
+        let empty = tab.error.is_empty() && out.executed.is_empty();
+        if empty {
+            let (selector, glyph, message) = if let Some(label) = activity {
+                ("result-loading", ui::spinner(p).size(px(22.)), label)
+            } else if tab.table.is_some() {
+                let hint = if self.profile().online {
+                    "Refresh to load data"
+                } else {
+                    "Connect to load data"
+                };
+                ("table-empty", icon("table-2", 26., p.dim), hint)
+            } else {
+                (
+                    "result-empty",
+                    icon("square-terminal", 26., p.dim),
+                    "Run a query to see results here",
+                )
+            };
             root = root.child(
                 col()
+                    .debug_selector(move || selector.into())
                     .flex_1()
                     .items_center()
                     .justify_center()
                     .gap(px(10.))
                     .text_color(p.dim)
-                    .child(icon("square-terminal", 26., p.dim))
-                    .child("Run a query to see results here"),
+                    .child(glyph)
+                    .child(message),
             );
         } else if tab.messages || out.cols.is_empty() {
             let (message, sql, color) = if !tab.error.is_empty() {
@@ -1718,7 +1750,9 @@ impl Workspace {
         if tab.log {
             root = root.child(self.sql_log(cx));
         }
-        root.child(self.footer(cx))
+        root.when(!empty || activity.is_none(), |d| {
+            d.child(self.footer(activity.is_some(), cx))
+        })
     }
     fn sql_log(&self, cx: &Cx) -> Div {
         let p = self.theme;
