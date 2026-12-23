@@ -67,6 +67,7 @@ impl Reference {
 pub struct Schema {
     pub namespaces: std::collections::BTreeMap<String, Arc<crate::server::Namespace>>,
     pub columns: std::collections::HashMap<String, Vec<String>>,
+    pub primary_keys: std::collections::HashMap<String, Vec<String>>,
     pub references: std::collections::HashMap<String, Vec<Reference>>,
     pub tables: Vec<String>,
     pub views: Vec<String>,
@@ -393,8 +394,8 @@ pub fn batch_error(cause: anyhow::Error, completed: Vec<Output>) -> anyhow::Erro
 #[derive(Default)]
 pub struct Output {
     pub previous: Vec<Output>,
-    // Reuse a remote table definition only within this result's lifetime.
-    pub model: Option<Arc<crate::schema::Model>>,
+    // Only row editing and paging metadata. The designer owns the table definition.
+    pub grid_metadata: Option<Arc<crate::server::GridMetadata>>,
     // Statements with RETURNING can write data. Refine their results without replaying SQL.
     pub local_rows: Option<Vec<Row>>,
     pub explain: bool,
@@ -615,10 +616,27 @@ pub fn catalog(db: &Connection) -> Result<Schema> {
     }
     // Broken views must not prevent the rest of the database from opening.
     let mut columns =
-        db.prepare("SELECT name FROM pragma_table_xinfo(?1,?2) WHERE hidden<>1 ORDER BY cid")?;
+        db.prepare("SELECT name,pk FROM pragma_table_xinfo(?1,?2) WHERE hidden<>1 ORDER BY cid")?;
     for name in out.tables.iter().chain(&out.views) {
-        if let Ok(rows) = columns.query_map([name.as_str(), "main"], |r| r.get(0)) {
-            out.columns.insert(name.clone(), rows.flatten().collect());
+        if let Ok(rows) = columns.query_map([name.as_str(), "main"], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?))
+        }) {
+            let mut keys = Vec::new();
+            let fields = rows
+                .flatten()
+                .map(|(field, pos)| {
+                    if pos > 0 {
+                        keys.push((pos, field.clone()));
+                    }
+                    field
+                })
+                .collect();
+            if !keys.is_empty() {
+                keys.sort_by_key(|(pos, _)| *pos);
+                out.primary_keys
+                    .insert(name.clone(), keys.into_iter().map(|(_, n)| n).collect());
+            }
+            out.columns.insert(name.clone(), fields);
         }
     }
     // Attached databases share the connection. Read their metadata as part

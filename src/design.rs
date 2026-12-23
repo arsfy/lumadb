@@ -16,9 +16,16 @@ const HEADERS: [&[&str]; 5] = [
         "Name", "Type", "Length", "Decimals", "Not Null", "Key", "Comment",
     ],
     &["Name", "Columns", "Order", "Method"],
-    &["Name", "Columns", "References", "On Update", "On Delete"],
-    &["Name", "Columns", "Order", "Source"],
-    &["Name", "Timing", "Event", "Body"],
+    &[
+        "Name",
+        "Columns",
+        "References",
+        "Referenced columns",
+        "On Update",
+        "On Delete",
+    ],
+    &["Name", "Columns", "Order", "Method"],
+    &["Name", "Timing", "Event", "When", "Body"],
 ];
 type Entry = Item<Input>;
 #[derive(Clone)]
@@ -39,8 +46,8 @@ pub enum Cmd {
     Choose(usize, Prop),
     Set(usize, Prop, String),
     Include(String),
-    PairMenu(usize, Prop),
-    PairCount(Option<usize>),
+    PairMenu(usize, usize, Prop),
+    PairCount(usize, Option<usize>),
 }
 use Cmd::Remove;
 use Cmd::*;
@@ -48,6 +55,7 @@ pub struct Designer {
     base: Model,
     name: Input,
     rows: [Vec<Entry>; 5],
+    base_positions: HashMap<EntityId, usize>,
     section: usize,
     changes_only: bool,
     selected: Option<usize>,
@@ -130,7 +138,7 @@ fn entry(r: &Record, cx: &mut Cx) -> Entry {
                 Name => "Name",
                 Comment => "Add comment",
                 Condition => "Optional SQL condition",
-                Body => "SQL statements inside BEGIN … END",
+                Body => "Enter trigger SQL",
                 DefaultValue => "Enter a value",
                 Expression => "e.g. quantity * price",
                 Columns => "Column names",
@@ -167,9 +175,21 @@ impl Designer {
     fn new(base: Model, cx: &mut Cx) -> Self {
         let name = field(cx, &base.name, "Table name");
         watch_name(&name, cx);
+        let rows: [Vec<Entry>; 5] =
+            std::array::from_fn(|i| base.rows[i].iter().map(|r| entry(r, cx)).collect());
+        let base_positions = rows
+            .iter()
+            .flat_map(|section| {
+                section
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (r.fields[&Name].entity_id(), i))
+            })
+            .collect();
         Self {
             name,
-            rows: std::array::from_fn(|i| base.rows[i].iter().map(|r| entry(r, cx)).collect()),
+            rows,
+            base_positions,
             base,
             section: 0,
             changes_only: false,
@@ -218,19 +238,29 @@ impl Designer {
         let entries = &self.rows[i];
         let base = &self.base.rows[i];
         entries.len() != base.len()
-            || entries.iter().zip(base).any(|(row, old)| {
-                row.key != old.key
-                    || row.required != old.required
-                    || row.auto != old.auto
-                    || row.original != old.original
-                    || row.raw != old.raw
-                    || row.members != old.members
-                    || !row
-                        .fields
-                        .iter()
-                        .map(|(k, v)| (k, v.read(cx).value.trim()))
-                        .eq(old.fields.iter().map(|(k, v)| (k, v.as_str())))
-            })
+            || entries
+                .iter()
+                .zip(base)
+                .any(|(row, old)| Self::changed(row, old, cx))
+    }
+    fn changed(row: &Entry, old: &Record, cx: &App) -> bool {
+        row.key != old.key
+            || row.required != old.required
+            || row.auto != old.auto
+            || row.original != old.original
+            || row.raw != old.raw
+            || row.members != old.members
+            || !row
+                .fields
+                .iter()
+                .map(|(k, v)| (k, v.read(cx).value.trim()))
+                .eq(old.fields.iter().map(|(k, v)| (k, v.as_str())))
+    }
+    pub(super) fn key_position(&self, name: &str, cx: &App) -> Option<usize> {
+        let row = self.rows.get(self.section)?.get(self.selected?)?;
+        value(row, Columns, cx)
+            .split(',')
+            .position(|v| v.trim() == name)
     }
     pub fn dirty(&self, cx: &App) -> bool {
         self.name.read(cx).value.trim() != self.base.name
@@ -260,6 +290,14 @@ impl Designer {
             e.auto &= auto_type(self.base.dialect, value(e, Type, cx))
                 && (single || self.base.dialect.is_some());
         }
+    }
+    fn column_names(&self, cx: &App) -> Vec<String> {
+        self.rows[COL]
+            .iter()
+            .map(|r| value(r, Name, cx).trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect()
     }
     fn choices(&self, k: Prop, s: &Workspace, cx: &App) -> Vec<String> {
         let items: &[_] = match k {
@@ -315,6 +353,8 @@ impl Designer {
             }
             Generated => &["None", "Virtual", "Stored"],
             Order => &["ASC", "DESC"],
+            Method => self.base.index_methods(self.section == UNIQUE),
+            Columns => return self.column_names(cx),
             Timing => &["BEFORE", "AFTER"],
             Event => &["INSERT", "UPDATE", "DELETE"],
             References => {
@@ -327,6 +367,9 @@ impl Designer {
                     tables.push(name.into());
                 }
                 return tables;
+            }
+            OnUpdate | OnDelete if self.base.dialect == Some(server::Dialect::MySql) => {
+                &["NO ACTION", "CASCADE", "RESTRICT", "SET NULL"]
             }
             OnUpdate | OnDelete => &[
                 "NO ACTION",
@@ -341,6 +384,17 @@ impl Designer {
     }
 }
 impl Workspace {
+    fn design_menu(&mut self, w: &Window, items: menu::Entries, current: &str) {
+        self.popup(w, items);
+        if let Some(menu) = &mut self.menu {
+            menu.highlighted = false;
+            if let Some(i) = menu.entries.iter().position(|(v, _)| v == current) {
+                menu.index = i;
+                menu.highlighted = true;
+                menu.scroll.scroll_to_item(i);
+            }
+        }
+    }
     fn referenced_key(
         &self,
         d: &Designer,
@@ -355,13 +409,11 @@ impl Workspace {
                 .map(|f| value(f, Name, cx).to_owned());
         }
         self.session()?
-            .db
-            .as_ref()?
-            .model(table)
-            .ok()?
-            .keys()
+            .schema
+            .primary_keys
+            .get(table)?
             .get(position)
-            .map(|key| key.to_string())
+            .cloned()
     }
     pub(super) fn new_design(&mut self, w: &mut Window, cx: &mut Cx) {
         self.design_in(self.tab().target.clone(), w, cx)
@@ -402,13 +454,9 @@ impl Workspace {
         let Some(table) = self.tab().table.clone() else {
             return;
         };
-        if let Some(model) = self.tab().data.model.as_deref().filter(|m| m.name == table) {
-            self.tab_mut().designer = Some(Designer::new(model.clone(), cx));
-            return;
-        }
         let id = self.tab().id;
         let target = self.tab().target.clone();
-        self.tab_mut().error.clear();
+        self.tab_mut().structure_error.clear();
         self.read_session(
             target.clone(),
             cx,
@@ -417,10 +465,9 @@ impl Workspace {
                 if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == id && t.target == target) {
                     match result {
                         Ok(model) => {
-                            tab.data.model = Some(Arc::new(model.clone()));
                             tab.designer = Some(Designer::new(model, cx));
                         }
-                        Err(e) => tab.error = e.to_string(),
+                        Err(e) => tab.structure_error = e.to_string(),
                     }
                 }
                 if s.tab().id != id || !s.tab().structure {
@@ -527,7 +574,7 @@ impl Workspace {
             }
             Reset => d.widths.retain(|(s, _), _| *s != section),
             Reload if writable && !d.dirty(cx) && !d.creating() => {
-                self.tab_mut().data.model = None;
+                self.tab_mut().data.grid_metadata = None;
                 self.tab_mut().stale = true;
                 self.load_design(cx);
                 return;
@@ -567,7 +614,14 @@ impl Workspace {
                     FK => format!("fk_{table}_{n}"),
                     _ => String::new(),
                 };
-                let e = entry(&Record::new(section, &name), cx);
+                let mut record = Record::new(section, &name);
+                if section == TRIGGER && d.base.dialect == Some(server::Dialect::Postgres) {
+                    record.put(Body, "");
+                }
+                let e = entry(&record, cx);
+                if record.fields.contains_key(&Body) && record.val(Body).is_empty() {
+                    e.fields[&Body].update(cx, |f, _| f.hint = "EXECUTE FUNCTION …".into());
+                }
                 e.fields[&Name].update(cx, |f, _| f.select_all());
                 e.fields[&Name].read(cx).focus.clone().focus(w, cx);
                 d.selected = Some(d.rows[section].len());
@@ -620,15 +674,26 @@ impl Workspace {
                 let items = d
                     .choices(k, self, cx)
                     .into_iter()
-                    .map(|v| (v.clone(), SchemaEdit(Set(i, k, v))))
+                    .map(|v| {
+                        let cmd = if k == Columns {
+                            Include(v.clone())
+                        } else {
+                            Set(i, k, v.clone())
+                        };
+                        (v, SchemaEdit(cmd))
+                    })
                     .collect();
-                self.popup(w, items)
+                self.design_menu(w, items, value(&d.rows[section][i], k, cx));
             }
             Set(i, k, v) => {
                 let e = &d.rows[section][i];
                 let changing_type = k == Type && value(e, Type, cx) != v;
+                let changing_table = k == References && value(e, References, cx) != v;
                 set(e, k, &v, cx);
-                if k == References {
+                if k == Method && v != "BTREE" {
+                    set(e, Order, "ASC", cx);
+                }
+                if changing_table {
                     set(
                         e,
                         RefColumns,
@@ -659,65 +724,53 @@ impl Workspace {
                     d.normalize_keys(cx);
                 }
             }
-            PairMenu(index, k) => {
-                if let Some(i) = d.selected {
-                    let e = &d.rows[FK][i];
-                    let options: Vec<String> = if k == Columns
-                        || value(e, References, cx) == d.name.read(cx).value.trim()
-                    {
-                        d.rows[COL]
-                            .iter()
-                            .map(|r| value(r, Name, cx).to_owned())
-                            .collect()
-                    } else {
-                        self.session()
-                            .and_then(|s| s.db.as_ref())
-                            .and_then(|db| db.columns(value(e, References, cx)).ok())
-                            .unwrap_or_default()
-                    };
-                    self.popup(
-                        w,
-                        options
-                            .into_iter()
-                            .map(|name| {
-                                let mut names = value(e, k, cx)
-                                    .split(',')
-                                    .map(str::trim)
-                                    .collect::<Vec<_>>();
-                                names.resize(names.len().max(index + 1), "");
-                                names[index] = &name;
-                                (name.clone(), SchemaEdit(Set(i, k, names.join(", "))))
-                            })
-                            .collect(),
-                    );
-                }
+            PairMenu(i, index, k) => {
+                d.selected = Some(i);
+                let e = &d.rows[FK][i];
+                let table = value(e, References, cx);
+                let options = if k == Columns || table == d.name.read(cx).value.trim() {
+                    d.column_names(cx)
+                } else {
+                    self.session()
+                        .and_then(|s| s.schema.columns.get(table))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let mut names = value(e, k, cx)
+                    .split(',')
+                    .map(str::trim)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                names.resize(names.len().max(index + 1), String::new());
+                let current = names[index].clone();
+                let items = options
+                    .into_iter()
+                    .map(|name| {
+                        names[index].clone_from(&name);
+                        (name, SchemaEdit(Set(i, k, names.join(", "))))
+                    })
+                    .collect();
+                self.design_menu(w, items, &current);
             }
-            PairCount(remove) => {
-                if let Some(i) = d.selected {
-                    let e = &d.rows[FK][i];
-                    let reference = self
-                        .referenced_key(
-                            &d,
-                            value(e, References, cx),
-                            value(e, Columns, cx).split(',').count(),
-                            cx,
-                        )
-                        .unwrap_or_default();
-                    for (k, default) in [(Columns, String::new()), (RefColumns, reference)] {
-                        let mut fields = value(e, k, cx)
-                            .split(',')
-                            .map(str::trim)
-                            .collect::<Vec<_>>();
-                        if let Some(index) = remove {
-                            if index < fields.len() {
-                                fields.remove(index);
-                            }
-                        } else {
-                            fields.push(&default);
-                        }
-                        let joined = fields.join(", ");
-                        set(e, k, &joined, cx);
+            PairCount(i, remove) => {
+                d.selected = Some(i);
+                let e = &d.rows[FK][i];
+                let count = value(e, Columns, cx).split(',').count();
+                let reference = self
+                    .referenced_key(&d, value(e, References, cx), count, cx)
+                    .unwrap_or_default();
+                for (k, default) in [(Columns, String::new()), (RefColumns, reference)] {
+                    let mut fields = value(e, k, cx)
+                        .split(',')
+                        .map(str::trim)
+                        .collect::<Vec<_>>();
+                    fields.resize(count, "");
+                    if let Some(index) = remove {
+                        fields.remove(index);
+                    } else {
+                        fields.push(&default);
                     }
+                    set(e, k, &fields.join(", "), cx);
                 }
             }
             Include(n) => {
@@ -819,10 +872,10 @@ impl Workspace {
                     .p(px(22.))
                     .gap(px(8.))
                     .when(self.busy.is_some(), |d| d.child(ui::spinner(p)))
-                    .child(if self.tab().error.is_empty() {
+                    .child(if self.tab().structure_error.is_empty() {
                         "Loading structure…".to_string()
                     } else {
-                        self.tab().error.clone()
+                        self.tab().structure_error.clone()
                     }),
             );
         };
@@ -830,9 +883,9 @@ impl Workspace {
         let preview = section == PREVIEW;
         let creating = d.creating();
         let name = d.name.read(cx).value.trim();
-        let changes = (0..d.rows.len())
-            .filter(|&i| d.section_changed(i, cx))
-            .count();
+        let changed: [bool; 5] = std::array::from_fn(|i| d.section_changed(i, cx));
+        let changes = changed.iter().filter(|&&v| v).count();
+        let unsaved = if p.dark { rgb(0x514420) } else { rgb(0xfff2b3) };
         let dirty = changes != 0 || name != d.base.name;
         let mut keys = d.rows[COL]
             .iter()
@@ -854,7 +907,11 @@ impl Workspace {
                     .h(px(26.))
                     .gap(px(8.))
                     .px(px(10.))
-                    .bg(p.input)
+                    .bg(if name != d.base.name {
+                        unsaved
+                    } else {
+                        p.input
+                    })
                     .rounded(px(7.))
                     .border_1()
                     .border_color(p.line)
@@ -924,6 +981,7 @@ impl Workspace {
             tabs = tabs.child(hit(
                 row()
                     .id(("schema-tab", i))
+                    .debug_selector(|| format!("schema-tab-{i}"))
                     .h_full()
                     .flex_none()
                     .gap(px(6.))
@@ -941,7 +999,15 @@ impl Workspace {
                                 .h(px(16.))
                                 .px(px(6.))
                                 .rounded(px(5.))
-                                .bg(if current { p.selected } else { p.head })
+                                .debug_selector(|| format!("design-count-{i}"))
+                                .bg(if changed[i] {
+                                    unsaved
+                                } else if current {
+                                    p.selected
+                                } else {
+                                    p.head
+                                })
+                                .when(changed[i], |r| r.text_color(p.ink))
                                 .text_size(px(11.))
                                 .child(d.rows[i].len().to_string()),
                         )
@@ -1037,7 +1103,13 @@ impl Workspace {
                 .overflow_y_scroll()
                 .overflow_x_scroll()
                 .track_scroll(&d.scroll);
-            let available = width.clamp(800., if section == COL { 1160. } else { 940. });
+            let mysql = d.base.dialect == Some(server::Dialect::MySql);
+            let headers = if section == TRIGGER && mysql {
+                &["Name", "Timing", "Event", "Body"][..]
+            } else {
+                HEADERS[section]
+            };
+            let available = width.clamp(if section == FK { 920. } else { 800. }, 1160.);
             let mut sizes = match section {
                 COL => vec![
                     available * 0.21,
@@ -1048,7 +1120,13 @@ impl Workspace {
                     60.,
                     available * 0.41 - 136.,
                 ],
-                FK => vec![available / 5.; 5],
+                FK => [0.18, 0.16, 0.16, 0.22, 0.14, 0.14]
+                    .map(|v| available * v)
+                    .to_vec(),
+                TRIGGER if mysql => [0.24, 0.15, 0.15, 0.46].map(|v| available * v).to_vec(),
+                TRIGGER => [0.22, 0.14, 0.14, 0.19, 0.31]
+                    .map(|v| available * v)
+                    .to_vec(),
                 _ => vec![
                     available * 0.25,
                     available * 0.3,
@@ -1071,7 +1149,7 @@ impl Workspace {
                 .border_b_1()
                 .border_color(p.line)
                 .font_weight(FontWeight::MEDIUM);
-            for (i, &label) in HEADERS[section].iter().enumerate() {
+            for (i, &label) in headers.iter().enumerate() {
                 let size = sizes[i];
                 header = header.child(
                     row()
@@ -1109,22 +1187,45 @@ impl Workspace {
                 );
             }
             grid = grid.child(header);
+            // Compare surviving rows in their original order so a deletion does not
+            // make every subsequent row look modified.
+            let mut originals = d.rows[section]
+                .iter()
+                .filter_map(|r| d.base_positions.get(&r.fields[&Name].entity_id()).copied())
+                .collect::<Vec<_>>();
+            originals.sort_unstable();
+            let mut originals = originals.into_iter();
             for (i, r) in d.rows[section].iter().enumerate() {
                 let active = d.selected == Some(i);
+                let modified = changed[section]
+                    && d.base_positions
+                        .get(&r.fields[&Name].entity_id())
+                        .is_none_or(|&old| {
+                            originals.next() != Some(old)
+                                || Designer::changed(r, &d.base.rows[section][old], cx)
+                        });
+                let row_height = self.settings.design_row_height();
+                let height = match section {
+                    FK => row_height * value(r, Columns, cx).split(',').count() as f32,
+                    TRIGGER => row_height * if active { 3. } else { 1. },
+                    _ => row_height,
+                };
                 let mut line = row()
                     .id(("design-row", i))
                     .debug_selector(|| format!("design-row-{i}"))
-                    .h(px(self.settings.design_row_height()))
+                    .h(px(height))
                     .w(px(total))
                     .flex_none()
-                    .bg(if active {
+                    .bg(if modified {
+                        unsaved
+                    } else if active {
                         p.selected
                     } else if i % 2 == 0 {
                         p.bg
                     } else {
                         p.alt
                     })
-                    .hover(|s| if active { s } else { s.bg(p.hover) })
+                    .hover(|s| if active || modified { s } else { s.bg(p.hover) })
                     .border_b_1()
                     .border_color(p.grid)
                     .on_mouse_down(
@@ -1252,42 +1353,42 @@ impl Workspace {
                                     )
                             }
                         };
-                    } else {
-                        let v = |k| value(r, k, cx).to_string();
-                        let text = match section {
-                            COL => [
-                                v(Name),
-                                v(Type),
-                                v(Length),
-                                v(Decimals),
-                                if r.required { "✓" } else { "" }.into(),
-                                if r.key > 0 { "PK" } else { "" }.into(),
-                                v(Comment),
-                            ][j]
-                                .clone(),
-                            FK => [
-                                v(Name),
-                                v(Columns),
-                                format!("{} ({})", v(References), v(RefColumns)),
-                                v(OnUpdate),
-                                v(OnDelete),
-                            ][j]
-                                .clone(),
-                            TRIGGER => [v(Name), v(Timing), v(Event), v(Body)][j].clone(),
-                            _ => [
-                                v(Name),
-                                v(Columns),
-                                v(Order),
-                                if section == IDX {
-                                    "B-tree"
+                    } else if section == COL {
+                        let text = match j {
+                            4 => {
+                                if r.required {
+                                    "✓"
                                 } else {
-                                    "Unique index"
+                                    ""
                                 }
-                                .into(),
-                            ][j]
-                                .clone(),
+                            }
+                            5 => {
+                                if r.key > 0 {
+                                    "PK"
+                                } else {
+                                    ""
+                                }
+                            }
+                            _ => value(
+                                r,
+                                [Name, Type, Length, Decimals, Name, Name, Comment][j],
+                                cx,
+                            ),
                         };
-                        cell = cell.px(px(14.)).child(div().truncate().child(text));
+                        cell = cell
+                            .px(px(14.))
+                            .child(div().truncate().child(text.to_owned()));
+                    } else {
+                        let k = match section {
+                            IDX | UNIQUE => [Name, Columns, Order, Method][j],
+                            FK => [Name, Columns, References, RefColumns, OnUpdate, OnDelete][j],
+                            TRIGGER if mysql => [Name, Timing, Event, Body][j],
+                            TRIGGER => [Name, Timing, Event, Condition, Body][j],
+                            _ => unreachable!(),
+                        };
+                        cell = cell
+                            .debug_selector(|| format!("design-{i}-{k:?}"))
+                            .child(d.object_cell(i, k, editable, p, cx));
                     }
                     line = line.child(cell);
                 }
@@ -1318,8 +1419,9 @@ impl Workspace {
                 .children(self.horizontal_scrollbar(&d.scroll, total, width, cx));
             if let Some(i) = d.selected
                 && editable
+                && section == COL
             {
-                root = root.child(d.details(i, p, cx));
+                root = root.child(d.column_details(i, p, cx));
             }
         }
         let error = sql
@@ -1405,7 +1507,7 @@ impl Workspace {
 }
 
 impl Designer {
-    fn details(&self, i: usize, p: Theme, cx: &Cx) -> Div {
+    fn column_details(&self, i: usize, p: Theme, cx: &Cx) -> Div {
         let r = &self.rows[self.section][i];
         let v = |k| value(r, k, cx);
         let label = |text: &'static str, body: Div| {
@@ -1426,16 +1528,7 @@ impl Designer {
                     .px(px(9.))
                     .h(px(28.))
                     .gap(px(8.))
-                    .child(
-                        div().truncate().child(
-                            if k == References && v(k).is_empty() {
-                                "Choose table"
-                            } else {
-                                v(k)
-                            }
-                            .to_owned(),
-                        ),
-                    )
+                    .child(div().truncate().child(v(k).to_owned()))
                     .child(gap())
                     .child(icon("chevron-down", 13., p.dim)),
                 if (k == Generated && r.key > 0) || (k == Mode && v(Generated) != "None") {
@@ -1469,166 +1562,156 @@ impl Designer {
                         .child(gap())
                         .child(btn(p, "x", "", SchemaEdit(Select(None)), cx)),
                 );
-        match self.section {
-            COL => {
-                let generated = v(Generated) != "None";
-                let auto = r.key == 1
-                    && auto_type(self.base.dialect, v(Type))
-                    && self.rows[COL].iter().filter(|c| c.key > 0).count() == 1;
-                detail.child(
-                    line()
-                        .child(
-                            label(
-                                "Default value",
-                                row().gap(px(6.)).child(choice(Mode).flex_none()).child(
-                                    if generated {
-                                        div().flex_1().text_color(p.dim).child("—")
-                                    } else if v(Mode) == "NULL" {
-                                        div().child("NULL")
-                                    } else {
-                                        input(DefaultValue).flex_1()
-                                    },
-                                ),
-                            )
-                            .flex_grow(2.)
-                            .when(generated, |s| s.opacity(0.4)),
-                        )
-                        .when(self.base.dialect.is_none(), |s| {
-                            s.child(label("Collation", choice(Collation)))
-                        })
-                        .when(self.base.dialect == Some(server::Dialect::MySql), |s| {
-                            s.child(label("Collation", input(Collation)))
-                        })
-                        .child(
-                            label("Generated type", choice(Generated))
-                                .when(r.key > 0, |s| s.opacity(0.4)),
-                        )
-                        .child(if generated {
-                            label("Generation expression", input(Expression))
-                        } else {
-                            hit(
-                                row()
-                                    .mt(px(24.))
-                                    .gap(px(7.))
-                                    .when(!auto, |s| s.opacity(0.5))
-                                    .child(ui::checkbox(p, r.auto, !auto))
-                                    .child("Auto Increment"),
-                                if auto { SchemaEdit(Auto) } else { Noop },
-                                cx,
-                            )
-                        }),
-                )
-            }
-            IDX | UNIQUE => {
-                let mut chips = row().gap(px(6.)).id("key-order").overflow_x_scroll();
-                for field in &self.rows[COL] {
-                    let name = value(field, Name, cx);
-                    let order = v(Columns).split(',').position(|x| x.trim() == name);
-                    chips = chips.child(hit(
-                        row()
-                            .flex_none()
-                            .h(px(27.))
-                            .rounded(px(6.))
-                            .px(px(10.))
-                            .bg(p.head)
-                            .border_1()
-                            .border_color(p.line)
-                            .when_some(order, |d, n| {
-                                d.bg(p.selected)
-                                    .text_color(p.blue)
-                                    .child(format!("{}  ", n + 1))
-                            })
-                            .child(name.to_string()),
-                        SchemaEdit(Include(name.into())),
-                        cx,
-                    ));
-                }
-                detail
-                    .child(
-                        line()
-                            .child(label("Name", input(Name)))
-                            .child(label("Order", choice(Order))),
-                    )
-                    .child(div().text_color(p.dim).child("Columns in key order"))
-                    .child(chips)
-            }
-            FK => {
-                let mut pairs = col()
-                    .max_h(px(125.))
-                    .gap(px(8.))
-                    .id("foreign-key-pairs")
-                    .overflow_y_scroll();
-                let count = v(Columns).split(',').count();
-                for index in 0..count {
-                    let choice_at = |k| {
-                        hit(
-                            row()
-                                .h(px(28.))
-                                .bg(p.input)
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(p.line)
-                                .px(px(9.))
-                                .child(
-                                    div().truncate().child(
-                                        v(k).split(',')
-                                            .nth(index)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or("Choose column")
-                                            .to_owned(),
-                                    ),
-                                )
-                                .child(gap())
-                                .child(icon("chevron-down", 13., p.dim)),
-                            SchemaEdit(PairMenu(index, k)),
-                            cx,
-                        )
-                    };
-                    pairs = pairs.child(
-                        line()
-                            .flex_none()
-                            .child(label("Column", choice_at(Columns)))
-                            .child(div().mt(px(22.)).child(icon("chevron-right", 16., p.dim)))
-                            .child(label("Referenced column", choice_at(RefColumns)))
-                            .child(btn(p, "plus", "", SchemaEdit(PairCount(None)), cx).mt(px(22.)))
-                            .when(count > 1, |r| {
-                                r.child(
-                                    btn(p, "trash", "", SchemaEdit(PairCount(Some(index))), cx)
-                                        .mt(px(22.)),
-                                )
-                            })
-                            .child(if index == 0 {
-                                label("On Delete", choice(OnDelete))
-                            } else {
-                                gap()
-                            }),
-                    );
-                }
-                detail
-                    .child(
-                        line()
-                            .child(label("Name", input(Name)))
-                            .child(label("Referenced table", choice(References)))
-                            .child(label("On Update", choice(OnUpdate))),
-                    )
-                    .child(pairs)
-            }
-            _ => detail
-                .child(
-                    line()
-                        .child(label("Name", input(Name)))
-                        .child(label("Timing", choice(Timing)))
-                        .child(label("Event", choice(Event)))
-                        .child(label("When", input(Condition))),
-                )
+        let generated = v(Generated) != "None";
+        let auto = r.key == 1
+            && auto_type(self.base.dialect, v(Type))
+            && self.rows[COL].iter().filter(|c| c.key > 0).count() == 1;
+        detail.child(
+            line()
                 .child(
                     label(
-                        "Body",
-                        row().child(field_box(p, &r.fields[&Body]).h(px(55.))),
+                        "Default value",
+                        row()
+                            .gap(px(6.))
+                            .child(choice(Mode).flex_none())
+                            .child(if generated {
+                                div().flex_1().text_color(p.dim).child("—")
+                            } else if v(Mode) == "NULL" {
+                                div().child("NULL")
+                            } else {
+                                input(DefaultValue).flex_1()
+                            }),
                     )
-                    .flex_none(),
-                ),
+                    .flex_grow(2.)
+                    .when(generated, |s| s.opacity(0.4)),
+                )
+                .when(self.base.dialect.is_none(), |s| {
+                    s.child(label("Collation", choice(Collation)))
+                })
+                .when(self.base.dialect == Some(server::Dialect::MySql), |s| {
+                    s.child(label("Collation", input(Collation)))
+                })
+                .child(
+                    label("Generated type", choice(Generated)).when(r.key > 0, |s| s.opacity(0.4)),
+                )
+                .child(if generated {
+                    label("Generation expression", input(Expression))
+                } else {
+                    hit(
+                        row()
+                            .mt(px(24.))
+                            .gap(px(7.))
+                            .when(!auto, |s| s.opacity(0.5))
+                            .child(ui::checkbox(p, r.auto, !auto))
+                            .child("Auto Increment"),
+                        if auto { SchemaEdit(Auto) } else { Noop },
+                        cx,
+                    )
+                }),
+        )
+    }
+}
+
+fn dropdown(text: &str, hint: &str, cmd: Cmd, p: Theme, cx: &Cx) -> Div {
+    let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+    let anchor = bounds.clone();
+    row()
+        .h_full()
+        .flex_1()
+        .min_w_0()
+        .cursor_pointer()
+        .on_children_prepainted(move |children, _, _| anchor.set(children[0]))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                s.focus.focus(w, cx);
+                s.action(SchemaEdit(cmd.clone()), w, cx);
+                if let Some(menu) = &mut s.menu {
+                    let cell = bounds.get();
+                    let height = f32::from(w.viewport_size().height);
+                    let h = px(menu.panel_height(false, height));
+                    menu.pos = cell.bottom_left();
+                    if cell.bottom() + h > px(height - 8.) && cell.top() >= h + px(8.) {
+                        menu.pos.y = cell.top() - h;
+                    }
+                }
+            }),
+        )
+        .child(
+            row()
+                .size_full()
+                .px(px(12.))
+                .gap(px(5.))
+                .child(
+                    gap()
+                        .truncate()
+                        .text_color(if text.is_empty() { p.dim } else { p.ink })
+                        .child(if text.is_empty() { hint } else { text }.to_owned()),
+                )
+                .child(icon("chevron-down", 13., p.dim)),
+        )
+}
+
+impl Designer {
+    fn object_cell(&self, i: usize, k: Prop, editable: bool, p: Theme, cx: &Cx) -> Div {
+        let r = &self.rows[self.section][i];
+        let text = value(r, k, cx);
+        let plain = |text: &str| {
+            row()
+                .size_full()
+                .px(px(14.))
+                .text_color(p.dim)
+                .child(div().truncate().child(text.to_owned()))
+        };
+        if k == Order && value(r, Method, cx) != "BTREE" {
+            return plain("—");
         }
+        if !editable || (k == Method && self.base.index_methods(self.section == UNIQUE).len() == 1)
+        {
+            return plain(text);
+        }
+        if matches!(k, Name | Condition | Body) {
+            return row().size_full().px(px(12.)).child(r.fields[&k].clone());
+        }
+        if self.section == FK && matches!(k, Columns | RefColumns) {
+            let count = value(r, Columns, cx).split(',').count();
+            let mut pairs = col().size_full();
+            let mut names = text.split(',').map(str::trim);
+            for index in 0..count {
+                let name = names.next().unwrap_or_default();
+                let field = if k == RefColumns && value(r, References, cx).is_empty() {
+                    gap().pl(px(12.)).text_color(p.dim).child("—")
+                } else {
+                    dropdown(name, "Choose column", PairMenu(i, index, k), p, cx)
+                };
+                let mut pair = row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(field.debug_selector(|| format!("pair-{i}-{k:?}-{index}")));
+                if k == RefColumns {
+                    let button = |symbol, remove| {
+                        btn(p, symbol, "", SchemaEdit(PairCount(i, remove)), cx)
+                            .id((symbol, index))
+                            .px(px(4.))
+                            .debug_selector(|| format!("pair-{i}-{index}-{symbol}"))
+                    };
+                    if count > 1 {
+                        pair = pair.child(button("x", Some(index)));
+                    }
+                    if index + 1 == count {
+                        pair = pair.child(button("plus", None));
+                    }
+                }
+                pairs = pairs.child(pair);
+            }
+            return pairs;
+        }
+        let hint = if k == References {
+            "Choose table"
+        } else {
+            "Choose columns"
+        };
+        dropdown(text, hint, Choose(i, k), p, cx)
     }
 }

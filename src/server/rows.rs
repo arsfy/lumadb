@@ -48,7 +48,113 @@ fn projection(sql: &str) -> Option<(String, Vec<String>)> {
         .collect::<Option<Vec<_>>>()?;
     Some((unquote(&c[2]), fields))
 }
+// A result can outlive its designer (or never have one). Only retain the
+// column attributes used to render, order and edit rows, and their links.
+pub(crate) struct GridMetadata {
+    table: String,
+    dialect: Dialect,
+    columns: Vec<GridColumn>,
+    primary: Vec<String>,
+    pub references: Vec<db::Reference>,
+}
+
+struct GridColumn {
+    info: FieldInfo,
+    generated: bool,
+    members: Vec<String>,
+}
+
+impl GridMetadata {
+    fn read(table: &str, dialect: Dialect, fields: Data, links: Option<Data>) -> Result<Self> {
+        let pg = dialect == Postgres;
+        let mut primary = Vec::new();
+        let mut columns = Vec::new();
+        for row in fields.rows {
+            let v = |i| field(&row, i);
+            let name = v(0);
+            let key = v(2).parse::<usize>()?;
+            if key > 0 {
+                primary.push((key, name.to_owned()));
+            }
+            let mut ty = Record::default();
+            ty.put(Type, v(1));
+            let members = match (dialect, v(7)) {
+                (Postgres, "e") => serde_json::from_str(v(8))?,
+                (MySql, "enum") => design::enum_members(v(1)),
+                _ => {
+                    if !pg || v(7) == "builtin" {
+                        design::read_builtin(&mut ty, v(1), pg);
+                    }
+                    Vec::new()
+                }
+            };
+            let generated = v(6) == "1";
+            columns.push(GridColumn {
+                info: FieldInfo {
+                    name: name.into(),
+                    key: key > 0,
+                    automatic: !v(5).is_empty(),
+                    nullable: key == 0 && v(3) == "1",
+                    has_default: v(4) == "1",
+                    readonly: generated
+                        || (pg && v(5) == "a")
+                        || matches!(
+                            ty.val(Type),
+                            "BIT"
+                                | "BLOB"
+                                | "BYTEA"
+                                | "BINARY"
+                                | "VARBINARY"
+                                | "LONGBLOB"
+                                | "MEDIUMBLOB"
+                                | "TINYBLOB"
+                        ),
+                    declared_type: design::type_sql(&ty),
+                    linked: false,
+                },
+                generated,
+                members,
+            });
+        }
+        ensure!(!columns.is_empty(), "Missing table {table}");
+        primary.sort_by_key(|(i, _)| *i);
+        Ok(Self {
+            table: table.into(),
+            dialect,
+            columns,
+            primary: primary.into_iter().map(|(_, name)| name).collect(),
+            references: links.map_or_else(Vec::new, |d| design::references(&d.rows)),
+        })
+    }
+}
+
 impl Server {
+    fn grid_columns_sql(&self, name: &str) -> String {
+        let schema = literal(&self.namespace);
+        let table = literal(name);
+        match self.dialect {
+            Postgres => format!("SELECT a.attname,format_type(a.atttypid,a.atttypmod),
+                coalesce(array_position(k.conkey,a.attnum),0),(NOT a.attnotnull)::int,
+                a.atthasdef::int,a.attidentity,(a.attgenerated<>'')::int,
+                CASE WHEN t.typtype='b' AND t.typnamespace='pg_catalog'::regnamespace
+                     THEN 'builtin' ELSE t.typtype::text END,
+                CASE WHEN t.typtype='e' THEN (SELECT json_agg(enumlabel ORDER BY enumsortorder)
+                     FROM pg_enum WHERE enumtypid=t.oid) END
+                FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                JOIN pg_attribute a ON a.attrelid=c.oid JOIN pg_type t ON t.oid=a.atttypid
+                LEFT JOIN pg_constraint k ON k.conrelid=c.oid AND k.contype='p'
+                WHERE n.nspname={schema} AND c.relname={table} AND a.attnum>0 AND NOT a.attisdropped
+                ORDER BY a.attnum"),
+            MySql => format!("SELECT c.column_name,c.column_type,coalesce(k.ordinal_position,0),
+                c.is_nullable='YES',c.column_default IS NOT NULL,IF(c.extra LIKE '%auto_increment%', 'auto', ''),
+                c.generation_expression<>'',c.data_type
+                FROM information_schema.columns c LEFT JOIN information_schema.key_column_usage k
+                ON k.table_schema=c.table_schema AND k.table_name=c.table_name
+                AND k.column_name=c.column_name AND k.constraint_name='PRIMARY'
+                WHERE c.table_schema={schema} AND c.table_name={table} ORDER BY c.ordinal_position"),
+        }
+    }
+
     pub fn execute(&self, sql: &str, page: Page, cancel: Arc<AtomicBool>) -> Result<Output> {
         self.execute_page(sql, page, cancel, None)
     }
@@ -57,7 +163,7 @@ impl Server {
         sql: &str,
         mut page: Page,
         cancel: Arc<AtomicBool>,
-        cached: Option<Arc<Model>>,
+        cached: Option<Arc<GridMetadata>>,
     ) -> Result<Output> {
         let start = Instant::now();
         let base = db::statement_start(sql).trim_end_matches(';').trim_end();
@@ -68,34 +174,24 @@ impl Server {
         let mut total = None;
         page.size = page.size.max(1);
         // Page simple reads on the server. Do not replay a batch or a writable CTE.
-        let mut model = None;
+        let mut metadata = None;
         let mut described = None;
         if let Some((table, fields)) = &direct {
             self.verify_context()?;
             let table_view = base == db::select(table).trim_end_matches(';');
-            model = cached
-                .filter(|m| m.name == *table && m.dialect == Some(self.dialect))
-                .or_else(|| {
-                    // Editor projections need columns and primary keys, not designer sections.
-                    let fresh = if table_view {
-                        self.model(table)
-                    } else {
-                        self.column_model(table)
-                    };
-                    fresh.ok().map(Arc::new)
-                });
+            metadata = cached.filter(|m| m.table == *table && m.dialect == self.dialect);
             let mut outer = format!("FROM ({base}\n) AS luma_result");
             if !page.filters.is_empty() {
                 // A wildcard already has ordered column names from the catalog.
                 // Reuse them for both the predicate and the empty-result header.
                 let cols = described.insert(
                     if fields == &["*"]
-                        && let Some(m) = &model
+                        && let Some(m) = &metadata
                     {
-                        m.rows[COL]
+                        m.columns
                             .iter()
                             .map(|c| Column {
-                                name: c.val(Name).into(),
+                                name: c.info.name.clone(),
                                 ..Default::default()
                             })
                             .collect()
@@ -106,21 +202,37 @@ impl Server {
                 let expressions = cols.iter().map(|col| ident(&col.name)).collect::<Vec<_>>();
                 outer.push_str(&page.where_sql(&expressions, Some(self.dialect))?);
             }
-            let n: usize = self
-                .run(&format!("SELECT count(*) {outer}"), &cancel)?
-                .first()?
-                .parse()?;
+            // Batch the small grid descriptors with the count on the first page.
+            // Never request indexes, trigger bodies or table DDL on this path.
+            let mut count_sql = String::new();
+            if metadata.is_none() {
+                count_sql.push_str(&self.grid_columns_sql(table));
+                count_sql.push_str("; ");
+                if table_view {
+                    count_sql.push_str(&self.foreign_keys_sql(table, false));
+                    count_sql.push_str("; ");
+                }
+            }
+            count_sql.push_str(&format!("SELECT count(*) {outer}"));
+            let result = self.run(&count_sql, &cancel)?;
+            let n: usize = result.first()?.parse()?;
+            let mut parts = result.previous.into_iter();
+            if let Some(fields) = parts.next() {
+                metadata = GridMetadata::read(table, self.dialect, fields, parts.next())
+                    .ok()
+                    .map(Arc::new);
+            }
             total = Some(n);
             page.index = page.index.min(n.saturating_sub(1) / page.size);
             let mut order = page.order_terms();
             // Give generated table pages a stable order, including ties in a user sort.
             // Never append keys to arbitrary editor SQL with its own ordering.
-            if table_view && let Some(m) = &model {
-                for key in m.keys() {
+            if table_view && let Some(m) = &metadata {
+                for key in &m.primary {
                     if !page
                         .sort
                         .iter()
-                        .any(|(i, _)| m.rows[COL].get(*i).is_some_and(|c| c.val(Name) == key))
+                        .any(|(i, _)| m.columns.get(*i).is_some_and(|c| c.info.name == *key))
                     {
                         order.push(ident(key));
                     }
@@ -188,15 +300,16 @@ impl Server {
             out.page = page;
             out.total = total.unwrap_or(out.rows.len());
             // A concurrent schema change can reorder SELECT * without changing its width.
-            if let Some(model) = model
+            if let Some(grid) = metadata
                 && (fields != ["*"]
-                    || model.rows[COL]
+                    || grid
+                        .columns
                         .iter()
-                        .map(|c| c.val(Name))
+                        .map(|c| c.info.name.as_str())
                         .eq(out.cols.iter().map(|c| c.name.as_str())))
             {
-                self.attach_fields(&mut out, &model, fields);
-                out.model = Some(model);
+                self.attach_fields(&mut out, &grid, fields);
+                out.grid_metadata = Some(grid);
             }
         } else {
             out.total = out.rows.len();
@@ -204,7 +317,7 @@ impl Server {
                 out.refine(page);
             }
         }
-        if self.dialect == Postgres && out.model.is_none() {
+        if self.dialect == Postgres && out.grid_metadata.is_none() {
             self.pg_types(&mut out.cols, &mut HashMap::new())?;
         }
         out.info = if out.cols.is_empty() {
@@ -289,67 +402,46 @@ impl Server {
             })
             .collect()
     }
-    fn attach_fields(&self, out: &mut Output, model: &Model, mut names: Vec<String>) {
+    fn attach_fields(&self, out: &mut Output, grid: &GridMetadata, mut names: Vec<String>) {
         if names == ["*"] {
-            names = model.rows[COL].iter().map(|r| r.val(Name).into()).collect();
+            names = grid.columns.iter().map(|r| r.info.name.clone()).collect();
         }
         if names.len() != out.cols.len() {
             return;
         }
         let mut fields = Vec::new();
         for (col, name) in out.cols.iter_mut().zip(&names) {
-            let Some(f) = model.rows[COL].iter().find(|f| f.val(Name) == name) else {
+            let Some(f) = grid.columns.iter().find(|f| f.info.name == *name) else {
                 return;
             };
-            col.key = f.key > 0;
-            col.ty = design::type_sql(f);
-            col.enum_values = f.members.clone();
-            fields.push(FieldInfo {
-                name: name.clone(),
-                key: col.key,
-                automatic: f.auto,
-                nullable: !f.required && !col.key,
-                has_default: f.val(Mode) != "None",
-                readonly: f.val(Generated) != "None"
-                    || (self.dialect == Postgres && f.raw == "a")
-                    || matches!(
-                        f.val(Type),
-                        "BIT"
-                            | "BLOB"
-                            | "BYTEA"
-                            | "BINARY"
-                            | "VARBINARY"
-                            | "LONGBLOB"
-                            | "MEDIUMBLOB"
-                            | "TINYBLOB"
-                    ),
-                declared_type: col.ty.clone(),
-                linked: false,
-            });
+            col.key = f.info.key;
+            col.ty.clone_from(&f.info.declared_type);
+            col.enum_values.clone_from(&f.members);
+            fields.push(f.info.clone());
         }
-        let keys = model.keys();
+        let keys = &grid.primary;
         if keys.is_empty()
             || fields
                 .iter()
                 .any(|f| f.key && (mysql_binary(&f.declared_type) || f.declared_type == "BYTEA"))
-            || keys.iter().any(|k| !names.iter().any(|n| n == k))
+            || keys.iter().any(|k| !names.contains(k))
             || names.iter().collect::<HashSet<_>>().len() != fields.len()
         {
             return;
         }
-        let insert = model.rows[COL].iter().all(|f| {
-            !f.required
-                || f.auto
-                || f.val(Mode) != "None"
-                || f.val(Generated) != "None"
-                || fields.iter().any(|c| c.name == f.val(Name) && !c.readonly)
+        let insert = grid.columns.iter().all(|f| {
+            f.info.nullable
+                || f.info.automatic
+                || f.info.has_default
+                || f.generated
+                || fields.iter().any(|c| c.name == f.info.name && !c.readonly)
         });
         let ids = out.rows.iter().map(|r| row_id(r, &fields)).collect();
         out.editable = Some(RowSource {
             dialect: Some(self.dialect),
             base: WriteTarget {
-                table: model.name.clone(),
-                primary: keys.into_iter().map(String::from).collect(),
+                table: grid.table.clone(),
+                primary: keys.clone(),
                 ..Default::default()
             },
             fields,

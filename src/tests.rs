@@ -2179,6 +2179,67 @@ fn foreign_key_draft_waits_for_a_table_then_uses_its_primary_key(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn structure_requested_while_first_page_is_pending(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    for (i, cancel) in [(1, false), (2, true)] {
+        cx.update(|w, cx| {
+            view.update(cx, |s, cx| {
+                s.action(Switch(i), w, cx);
+                assert!(s.busy.is_some());
+                if cancel {
+                    s.action(Stop, w, cx);
+                }
+                s.action(Design(true), w, cx);
+                assert!(s.tab().designer.is_none());
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            assert!(s.busy.is_none());
+            assert!(s.tab().structure && s.tab().designer.is_some());
+            assert_eq!(s.tab().data.rows.is_empty(), cancel);
+        });
+    }
+}
+
+#[gpui::test]
+fn data_view_defers_structure_and_keeps_rows_on_structure_failure(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    let total = cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.tab().designer.is_none());
+        assert!(!s.tab().data.rows.is_empty());
+        // Simulate a concurrent schema change after the grid was populated.
+        s.session()
+            .unwrap()
+            .db
+            .as_ref()
+            .unwrap()
+            .local()
+            .unwrap()
+            .execute_batch("ALTER TABLE orders RENAME TO archived_orders")
+            .unwrap();
+        s.tab().data.total
+    });
+    perform(&view, cx, Design(true));
+    cx.update(|_, cx| {
+        let tab = view.read(cx).tab();
+        assert!(tab.designer.is_none() && !tab.structure_error.is_empty());
+    });
+    perform(&view, cx, Design(false));
+    cx.update(|_, cx| {
+        let tab = view.read(cx).tab();
+        assert!(tab.error.is_empty());
+        assert_eq!(tab.data.total, total);
+        assert!(!tab.data.rows.is_empty());
+    });
+}
+
+#[gpui::test]
 fn opening_structure_defers_rows_and_preserves_drafts(cx: &mut TestAppContext) {
     use crate::design::Cmd;
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
@@ -2192,21 +2253,24 @@ fn opening_structure_defers_rows_and_preserves_drafts(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
-    let first = cx.update(|_, cx| {
+    cx.update(|_, cx| {
         let s = view.read(cx);
         assert!(s.tab().designer.is_some());
         assert!(s.tab().data.source.is_empty());
+        assert!(s.tab().data.grid_metadata.is_none());
         assert!(s.session().unwrap().db.is_some());
-        s.tab().data.model.clone().unwrap()
     });
-    perform(&view, cx, SchemaEdit(Cmd::Reload));
+    cx.update(|w, cx| {
+        view.update(cx, |s, cx| {
+            s.action(SchemaEdit(Cmd::Reload), w, cx);
+            assert!(s.busy.is_some() && s.tab().designer.is_none());
+        })
+    });
+    cx.run_until_parked();
     cx.update(|_, cx| {
         let tab = view.read(cx).tab();
         assert!(tab.designer.is_some());
-        assert!(!std::sync::Arc::ptr_eq(
-            &first,
-            tab.data.model.as_ref().unwrap()
-        ));
+        assert!(tab.data.grid_metadata.is_none());
         assert!(tab.data.rows.is_empty());
     });
     perform(&view, cx, Design(false));
@@ -2276,7 +2340,8 @@ fn structure_error_does_not_retry_on_render(cx: &mut TestAppContext) {
         perform(&view, cx, Sidebar);
         cx.update(|_, cx| {
             let s = view.read(cx);
-            assert!(!s.tab().error.is_empty());
+            assert!(!s.tab().structure_error.is_empty());
+            assert!(s.tab().error.is_empty());
             assert!(s.session().unwrap().db.is_some());
             assert!(s.busy.is_none());
         });
@@ -3075,4 +3140,172 @@ fn filter_response_and_paging_never_submit_newer_text(cx: &mut TestAppContext) {
         assert_eq!(s.tab().data.page.index, 0);
         assert_eq!(s.tab().data.total, 0);
     });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn structure_inline_indexes_and_unsaved_rows(cx: &mut TestAppContext) {
+    use crate::design::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(1350.), px(780.)));
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, Design(true));
+    click_control(cx, "schema-tab-1");
+    let yellow = |cx: &mut VisualTestContext, name| {
+        let rect = bounds(cx, name);
+        let theme = cx.update(|_, cx| view.read(cx).theme);
+        if name.starts_with("design-row-") {
+            let bottom = point(rect.center().x, rect.bottom() - px(0.5));
+            assert!(painted_at(cx, bottom, theme.grid));
+        }
+        let tint = gpui::rgb(if theme.dark { 0x514420 } else { 0xfff2b3 });
+        painted_at(cx, rect.center(), tint)
+    };
+    assert!(!yellow(cx, "design-row-0"));
+    let cell = bounds(cx, "design-0-Columns");
+    click_control(cx, "design-0-Columns");
+    assert!(bounds(cx, "menu-label-status").top() >= cell.bottom());
+    click_control(cx, "menu-label-status");
+    bounds(cx, "key-position-1");
+    click_control(cx, "menu-label-id");
+    bounds(cx, "key-position-2");
+    cx.simulate_keystrokes("escape");
+    click_control(cx, "design-0-Order");
+    click_control(cx, "menu-label-DESC");
+    assert!(yellow(cx, "design-row-0"));
+    assert!(yellow(cx, "design-count-1"));
+    assert!(!yellow(cx, "design-row-1"));
+    cx.update(|_, cx| {
+        let sql = view
+            .read(cx)
+            .tab()
+            .designer
+            .as_ref()
+            .unwrap()
+            .preview_sql(cx)
+            .unwrap();
+        assert!(sql.contains(r#""status" DESC, "id" DESC"#), "{sql}");
+    });
+    perform(&view, cx, ToggleTheme);
+    assert!(yellow(cx, "design-row-0"));
+    perform(&view, cx, SchemaEdit(Cmd::Remove));
+    assert!(!yellow(cx, "design-row-0"));
+    assert!(yellow(cx, "design-count-1"));
+    perform(&view, cx, SchemaEdit(Cmd::Discard));
+    assert!(!yellow(cx, "design-count-1"));
+    click_control(cx, "schema-tab-3");
+    perform(&view, cx, SchemaEdit(Cmd::Add));
+    assert!(yellow(cx, "design-row-0"));
+    click_control(cx, "design-0-Columns");
+    click_control(cx, "menu-label-id");
+    cx.simulate_keystrokes("escape");
+    perform(&view, cx, SchemaEdit(Cmd::Apply));
+    perform(&view, cx, SchemaEdit(Cmd::Apply));
+    click_control(cx, "schema-tab-3");
+    assert!(!yellow(cx, "design-row-0"));
+    assert!(!yellow(cx, "design-count-3"));
+    click_control(cx, "schema-tab-0");
+    perform(&view, cx, SchemaEdit(Cmd::Required(2)));
+    assert!(yellow(cx, "design-row-2"));
+    perform(&view, cx, SchemaEdit(Cmd::Required(2)));
+    assert!(!yellow(cx, "design-row-2"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn structure_inline_foreign_keys_and_triggers(cx: &mut TestAppContext) {
+    use crate::design::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(1450.), px(800.)));
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, Design(true));
+    click_control(cx, "schema-tab-2");
+    perform(&view, cx, SchemaEdit(Cmd::Add));
+    for control in [
+        "pair-0-Columns-0",
+        "menu-label-customer_id",
+        "design-0-References",
+        "menu-label-customers",
+        "pair-0-0-plus",
+        "pair-0-Columns-1",
+        "menu-label-status",
+        "pair-0-RefColumns-1",
+        "menu-label-city",
+        "design-0-OnDelete",
+        "menu-label-CASCADE",
+    ] {
+        click_control(cx, control);
+    }
+    let preview = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .tab()
+                .designer
+                .as_ref()
+                .unwrap()
+                .preview_sql(cx)
+                .unwrap()
+        })
+    };
+    let sql = preview(cx);
+    assert!(
+        sql.contains(r#"("customer_id", "status") REFERENCES "customers" ("id", "city")"#),
+        "{sql}"
+    );
+    assert!(sql.contains("ON DELETE CASCADE"));
+    click_control(cx, "pair-0-1-x");
+    assert!(cx.debug_bounds("pair-0-Columns-1").is_none());
+    click_control(cx, "schema-tab-4");
+    perform(&view, cx, SchemaEdit(Cmd::Add));
+    for control in [
+        "design-0-Timing",
+        "menu-label-BEFORE",
+        "design-0-Event",
+        "menu-label-UPDATE",
+        "design-0-Body",
+    ] {
+        click_control(cx, control);
+    }
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("SELECT 123;");
+    let sql = preview(cx);
+    assert!(
+        sql.contains("BEFORE UPDATE") && sql.contains("SELECT 123;"),
+        "{sql}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn structure_inline_postgres_index_method(cx: &mut TestAppContext) {
+    use crate::design::Cmd;
+    let (view, cx) = cx.add_window_view(|w, cx| {
+        let mut settings = crate::fixtures::settings();
+        settings.profiles[0].kind = "PostgreSQL".into();
+        Workspace::from_store((Default::default(), settings), w, cx)
+    });
+    cx.simulate_resize(gpui::size(px(1300.), px(760.)));
+    cx.run_until_parked();
+    perform(&view, cx, NewTable);
+    cx.simulate_input("example");
+    click_control(cx, "schema-tab-1");
+    perform(&view, cx, SchemaEdit(Cmd::Add));
+    click_control(cx, "design-0-Columns");
+    click_control(cx, "menu-label-id");
+    cx.simulate_keystrokes("escape");
+    click_control(cx, "design-0-Method");
+    click_control(cx, "menu-label-HASH");
+    click_control(cx, "design-0-Order");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.menu.is_none());
+        let sql = s.tab().designer.as_ref().unwrap().preview_sql(cx).unwrap();
+        assert!(sql.contains(r#"USING HASH ("id")"#), "{sql}");
+    });
+    click_control(cx, "schema-tab-3");
+    perform(&view, cx, SchemaEdit(Cmd::Add));
+    click_control(cx, "design-0-Method");
+    cx.update(|_, cx| assert!(view.read(cx).menu.is_none()));
 }

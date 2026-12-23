@@ -18,6 +18,7 @@ pub enum Prop {
     Expression,
     Columns,
     Order,
+    Method,
     References,
     RefColumns,
     OnUpdate,
@@ -49,6 +50,7 @@ pub const PREVIEW: usize = 5;
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct Model {
     pub dialect: Option<crate::server::Dialect>,
+    pub mysql_engine: String,
     pub primary_name: String,
     pub references: Vec<crate::db::Reference>,
     pub name: String,
@@ -87,7 +89,7 @@ impl Record {
                 (Generated, "None"),
                 (Expression, ""),
             ],
-            IDX | UNIQUE => &[(Columns, ""), (Order, "ASC")],
+            IDX | UNIQUE => &[(Columns, ""), (Order, "ASC"), (Method, "BTREE")],
             FK => &[
                 (Columns, ""),
                 (References, ""),
@@ -122,6 +124,20 @@ fn quoted(list: &[&str]) -> String {
     list.iter().map(|n| ident(n)).collect::<Vec<_>>().join(", ")
 }
 impl Model {
+    pub fn index_methods(&self, unique: bool) -> &'static [&'static str] {
+        use crate::server::Dialect::*;
+        match self.dialect {
+            Some(Postgres) if !unique => &["BTREE", "HASH", "GIN", "GIST", "SPGIST", "BRIN"],
+            Some(MySql) => match self.mysql_engine.as_str() {
+                "MEMORY" | "HEAP" => &["BTREE", "HASH"],
+                "NDB" | "NDBCLUSTER" if unique => &["BTREE", "HASH"],
+                "" | "INNODB" | "MYISAM" if !unique => &["BTREE", "FULLTEXT", "SPATIAL"],
+                _ => &["BTREE"],
+            },
+            _ => &["BTREE"],
+        }
+    }
+
     pub fn blank() -> Self {
         let mut m = Self::default();
         let mut id = Record::new(COL, "id");
@@ -626,6 +642,7 @@ impl Model {
                         v(Body).trim_end_matches(';')
                     ));
                 } else {
+                    ensure!(v(Method) == "BTREE", "SQLite requires a B-tree index");
                     let keys = names(v(Columns));
                     ensure!(
                         !keys.is_empty()

@@ -758,6 +758,27 @@ impl Workspace {
                 .when(i == menu.index && menu.highlighted, |d| d.bg(p.hover));
             let mut disabled =
                 matches!(a, Noop) || matches!(a, SortBy(None)) && tab.data.page.sort.is_empty();
+            if let SchemaEdit(design::Cmd::Include(name)) = a
+                && let Some(d) = &tab.designer
+            {
+                let position = d.key_position(name, cx);
+                item = item.child(
+                    row()
+                        .size(px(18.))
+                        .flex_none()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(p.line)
+                        .when_some(position, |r, index| {
+                            r.debug_selector(|| format!("key-position-{index}"))
+                                .bg(p.selected)
+                                .text_color(p.blue)
+                                .text_size(px(11.))
+                                .child((index + 1).to_string())
+                        }),
+                );
+            }
             if menu.kind == MenuKind::Columns
                 && let Hide(column) = a
             {

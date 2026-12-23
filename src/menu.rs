@@ -406,7 +406,7 @@ impl Workspace {
                     let links = self
                         .session()
                         .and_then(|s| s.schema.references.get(name))
-                        .or_else(|| out.model.as_ref().map(|m| &m.references));
+                        .or_else(|| out.grid_metadata.as_ref().map(|m| &m.references));
                     if let Some(links) = links {
                         let mut related = Vec::new();
                         for link in links {

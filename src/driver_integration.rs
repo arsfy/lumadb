@@ -617,8 +617,63 @@ fn data_workflow_servers(cx: &mut gpui::TestAppContext) {
             .database_command("CREATE DATABASE lumadb_workflow")
             .unwrap();
         p.databases[0] = "lumadb_workflow".into();
+        index_methods(&p, provider == 1).unwrap();
         data_workflow(cx, p);
     }
+}
+
+fn index_methods(p: &Profile, pg: bool) -> Result<()> {
+    use schema::{IDX, Prop::*, Record};
+    let mut db = Database::connect(p, &p.target(0, &p.databases[0]), false)?;
+    let cases: &[(&str, &str, &[(&str, &str)])] = if pg {
+        &[(
+            "access_types",
+            "(n INT, payload JSONB, location POINT)",
+            &[
+                ("HASH", "n"),
+                ("GIN", "payload"),
+                ("GIST", "location"),
+                ("SPGIST", "location"),
+                ("BRIN", "n"),
+            ],
+        )]
+    } else {
+        &[
+            (
+                "access_types",
+                "(body TEXT, location POINT NOT NULL) ENGINE=InnoDB",
+                &[("FULLTEXT", "body"), ("SPATIAL", "location")],
+            ),
+            (
+                "memory_types",
+                "(n INT) ENGINE=MEMORY",
+                &[("HASH", "n"), ("BTREE", "n")],
+            ),
+        ]
+    };
+    for &(table, definition, methods) in cases {
+        db.write(&format!("CREATE TABLE {table} {definition}"))?;
+        let base = db.model(table)?;
+        let mut draft = base.clone();
+        for &(method, column) in methods {
+            let mut item = Record::new(IDX, &format!("idx_{method}"));
+            item.put(Columns, column);
+            item.put(Method, method);
+            draft.rows[IDX].push(item);
+        }
+        db.apply(&draft, &base)?;
+        let saved = db.model(table)?;
+        for &(method, column) in methods {
+            assert!(
+                saved.rows[IDX]
+                    .iter()
+                    .any(|item| item.val(Method) == method && item.val(Columns) == column),
+                "{method} on {column}"
+            );
+        }
+        db.write(&format!("DROP TABLE {table}"))?;
+    }
+    Ok(())
 }
 
 fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
@@ -709,7 +764,29 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
     cx.update(|_, cx| {
         let t = v.read(cx).tab();
         assert!(t.designer.is_some() && t.data.rows.is_empty());
+        assert_eq!(
+            v.read(cx).session().unwrap().schema.primary_keys["workflow_parents"],
+            ["code", "seq"]
+        );
     });
+    use crate::design::Cmd as EditStructure;
+    for cmd in [
+        EditStructure::Section(schema::FK),
+        EditStructure::Add,
+        EditStructure::Set(0, schema::Prop::References, "workflow_parents".into()),
+        EditStructure::PairCount(0, None),
+        EditStructure::PairMenu(0, 1, schema::Prop::RefColumns),
+    ] {
+        step(cx, SchemaEdit(cmd), 0);
+    }
+    cx.update(|_, cx| {
+        let menu = v.read(cx).menu.as_ref().unwrap();
+        assert!(menu.highlighted);
+        assert_eq!(menu.entries[menu.index].0, "seq");
+    });
+    for cmd in [EditStructure::Discard, EditStructure::Section(schema::COL)] {
+        step(cx, SchemaEdit(cmd), 0);
+    }
     step(cx, Design(false), 3);
     check(cx, 7, &["1", "2", "3"]);
     cx.update(|_, cx| assert_eq!(v.read(cx).tab().data.visible(0, 3), "12.500"));
@@ -777,7 +854,7 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
         Open("".into(), "SELECT * FROM workflow_grid ORDER BY id".into()),
         0,
     );
-    step(cx, RunAll, 4);
+    step(cx, RunAll, 3);
     step(cx, Page(1), 3);
     check(cx, 7, &["4", "5", "6"]);
     step(cx, FilterValue(1, "B".into()), 3);
@@ -805,7 +882,7 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
     step(
         cx,
         Table(target.clone(), "workflow_children".into(), false),
-        if engine == "MySQL" { 8 } else { 7 },
+        3,
     );
     let relation = |cx: &mut gpui::VisualTestContext, r| {
         cx.update(|w, cx| {
@@ -825,6 +902,20 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
     };
     assert!(relation(cx, 1).is_none());
     let jump = relation(cx, 0).expect("composite foreign key");
+    cx.update(|_, cx| {
+        let t = v.read(cx).tab();
+        assert!(t.designer.is_none() && t.data.editable.is_some());
+    });
+    step(cx, Design(true), if engine == "MySQL" { 5 } else { 4 });
+    cx.update(|_, cx| {
+        let t = v.read(cx).tab();
+        let sql = t.designer.as_ref().unwrap().preview_sql(cx).unwrap();
+        assert!(sql.contains("FOREIGN KEY"), "{sql}");
+    });
+    for action in [Design(false), Design(true), Design(false)] {
+        step(cx, action, 0);
+    }
+    check(cx, 2, &["1", "2"]);
     step(cx, jump, 2);
     cx.update(|_, cx| {
         let o = &v.read(cx).tab().data;

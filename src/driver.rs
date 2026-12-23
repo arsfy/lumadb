@@ -61,7 +61,7 @@ impl Database {
         page: Page,
         cancel: Arc<AtomicBool>,
         command: bool,
-        model: Option<Arc<schema::Model>>,
+        metadata: Option<Arc<server::GridMetadata>>,
     ) -> (Result<Output>, bool, bool) {
         match self {
             Self::Local(db) => {
@@ -88,7 +88,7 @@ impl Database {
                 (result, changed, !db.is_autocommit())
             }
             Self::Remote(c) => {
-                let result = c.execute_page(sql, page, cancel, model);
+                let result = c.execute_page(sql, page, cancel, metadata);
                 let changed = c.may_write(sql);
                 (result, changed, c.in_transaction())
             }

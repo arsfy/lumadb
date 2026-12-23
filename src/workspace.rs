@@ -13,7 +13,7 @@ enum RunMode {
 
 impl Tab {
     fn invalidate_model(&mut self, cx: &App) {
-        self.data.model = None;
+        self.data.grid_metadata = None;
         if self.designer.as_ref().is_some_and(|d| !d.dirty(cx)) && self.table.as_deref() != Some("")
         {
             self.designer = None;
@@ -162,8 +162,8 @@ impl Workspace {
             return;
         }
         let id = self.tab().id;
-        let model = if matches!(mode, RunMode::Page | RunMode::Reload | RunMode::Jump(..)) {
-            self.tab().data.model.clone()
+        let metadata = if matches!(mode, RunMode::Page | RunMode::Reload | RunMode::Jump(..)) {
+            self.tab().data.grid_metadata.clone()
         } else {
             None
         };
@@ -180,7 +180,7 @@ impl Workspace {
                     server.verify_context()?;
                 }
                 let (result, changed, transaction) =
-                    db.query(&sql, page, flag, mode == RunMode::Transaction, model);
+                    db.query(&sql, page, flag, mode == RunMode::Transaction, metadata);
                 let elapsed = start.elapsed().as_secs_f64() * 1000.;
                 let schema = if changed { db.catalog().ok() } else { None };
                 Ok((sql, result, schema, elapsed, changed, transaction))
@@ -190,7 +190,7 @@ impl Workspace {
                     Ok(values) => values,
                     Err(e) => {
                         s.toast(e.to_string(), cx);
-                        if s.tab().id != id {
+                        if s.tab().id != id || s.tab().structure {
                             s.load_active(cx);
                         }
                         return;
@@ -637,7 +637,17 @@ impl Workspace {
                 self.load_active(cx);
             }
             NewTable => self.new_design(w, cx),
-            SchemaEdit(cmd) => self.schema_edit(cmd, w, cx),
+            SchemaEdit(cmd) => {
+                if let design::Cmd::Include(name) = &cmd
+                    && let Some(mut menu) = previous_menu
+                    && let Some(i) = menu.entries.iter().position(|(label, _)| label == name)
+                {
+                    menu.index = i;
+                    menu.highlighted = true;
+                    self.menu = Some(menu);
+                }
+                self.schema_edit(cmd, w, cx)
+            }
             Panel(cmd) => self.panel_edit(cmd, w, cx),
             Save if self.tab().structure => self.schema_edit(design::Cmd::Apply, w, cx),
             ViewSql => {

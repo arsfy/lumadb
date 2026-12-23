@@ -2,7 +2,7 @@ use super::*;
 use crate::schema::Prop::Columns;
 use std::collections::BTreeMap;
 
-fn enum_members(decl: &str) -> Vec<String> {
+pub(super) fn enum_members(decl: &str) -> Vec<String> {
     let mut chars = decl.chars().skip_while(|c| *c != '(').skip(1).peekable();
     let mut result = vec![];
     while let Some(c) = chars.next() {
@@ -29,6 +29,23 @@ fn enum_members(decl: &str) -> Vec<String> {
     }
     result
 }
+// Both queries return the same leading columns, ordered by constraint and position.
+pub(super) fn references(rows: &[Row]) -> Vec<db::Reference> {
+    let mut links = BTreeMap::new();
+    for row in rows {
+        links
+            .entry(field(row, 0))
+            .or_insert_with(|| db::Reference {
+                namespace: field(row, 4).into(),
+                table: field(row, 2).into(),
+                columns: vec![],
+            })
+            .columns
+            .push((field(row, 1).into(), field(row, 3).into()));
+    }
+    links.into_values().collect()
+}
+
 impl Server {
     pub fn catalog(&self) -> Result<Schema> {
         let schema = literal(&self.namespace);
@@ -74,15 +91,33 @@ impl Server {
                 s.tables.push(name)
             }
         }
+        // Fetch ordered primary keys with the index list. Foreign key pickers
+        // can then suggest referenced columns without a round trip on click.
         let sql = match self.dialect {
             MySql => format!(
-                "SELECT DISTINCT table_name,index_name FROM information_schema.statistics WHERE table_schema={schema} AND index_name<>'PRIMARY' ORDER BY 1,2"
+                "SELECT DISTINCT table_name,index_name,
+                    IF(index_name='PRIMARY', column_name, NULL),
+                    IF(index_name='PRIMARY', seq_in_index, 0)
+                 FROM information_schema.statistics WHERE table_schema={schema} ORDER BY 1,2,4"
             ),
             Postgres => format!(
-                "SELECT tablename,indexname,indexdef FROM pg_indexes WHERE schemaname={schema} ORDER BY 1,2"
+                "SELECT tablename,indexname,indexdef,0 FROM pg_indexes WHERE schemaname={schema}
+                 UNION ALL SELECT c.relname, k.conname, a.attname, pos
+                 FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid
+                 JOIN pg_namespace n ON c.relnamespace=n.oid
+                 CROSS JOIN LATERAL generate_subscripts(k.conkey,1) pos
+                 JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.conkey[pos]
+                 WHERE n.nspname={schema} AND k.contype='p' ORDER BY 1,2,4"
             ),
         };
         for r in self.raw(&sql)?.rows {
+            if field(&r, 3) != "0" {
+                s.primary_keys
+                    .entry(field(&r, 0).into())
+                    .or_default()
+                    .push(field(&r, 2).into());
+                continue;
+            }
             let index = if self.dialect == MySql {
                 let label = format!("{}.{}", field(&r, 0), field(&r, 1));
                 s.mysql_indexes
@@ -128,11 +163,15 @@ impl Server {
                     LEFT JOIN pg_constraint k ON k.conrelid=c.oid AND k.contype='p'
                     WHERE n.nspname={schema} AND c.relname={table} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum")
         } else {
-            format!("SELECT c.column_name,c.column_type,c.is_nullable='NO',c.column_default,c.extra,c.generation_expression,c.column_comment,c.data_type,coalesce(k.ordinal_position,0),'PRIMARY',c.data_type,c.collation_name
-            FROM information_schema.columns c LEFT JOIN information_schema.key_column_usage k ON k.table_schema=c.table_schema AND k.table_name=c.table_name AND k.column_name=c.column_name AND k.constraint_name='PRIMARY'
+            format!("SELECT c.column_name,c.column_type,c.is_nullable='NO',c.column_default,c.extra,c.generation_expression,c.column_comment,c.data_type,coalesce(k.ordinal_position,0),'PRIMARY',c.data_type,c.collation_name,t.engine
+            FROM information_schema.columns c JOIN information_schema.tables t ON t.table_schema=c.table_schema AND t.table_name=c.table_name
+            LEFT JOIN information_schema.key_column_usage k ON k.table_schema=c.table_schema AND k.table_name=c.table_name AND k.column_name=c.column_name AND k.constraint_name='PRIMARY'
             WHERE c.table_schema={schema} AND c.table_name={table} ORDER BY c.ordinal_position")
         };
         for r in self.raw(&query)?.rows {
+            if !pg && model.rows[COL].is_empty() {
+                model.mysql_engine = field(&r, 12).to_ascii_uppercase();
+            }
             let mut col = Record::new(COL, field(&r, 0));
             col.original = field(&r, 0).into();
             let ty = field(&r, 1);
@@ -189,54 +228,79 @@ impl Server {
         ensure!(!model.rows[COL].is_empty(), "Missing table {name}");
         Ok(model)
     }
-    pub fn model(&self, name: &str) -> Result<Model> {
-        let mut model = self.column_model(name)?;
-        let pg = self.dialect == Postgres;
+    pub(super) fn foreign_keys_sql(&self, name: &str, actions: bool) -> String {
         let schema = literal(&self.namespace);
         let table = literal(name);
-        let indexes = if pg {
-            format!("SELECT i.relname,x.indisunique::int,string_agg(pg_get_indexdef(i.oid,s.i,true),', ' ORDER BY s.i),pg_get_indexdef(i.oid),coalesce(k.conname,'')
-             FROM pg_index x JOIN pg_class c ON c.oid=x.indrelid JOIN pg_namespace n ON c.relnamespace=n.oid JOIN pg_class i ON i.oid=x.indexrelid
-             CROSS JOIN LATERAL generate_series(1,x.indnkeyatts) s(i)
-             LEFT JOIN pg_constraint k ON k.conindid=i.oid AND k.contype='u'
-             WHERE n.nspname={schema} AND c.relname={table} AND NOT x.indisprimary GROUP BY i.oid,x.indisunique,k.conname ORDER BY 1")
-        } else {
-            format!("SELECT index_name,1-non_unique,group_concat(column_name ORDER BY seq_in_index SEPARATOR ', '),'','' FROM information_schema.statistics
-            WHERE table_schema={schema} AND table_name={table} AND index_name<>'PRIMARY' GROUP BY index_name,non_unique ORDER BY 1")
-        };
-        for r in self.raw(&indexes)?.rows {
-            let section = if field(&r, 1) == "1" { UNIQUE } else { IDX };
-            let mut item = Record::new(section, field(&r, 0));
-            item.original = field(&r, 4).into();
-            item.raw = field(&r, 3).into();
-            item.put(Columns, field(&r, 2).replace('"', ""));
-            model.rows[section].push(item);
-        }
-        let fk = if pg {
-            format!("SELECT k.conname,a.attname,r.relname,b.attname,k.confupdtype,k.confdeltype,rn.nspname
+        if self.dialect == Postgres {
+            let rules = if actions {
+                ",k.confupdtype,k.confdeltype"
+            } else {
+                ""
+            };
+            format!("SELECT k.conname,a.attname,r.relname,b.attname,rn.nspname{rules}
           FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_class r ON r.oid=k.confrelid JOIN pg_namespace rn ON rn.oid=r.relnamespace
           CROSS JOIN LATERAL generate_subscripts(k.conkey,1) pos
           JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.conkey[pos]
           JOIN pg_attribute b ON b.attrelid=r.oid AND b.attnum=k.confkey[pos]
           WHERE n.nspname={schema} AND c.relname={table} AND k.contype='f' ORDER BY k.conname,pos")
         } else {
-            format!("SELECT k.constraint_name,k.column_name,k.referenced_table_name,k.referenced_column_name,r.update_rule,r.delete_rule,k.referenced_table_schema
-          FROM information_schema.key_column_usage k JOIN information_schema.referential_constraints r ON r.constraint_schema=k.table_schema AND r.table_name=k.table_name AND r.constraint_name=k.constraint_name
-          WHERE k.table_schema={schema} AND k.table_name={table} ORDER BY k.constraint_name,k.ordinal_position")
+            let (rules, join) = if actions {
+                (
+                    ",r.update_rule,r.delete_rule",
+                    "JOIN information_schema.referential_constraints r ON r.constraint_schema=k.table_schema AND r.table_name=k.table_name AND r.constraint_name=k.constraint_name",
+                )
+            } else {
+                ("", "")
+            };
+            format!("SELECT k.constraint_name,k.column_name,k.referenced_table_name,k.referenced_column_name,k.referenced_table_schema{rules}
+          FROM information_schema.key_column_usage k {join}
+          WHERE k.table_schema={schema} AND k.table_name={table} AND k.referenced_table_name IS NOT NULL ORDER BY k.constraint_name,k.ordinal_position")
+        }
+    }
+    pub fn model(&self, name: &str) -> Result<Model> {
+        let mut model = self.column_model(name)?;
+        let pg = self.dialect == Postgres;
+        let schema = literal(&self.namespace);
+        let table = literal(name);
+        let indexes = if pg {
+            format!("SELECT i.relname,x.indisunique::int,string_agg(pg_get_indexdef(i.oid,s.i,true),', ' ORDER BY s.i),pg_get_indexdef(i.oid),coalesce(k.conname,''),am.amname,
+             CASE WHEN bool_and(pg_index_column_has_property(i.oid,s.i,'desc')) THEN 'DESC'
+                  WHEN bool_or(pg_index_column_has_property(i.oid,s.i,'desc')) THEN 'Mixed' ELSE 'ASC' END
+             FROM pg_index x JOIN pg_class c ON c.oid=x.indrelid JOIN pg_namespace n ON c.relnamespace=n.oid JOIN pg_class i ON i.oid=x.indexrelid
+             JOIN pg_am am ON am.oid=i.relam
+             CROSS JOIN LATERAL generate_series(1,x.indnkeyatts) s(i)
+             LEFT JOIN pg_constraint k ON k.conindid=i.oid AND k.contype='u'
+             WHERE n.nspname={schema} AND c.relname={table} AND NOT x.indisprimary GROUP BY i.oid,x.indisunique,k.conname,am.amname ORDER BY 1")
+        } else {
+            format!("SELECT index_name,1-non_unique,group_concat(column_name ORDER BY seq_in_index SEPARATOR ', '),'','',index_type,
+            CASE WHEN count(distinct collation)>1 THEN 'Mixed' WHEN min(collation)='D' THEN 'DESC' ELSE 'ASC' END
+            FROM information_schema.statistics
+            WHERE table_schema={schema} AND table_name={table} AND index_name<>'PRIMARY' GROUP BY index_name,non_unique,index_type ORDER BY 1")
         };
+        for r in self.raw(&indexes)?.rows {
+            let section = if field(&r, 1) == "1" { UNIQUE } else { IDX };
+            let mut item = Record::new(section, field(&r, 0));
+            item.original = field(&r, 4).into();
+            item.raw = field(&r, 3).into();
+            let method = field(&r, 5).to_ascii_uppercase();
+            item.put(
+                Method,
+                if !pg && method == "RTREE" {
+                    "SPATIAL".into()
+                } else {
+                    method
+                },
+            );
+            item.put(Order, field(&r, 6));
+            item.put(Columns, field(&r, 2).replace('"', ""));
+            model.rows[section].push(item);
+        }
+        let fk = self.foreign_keys_sql(name, true);
         let mut relations = BTreeMap::new();
-        let mut references = BTreeMap::new();
-        for r in self.raw(&fk)?.rows {
+        let keys = self.raw(&fk)?;
+        model.references = references(&keys.rows);
+        for r in keys.rows {
             let key = field(&r, 0);
-            references
-                .entry(key.to_owned())
-                .or_insert_with(|| db::Reference {
-                    namespace: field(&r, 6).into(),
-                    table: field(&r, 2).into(),
-                    columns: vec![],
-                })
-                .columns
-                .push((field(&r, 1).into(), field(&r, 3).into()));
             let item = relations
                 .entry(key.to_owned())
                 .or_insert_with(|| Record::new(FK, key));
@@ -249,7 +313,7 @@ impl Server {
                 fields.push_str(field(&r, i));
                 item.put(k, fields);
             }
-            for (k, i) in [(OnUpdate, 4), (OnDelete, 5)] {
+            for (k, i) in [(OnUpdate, 5), (OnDelete, 6)] {
                 item.put(
                     k,
                     match field(&r, i) {
@@ -264,9 +328,8 @@ impl Server {
             }
         }
         model.rows[FK] = relations.into_values().collect();
-        model.references = references.into_values().collect();
         let triggers = self.raw(&format!(
-            "SELECT trigger_name, action_timing, event_manipulation, action_statement
+            "SELECT trigger_name, action_timing, event_manipulation, action_statement, action_condition
              FROM information_schema.triggers
              WHERE event_object_schema={schema} AND event_object_table={table}
              ORDER BY trigger_name"
@@ -276,6 +339,7 @@ impl Server {
             trigger.put(Timing, field(&r, 1));
             trigger.put(Event, field(&r, 2));
             trigger.put(Body, field(&r, 3));
+            trigger.put(Condition, field(&r, 4));
             model.rows[TRIGGER].push(trigger);
         }
         if !pg {
@@ -463,7 +527,7 @@ fn reset_sequences(table: &str, m: &Model) -> String {
 }
 // format_type places the precision before the zone qualifier. Convert SQL
 // aliases before separating modifiers, leaving quoted and custom names intact.
-fn read_builtin(col: &mut Record, decl: &str, pg: bool) {
+pub(super) fn read_builtin(col: &mut Record, decl: &str, pg: bool) {
     if decl.contains(['"', '\'']) {
         return;
     }
@@ -608,8 +672,16 @@ fn cols(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
-fn fk(c: &Record) -> String {
-    format!(
+fn fk(c: &Record) -> Result<String> {
+    let local = c.val(Columns).split(',');
+    let foreign = c.val(RefColumns).split(',');
+    ensure!(
+        !c.val(References).is_empty()
+            && local.clone().count() == foreign.clone().count()
+            && local.chain(foreign).all(|n| !n.trim().is_empty()),
+        "Choose matching foreign key columns"
+    );
+    Ok(format!(
         "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON UPDATE {} ON DELETE {}",
         ident(c.val(Name)),
         cols(c.val(Columns)),
@@ -617,7 +689,86 @@ fn fk(c: &Record) -> String {
         cols(c.val(RefColumns)),
         c.val(OnUpdate),
         c.val(OnDelete)
-    )
+    ))
+}
+fn index_sql(m: &Model, c: &Record, unique: bool) -> Result<String> {
+    let method = c.val(Method);
+    let pg = m.dialect == Some(Postgres);
+    ensure!(
+        m.index_methods(unique).contains(&method),
+        "Unsupported index method: {method}"
+    );
+    let mut names = HashSet::new();
+    let mut columns = vec![];
+    for name in c.val(Columns).split(',').map(str::trim) {
+        ensure!(
+            !name.is_empty() && names.insert(name),
+            "Choose distinct columns for {}",
+            c.val(Name)
+        );
+        let field = m.rows[COL]
+            .iter()
+            .find(|col| col.val(Name) == name)
+            .with_context(|| format!("Unknown column {name} in {}", c.val(Name)))?;
+        match method {
+            "FULLTEXT" => ensure!(
+                matches!(
+                    field.val(Type),
+                    "CHAR" | "VARCHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT"
+                ),
+                "FULLTEXT requires a text column instead of {name}"
+            ),
+            "SPATIAL" => ensure!(
+                (field.required || field.key != 0)
+                    && matches!(
+                        field.val(Type),
+                        "GEOMETRY"
+                            | "POINT"
+                            | "LINESTRING"
+                            | "POLYGON"
+                            | "MULTIPOINT"
+                            | "MULTILINESTRING"
+                            | "MULTIPOLYGON"
+                            | "GEOMETRYCOLLECTION"
+                    ),
+                "SPATIAL requires a NOT NULL spatial column"
+            ),
+            _ => {}
+        }
+        let mut column = ident(name);
+        if method == "BTREE" {
+            ensure!(
+                matches!(c.val(Order), "ASC" | "DESC"),
+                "Select an order for {}",
+                c.val(Name)
+            );
+            column.push(' ');
+            column.push_str(c.val(Order));
+        }
+        columns.push(column);
+    }
+    if (pg && matches!(method, "HASH" | "SPGIST")) || method == "SPATIAL" {
+        ensure!(columns.len() == 1, "{method} requires a single column");
+    }
+    let kind = match method {
+        "FULLTEXT" => "FULLTEXT ",
+        "SPATIAL" => "SPATIAL ",
+        _ if unique => "UNIQUE ",
+        _ => "",
+    };
+    let mut sql = format!(
+        "CREATE {kind}INDEX {} ON {}",
+        ident(c.val(Name)),
+        ident(&m.name)
+    );
+    if pg {
+        sql.push_str(&format!(" USING {method}"));
+    }
+    sql.push_str(&format!(" ({})", columns.join(", ")));
+    if !pg && m.index_methods(unique).contains(&"HASH") {
+        sql.push_str(&format!(" USING {method}"));
+    }
+    Ok(sql)
 }
 pub fn preview(m: &Model, base: &Model, changes: bool) -> Result<String> {
     let pg = m.dialect == Some(Postgres);
@@ -652,7 +803,9 @@ pub fn preview(m: &Model, base: &Model, changes: bool) -> Result<String> {
             if !keys.is_empty() {
                 defs.push(format!("PRIMARY KEY ({keys})"));
             }
-            defs.extend(m.rows[FK].iter().map(fk));
+            for key in &m.rows[FK] {
+                defs.push(fk(key)?);
+            }
             sql.push(format!(
                 "CREATE TABLE {table} (\n    {}\n)",
                 defs.join(",\n    ")
@@ -776,7 +929,7 @@ pub fn preview(m: &Model, base: &Model, changes: bool) -> Result<String> {
             alter.push(format!("ADD PRIMARY KEY ({keys})"));
         }
         for c in m.rows[FK].iter().filter(|c| !base.rows[FK].contains(c)) {
-            alter.push(format!("ADD {}", fk(c)));
+            alter.push(format!("ADD {}", fk(c)?));
         }
         if !alter.is_empty() {
             sql.push(format!(
@@ -809,36 +962,27 @@ pub fn preview(m: &Model, base: &Model, changes: bool) -> Result<String> {
             let n = ident(c.val(Name));
             if k == TRIGGER {
                 let body = c.val(Body).trim().trim_end_matches(';');
+                ensure!(!body.is_empty(), "Enter a trigger body");
                 if pg {
                     ensure!(
                         body.to_uppercase().starts_with("EXECUTE "),
                         "PostgreSQL triggers require EXECUTE FUNCTION"
                     );
-                    sql.push(format!(
-                        "CREATE TRIGGER {n} {} {} ON {table} FOR EACH ROW {body}",
-                        c.val(Timing),
-                        c.val(Event)
-                    ));
-                } else {
-                    sql.push(format!(
-                        "CREATE TRIGGER {n} {} {} ON {table} FOR EACH ROW {body}",
-                        c.val(Timing),
-                        c.val(Event)
-                    ));
                 }
-            } else if pg && creating && !c.raw.is_empty() {
+                let condition = if pg && !c.val(Condition).is_empty() {
+                    format!(" WHEN ({})", c.val(Condition))
+                } else {
+                    String::new()
+                };
+                sql.push(format!(
+                    "CREATE TRIGGER {n} {} {} ON {table} FOR EACH ROW{condition} {body}",
+                    c.val(Timing),
+                    c.val(Event)
+                ));
+            } else if pg && creating && !c.raw.is_empty() && base.rows[k].contains(c) {
                 sql.push(c.raw.clone());
             } else if pg || !(creating && m == base && !m.ddl.is_empty()) {
-                let columns = c
-                    .val(Columns)
-                    .split(',')
-                    .map(|v| format!("{} {}", ident(v.trim()), c.val(Order)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                sql.push(format!(
-                    "CREATE {}INDEX {n} ON {table} ({columns})",
-                    if k == UNIQUE { "UNIQUE " } else { "" }
-                ));
+                sql.push(index_sql(m, c, k == UNIQUE)?);
             }
         }
     }
@@ -855,6 +999,33 @@ mod tests {
         COL, Model, Postgres, Record, preview, read_builtin, type_sql, validate_modifiers,
     };
     use crate::schema::Prop::{Decimals, Length, Type};
+
+    #[test]
+    fn index_methods_validate_keys_before_writing() {
+        use crate::schema::{
+            IDX,
+            Prop::{Columns, Method},
+        };
+        let mut model = Model::blank();
+        let mut index = Record::new(IDX, "idx_example");
+        index.put(Columns, "id");
+        model.dialect = Some(super::MySql);
+        model.mysql_engine = "INNODB".into();
+        for method in ["FULLTEXT", "SPATIAL", "HASH"] {
+            index.put(Method, method);
+            assert!(super::index_sql(&model, &index, false).is_err());
+        }
+        model.dialect = Some(Postgres);
+        assert!(super::index_sql(&model, &index, true).is_err());
+        index.put(Columns, "id, name");
+        assert!(super::index_sql(&model, &index, false).is_err());
+        index.put(Method, "BRIN");
+        assert!(
+            super::index_sql(&model, &index, false)
+                .unwrap()
+                .ends_with(r#"USING BRIN ("id", "name")"#)
+        );
+    }
 
     #[test]
     fn pg_catalog_types_round_trip() {

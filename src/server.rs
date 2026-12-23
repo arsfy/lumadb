@@ -20,6 +20,7 @@ pub use design::preview;
 pub(crate) use design::temporal;
 pub(crate) use namespace::Namespace;
 mod rows;
+pub(crate) use rows::GridMetadata;
 pub use rows::delete_sql;
 
 static IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
