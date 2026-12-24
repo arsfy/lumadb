@@ -1,6 +1,11 @@
 use super::*;
 
 pub(super) type Entries = Vec<(String, Action)>;
+#[derive(Clone, Copy)]
+pub(super) enum MenuAnchor {
+    Point(Point<Pixels>),
+    Control(Bounds<Pixels>),
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetMenu {
     Editor,
@@ -26,6 +31,57 @@ fn enabled(condition: bool, action: Action) -> Action {
 }
 
 impl Menu {
+    pub fn index_keys(&self) -> bool {
+        self.entries.iter().any(|(_, a)| {
+            matches!(
+                a,
+                SchemaEdit(design::Cmd::Include(_) | design::Cmd::KeyOrder(_, _))
+            )
+        })
+    }
+
+    pub fn panel_bounds(&self, child: bool, width: f32, height: f32) -> Bounds<Pixels> {
+        let margin = 8.;
+        let gap = 4.;
+        let w =
+            (if self.index_keys() { 312_f32 } else { 232_f32 }).min((width - 2. * margin).max(0.));
+        let mut h = self.panel_height(child, height);
+        let (x, y) = match self.anchor {
+            MenuAnchor::Point(pos) => (
+                f32::from(pos.x),
+                f32::from(pos.y) + if self.title.is_some() { gap } else { 0. },
+            ),
+            MenuAnchor::Control(rect) => {
+                let left = f32::from(rect.left());
+                let x = if left + w <= width - margin {
+                    left
+                } else {
+                    f32::from(rect.right()) - w
+                };
+                let top = f32::from(rect.top()) - gap;
+                let bottom = f32::from(rect.bottom()) + gap;
+                let above = top - margin;
+                let below = height - margin - bottom;
+                // Scroll on the roomier side instead of covering the trigger.
+                let y = if h > below && above > below {
+                    h = h.min(above.max(0.));
+                    top - h
+                } else {
+                    h = h.min(below.max(0.));
+                    bottom
+                };
+                (x, y)
+            }
+        };
+        Bounds::new(
+            point(
+                px(x.min(width - w - margin).max(margin)),
+                px(y.min(height - h - margin).max(margin)),
+            ),
+            size(px(w), px(h)),
+        )
+    }
+
     pub fn item_symbol(&self, i: usize, parent: Option<&Menu>) -> Option<&'static str> {
         let (label, action) = &self.entries[i];
         let icon = symbol(label, action);
@@ -192,8 +248,9 @@ pub(super) fn sections(groups: Vec<Entries>) -> (Entries, Vec<usize>) {
 impl Workspace {
     pub(super) fn grouped_menu(&mut self, w: &Window, title: String, groups: Vec<Entries>) {
         let (entries, breaks) = sections(groups);
-        self.popup(w, entries);
+        self.popup(entries);
         if let Some(menu) = self.menu.as_mut() {
+            menu.anchor = MenuAnchor::Point(w.mouse_position());
             menu.title = Some(title);
             menu.breaks = breaks;
             menu.highlighted = false;

@@ -420,7 +420,7 @@ impl Workspace {
         self.reveal_cell(row.unwrap_or(0), column);
         cx.notify();
     }
-    pub(super) fn cell_choices(&mut self, w: &Window) {
+    pub(super) fn cell_choices(&mut self) {
         let Some(edit) = self.edit.as_ref() else {
             return;
         };
@@ -432,7 +432,7 @@ impl Workspace {
             .iter()
             .map(|v| (v.clone(), CellValue(Some(v.clone()))))
             .collect();
-        self.popup(w, entries);
+        self.popup(entries);
     }
     pub(super) fn set_cell(&mut self, val: Option<String>, w: &mut Window, cx: &mut Cx) {
         let Some(edit) = self.edit.as_mut() else {

@@ -392,8 +392,8 @@ impl Designer {
     }
 }
 impl Workspace {
-    fn design_menu(&mut self, w: &Window, items: menu::Entries, current: &str) {
-        self.popup(w, items);
+    fn design_menu(&mut self, items: menu::Entries, current: &str) {
+        self.popup(items);
         if let Some(menu) = &mut self.menu {
             menu.highlighted = false;
             if let Some(i) = menu.entries.iter().position(|(v, _)| v == current) {
@@ -692,7 +692,7 @@ impl Workspace {
                     })
                     .collect();
                 let row = &d.rows[section][i];
-                self.design_menu(w, items, value(row, k, cx));
+                self.design_menu(items, value(row, k, cx));
                 if k == Order
                     && value(row, Columns, cx).contains(',')
                     && let Some(menu) = &mut self.menu
@@ -773,7 +773,7 @@ impl Workspace {
                         (name, SchemaEdit(Set(i, k, names.join(", "))))
                     })
                     .collect();
-                self.design_menu(w, items, &current);
+                self.design_menu(items, &current);
             }
             PairCount(i, remove) => {
                 d.selected = Some(i);
@@ -1620,44 +1620,23 @@ impl Designer {
 }
 
 fn dropdown(text: &str, hint: &str, cmd: Cmd, p: Theme, cx: &Cx) -> Div {
-    let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
-    let anchor = bounds.clone();
-    row()
-        .h_full()
-        .flex_1()
-        .min_w_0()
-        .cursor_pointer()
-        .on_children_prepainted(move |children, _, _| anchor.set(children[0]))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |s, _, w, cx| {
-                cx.stop_propagation();
-                s.focus.focus(w, cx);
-                s.action(SchemaEdit(cmd.clone()), w, cx);
-                if let Some(menu) = &mut s.menu {
-                    let cell = bounds.get();
-                    let height = f32::from(w.viewport_size().height);
-                    let h = px(menu.panel_height(false, height));
-                    menu.pos = cell.bottom_left();
-                    if cell.bottom() + h > px(height - 8.) && cell.top() >= h + px(8.) {
-                        menu.pos.y = cell.top() - h;
-                    }
-                }
-            }),
-        )
-        .child(
-            row()
-                .size_full()
-                .px(px(12.))
-                .gap(px(5.))
-                .child(
-                    gap()
-                        .truncate()
-                        .text_color(if text.is_empty() { p.dim } else { p.ink })
-                        .child(if text.is_empty() { hint } else { text }.to_owned()),
-                )
-                .child(icon("chevron-down", 13., p.dim)),
-        )
+    hit(
+        row()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .px(px(12.))
+            .gap(px(5.))
+            .child(
+                gap()
+                    .truncate()
+                    .text_color(if text.is_empty() { p.dim } else { p.ink })
+                    .child(if text.is_empty() { hint } else { text }.to_owned()),
+            )
+            .child(icon("chevron-down", 13., p.dim)),
+        SchemaEdit(cmd),
+        cx,
+    )
 }
 
 impl Designer {

@@ -295,7 +295,6 @@ struct Workspace {
     menu: Option<Menu>,
     completion: Option<sql::Completion>,
     completion_task: Option<Task<()>>,
-    grid_menu_anchors: std::rc::Rc<std::cell::Cell<[Point<Pixels>; 2]>>,
     dialog: Option<Dialog>,
     edit: Option<row_edit::Draft>,
     busy: Option<Busy>,
@@ -444,7 +443,7 @@ struct Menu {
     child: Option<Box<Menu>>,
     title: Option<String>,
     kind: MenuKind,
-    pos: Point<Pixels>,
+    anchor: menu::MenuAnchor,
     entries: Vec<(String, Action)>,
     index: usize,
 }

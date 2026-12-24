@@ -287,25 +287,21 @@ impl Workspace {
                 self.persist(cx);
             }
             FontMenu => self.popup(
-                w,
                 [12, 13, 14, 15, 16, 18]
                     .into_iter()
                     .map(|n| (format!("{n} px"), FontSize(n - self.settings.font as i32)))
                     .collect(),
             ),
-            Density => self.popup(
-                w,
-                vec![
-                    (
-                        "Standard".into(),
-                        if self.settings.dense { Dense } else { Noop },
-                    ),
-                    (
-                        "Compact".into(),
-                        if self.settings.dense { Noop } else { Dense },
-                    ),
-                ],
-            ),
+            Density => self.popup(vec![
+                (
+                    "Standard".into(),
+                    if self.settings.dense { Dense } else { Noop },
+                ),
+                (
+                    "Compact".into(),
+                    if self.settings.dense { Noop } else { Dense },
+                ),
+            ]),
             Advanced => d.advanced = !d.advanced,
             GroupInput => {
                 let adding = d.fields[2].0 != "New group name";
@@ -327,7 +323,6 @@ impl Workspace {
                 cx.notify();
             }),
             Options(i, opts) => self.popup(
-                w,
                 opts.into_iter()
                     .map(|v| (v.clone(), Panel(Set(i, v))))
                     .collect(),

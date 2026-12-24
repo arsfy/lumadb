@@ -383,6 +383,70 @@ fn grid_tools_stay_separate_when_active(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn dropdowns_follow_controls_instead_of_click_position(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(1380.), px(820.)));
+    cx.run_until_parked();
+    let check = |cx: &mut VisualTestContext, selector, above: bool| {
+        let trigger = bounds(cx, selector);
+        let mut previous = None;
+        for pos in [
+            point(trigger.left() + px(3.), trigger.top() + px(4.)),
+            point(trigger.right() - px(3.), trigger.bottom() - px(4.)),
+        ] {
+            cx.simulate_click(pos, Modifiers::default());
+            cx.run_until_parked();
+            let panel = bounds(cx, "menu-panel");
+            if let Some(first) = previous {
+                assert_eq!(panel, first, "{selector}");
+            }
+            previous = Some(panel);
+            let gap = if above {
+                trigger.top() - panel.bottom()
+            } else {
+                panel.top() - trigger.bottom()
+            };
+            assert!(
+                (gap - px(4.)).abs() <= px(1.),
+                "{selector} {trigger:?} {panel:?}"
+            );
+            assert!(
+                (panel.left() - trigger.left()).abs() <= px(1.)
+                    || (panel.right() - trigger.right()).abs() <= px(1.),
+                "{selector} {trigger:?} {panel:?}"
+            );
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("menu-panel").is_none());
+        }
+    };
+    for selector in [
+        "transaction-trigger",
+        "run-menu",
+        "query-profile",
+        "query-database",
+    ] {
+        check(cx, selector, false);
+    }
+    check(cx, "page-size", true);
+    click_control(cx, "transaction-trigger");
+    click_control(cx, "menu-label-Start Transaction");
+    cx.update(|_, cx| assert!(view.read(cx).session().unwrap().transaction));
+    check(cx, "transaction-trigger", false);
+    click_control(cx, "transaction-trigger");
+    click_control(cx, "menu-label-Roll Back");
+    cx.update(|_, cx| assert!(!view.read(cx).session().unwrap().transaction));
+    perform(&view, cx, Switch(1));
+    check(cx, "transaction-trigger", false);
+    perform(&view, cx, Design(true));
+    check(cx, "transaction-trigger", false);
+    cx.simulate_resize(gpui::size(px(900.), px(480.)));
+    cx.run_until_parked();
+    check(cx, "transaction-trigger", false);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn grid_tools_keep_menu_position_and_skip_hidden_fields(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();

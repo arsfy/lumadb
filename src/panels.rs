@@ -611,9 +611,9 @@ impl Workspace {
         if let Some(menu) = &mut self.menu {
             let width = f32::from(w.viewport_size().width);
             let height = f32::from(w.viewport_size().height);
-            let left = f32::from(menu.pos.x).min(width - 242.);
-            let top =
-                (f32::from(menu.pos.y) + 4.).min(height - menu.panel_height(false, height) - 8.);
+            let bounds = menu.panel_bounds(false, width, height);
+            let left = f32::from(bounds.left());
+            let top = f32::from(bounds.top());
             let offset = menu.breaks.iter().filter(|&&i| i <= menu.index).count() as f32 * 9.;
             let x = if left + 460. > width {
                 left - 228.
@@ -626,14 +626,14 @@ impl Workspace {
                 scroll: ScrollHandle::new(),
                 target: None,
                 breaks,
-                pos: point(
+                anchor: menu::MenuAnchor::Point(point(
                     px(x),
                     px(top
                         + f32::from(menu.scroll.offset().y)
                         + 27.
                         + menu.row_height(false) * menu.index as f32
                         + offset),
-                ),
+                )),
                 entries,
                 index: 0,
                 title: None,
@@ -656,23 +656,15 @@ impl Workspace {
             MenuKind::Columns => Some("Visible columns"),
             MenuKind::Plain => menu.title.as_deref(),
         };
-        let h = menu.panel_height(child, height);
-        let index_keys = menu.entries.iter().any(|(_, a)| {
-            matches!(
-                a,
-                SchemaEdit(design::Cmd::Include(_) | design::Cmd::KeyOrder(_, _))
-            )
-        });
-        let panel_width = if index_keys { 312. } else { 232. };
-        let x = f32::from(menu.pos.x).min(width - panel_width - 10.).max(8.);
-        let y = (f32::from(menu.pos.y) + if heading.is_some() { 4. } else { 0. })
-            .clamp(8., (height - h - 8.).max(8.));
+        let bounds = menu.panel_bounds(child, width, height);
+        let index_keys = menu.index_keys();
         let mut content = col()
             .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(panel_width))
-            .h(px(h))
+            .debug_selector(|| if child { "submenu-panel" } else { "menu-panel" }.into())
+            .left(bounds.left())
+            .top(bounds.top())
+            .w(bounds.size.width)
+            .h(bounds.size.height)
             .bg(p.bar)
             .border_1()
             .border_color(p.line)

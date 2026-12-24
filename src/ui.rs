@@ -179,7 +179,49 @@ pub(super) fn segment(p: Theme, label: &'static str, active: bool) -> Stateful<D
 pub(super) fn vline(p: Theme) -> Div {
     div().w(px(1.)).mx(px(5.)).h(px(14.)).bg(p.line).flex_none()
 }
-pub(super) fn hit<E: InteractiveElement + Styled>(d: E, a: Action, cx: &Cx) -> E {
+pub(super) fn hit<E: InteractiveElement + Styled + ParentElement>(d: E, a: Action, cx: &Cx) -> E {
+    if matches!(
+        a,
+        Transaction
+            | RunMenu
+            | PickProfile
+            | PickDb
+            | PickSchema
+            | SortMenu
+            | Columns
+            | PageMenu
+            | FilterMenu
+            | OperatorMenu
+            | CellChoices
+            | HistoryStatusMenu
+            | HistoryClearMenu
+            | Panel(dialogs::Cmd::Options(..) | dialogs::Cmd::FontMenu | dialogs::Cmd::Density)
+            | SchemaEdit(design::Cmd::Choose(..) | design::Cmd::PairMenu(..))
+    ) {
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let anchor = bounds.clone();
+        // Measure the entire trigger, including its padding, without changing its layout.
+        return d
+            .cursor_pointer()
+            .child(
+                canvas(move |b, _, _| anchor.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    if matches!(a, SchemaEdit(_)) {
+                        s.focus.focus(w, cx);
+                    }
+                    s.action(a.clone(), w, cx);
+                    if let Some(menu) = &mut s.menu {
+                        menu.anchor = menu::MenuAnchor::Control(bounds.get());
+                    }
+                }),
+            );
+    }
     d.cursor_pointer().on_mouse_down(
         MouseButton::Left,
         cx.listener(move |s, _, w, cx| {
@@ -613,6 +655,7 @@ impl Workspace {
                     .child(hit(
                         row()
                             .id("run-menu")
+                            .debug_selector(|| "run-menu".into())
                             .hover(|s| s.bg(rgb(0x136ee2)))
                             .h_full()
                             .px(px(6.))
@@ -677,6 +720,7 @@ impl Workspace {
             Transaction,
             cx,
         )
+        .debug_selector(|| "transaction-trigger".into())
         .when(tx, |d| d.text_color(rgb(0xf7b64c)))
         .child(icon("chevron-down", 12., self.theme.dim))
     }

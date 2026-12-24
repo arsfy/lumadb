@@ -92,7 +92,6 @@ impl Workspace {
             menu: None,
             completion: None,
             completion_task: None,
-            grid_menu_anchors: Default::default(),
             dialog: None,
             edit: None,
             busy: None,
@@ -413,7 +412,7 @@ impl Workspace {
             .push(Tab::new(self.serial, target, &title, &sql, None, cx));
         self.activate(self.tabs.len() - 1, cx);
     }
-    pub(super) fn popup(&mut self, w: &Window, entries: Vec<(String, Action)>) {
+    pub(super) fn popup(&mut self, entries: menu::Entries) {
         if !entries.is_empty() {
             self.menu = Some(Menu {
                 kind: MenuKind::Plain,
@@ -423,7 +422,7 @@ impl Workspace {
                 breaks: vec![],
                 child: None,
                 title: None,
-                pos: w.mouse_position(),
+                anchor: menu::MenuAnchor::Control(Default::default()),
                 entries,
                 index: 0,
             })
@@ -523,7 +522,7 @@ impl Workspace {
         match action {
             Inline(r, c) => self.begin_edit(Some(r), c, w, cx),
             Edit(r, c) => self.begin_edit(r, c, w, cx),
-            CellChoices => self.cell_choices(w),
+            CellChoices => self.cell_choices(),
             CellValue(value) => self.set_cell(value, w, cx),
             PickCell(r, c) => {
                 self.focus.focus(w, cx);
@@ -576,30 +575,24 @@ impl Workspace {
                     self.tab_mut().history = true
                 }
             }
-            HistoryStatusMenu => self.popup(
-                w,
-                vec![
-                    ("All statuses".into(), HistoryFilter(None)),
-                    ("Success".into(), HistoryFilter(Some(false))),
-                    ("Failed".into(), HistoryFilter(Some(true))),
-                ],
-            ),
+            HistoryStatusMenu => self.popup(vec![
+                ("All statuses".into(), HistoryFilter(None)),
+                ("Success".into(), HistoryFilter(Some(false))),
+                ("Failed".into(), HistoryFilter(Some(true))),
+            ]),
             HistoryFilter(status) => {
                 self.tab_mut().history_status = status;
                 self.tab_mut().preview_executed = false;
             }
             HistoryPreview => self.tab_mut().preview_executed = !self.tab().preview_executed,
             HistoryKeep => self.toggle_history(&target, cx),
-            HistoryClearMenu => self.popup(
-                w,
-                vec![
-                    (
-                        "Clear all history for this database".into(),
-                        HistoryRemove(None),
-                    ),
-                    ("Cancel".into(), Noop),
-                ],
-            ),
+            HistoryClearMenu => self.popup(vec![
+                (
+                    "Clear all history for this database".into(),
+                    HistoryRemove(None),
+                ),
+                ("Cancel".into(), Noop),
+            ]),
             HistoryRemove(id) => {
                 if let Some(session) = self.sessions.get_mut(&target) {
                     session.history.retain(|e| id.is_some_and(|id| e.id != id));
@@ -740,7 +733,6 @@ impl Workspace {
                 }
             }
             PickProfile => self.popup(
-                w,
                 self.settings
                     .profiles
                     .iter()
@@ -756,10 +748,9 @@ impl Workspace {
                     .map(|d| (d.clone(), Use(self.profile().target(profile, d))))
                     .collect();
                 entries.push(("+  New Database".into(), Database(profile)));
-                self.popup(w, entries)
+                self.popup(entries)
             }
             PickSchema => self.popup(
-                w,
                 self.session()
                     .map(|s| {
                         s.schemas
@@ -825,23 +816,20 @@ impl Workspace {
                 }
                 self.run(sql, request, RunMode::Editor, cx)
             }
-            RunMenu => self.popup(
-                w,
-                vec![
-                    ("Run Current Statement".into(), RunCurrent),
-                    ("Run All".into(), RunAll),
-                    (
-                        "Run Selection".into(),
-                        if editor.read(cx).selection().trim().is_empty() {
-                            Noop
-                        } else {
-                            RunSelection
-                        },
-                    ),
-                    ("Explain Query Plan".into(), Explain),
-                    ("Format SQL".into(), Format),
-                ],
-            ),
+            RunMenu => self.popup(vec![
+                ("Run Current Statement".into(), RunCurrent),
+                ("Run All".into(), RunAll),
+                (
+                    "Run Selection".into(),
+                    if editor.read(cx).selection().trim().is_empty() {
+                        Noop
+                    } else {
+                        RunSelection
+                    },
+                ),
+                ("Explain Query Plan".into(), Explain),
+                ("Format SQL".into(), Format),
+            ]),
             Stop => {
                 if let Some(busy) = &self.busy {
                     busy.cancel.store(true, Ordering::Relaxed)
@@ -859,17 +847,14 @@ impl Workspace {
                 );
                 f.replace_all(&sql, w, cx)
             }),
-            Transaction => self.popup(
-                w,
-                if self.session().is_some_and(|s| s.transaction) {
-                    vec![
-                        ("Commit".into(), Sql("COMMIT;".into())),
-                        ("Roll Back".into(), Sql("ROLLBACK;".into())),
-                    ]
-                } else {
-                    vec![("Start Transaction".into(), Sql("BEGIN;".into()))]
-                },
-            ),
+            Transaction => self.popup(if self.session().is_some_and(|s| s.transaction) {
+                vec![
+                    ("Commit".into(), Sql("COMMIT;".into())),
+                    ("Roll Back".into(), Sql("ROLLBACK;".into())),
+                ]
+            } else {
+                vec![("Start Transaction".into(), Sql("BEGIN;".into()))]
+            }),
             Sql(sql) => self.run(sql, self.first(), RunMode::Transaction, cx),
             Refresh => {
                 if self.busy.is_none() {
@@ -997,7 +982,7 @@ impl Workspace {
                     .map(|n| (format!("{n} per page"), Limit(n)))
                     .collect();
                 items.push(("Custom…".into(), Limit(0)));
-                self.popup(w, items)
+                self.popup(items)
             }
             Filter(field) => self.open_filter(field, Op::Contains, String::new(), w, cx),
             FilterValue(i, value) => {
@@ -1014,7 +999,6 @@ impl Workspace {
                 self.apply_filter(cx);
             }
             OperatorMenu => self.popup(
-                w,
                 Op::ALL
                     .into_iter()
                     .map(|op| (op.label().into(), SetOperator(op)))
@@ -1074,7 +1058,7 @@ impl Workspace {
                         .enumerate()
                         .map(|(i, c)| (c.name.clone(), FilterField(Some(i)))),
                 );
-                self.popup(w, items)
+                self.popup(items)
             }
             FilterField(field) => {
                 if let Some(f) = self.tab_mut().filter.as_mut() {
@@ -1123,10 +1107,9 @@ impl Workspace {
                     }
                 }
                 items.push(("Clear Sort".into(), SortBy(None)));
-                self.popup(w, items);
+                self.popup(items);
                 if let Some(menu) = &mut self.menu {
                     menu.kind = MenuKind::Sort;
-                    menu.pos = self.grid_menu_anchors.get()[0];
                     menu.index = page
                         .sort
                         .first()
@@ -1168,10 +1151,9 @@ impl Workspace {
                     .collect();
                 items.push(("Show All".into(), ResetColumns));
                 items.push(("Reset Column Widths".into(), ResetWidths));
-                self.popup(w, items);
+                self.popup(items);
                 if let Some(menu) = &mut self.menu {
                     menu.kind = MenuKind::Columns;
-                    menu.pos = self.grid_menu_anchors.get()[1];
                 }
             }
             Hide(i) => {

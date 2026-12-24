@@ -289,7 +289,6 @@ impl Workspace {
             let compact = width < 845.;
             let label = |s: &'static str| if compact { "" } else { s };
             let open = self.menu.as_ref().map(|m| m.kind);
-            let anchors = self.grid_menu_anchors.clone();
             let tool = |symbol: &'static str, name, action, active| {
                 ui::toggle_btn(
                     p,
@@ -329,12 +328,7 @@ impl Workspace {
                                 !t.hidden.is_empty() || open == Some(MenuKind::Columns),
                             )
                             .debug_selector(|| "columns-trigger".into()),
-                        )
-                        .on_children_prepainted(move |buttons, _, _| {
-                            if let [_, sort, columns] = buttons.as_slice() {
-                                anchors.set([sort.bottom_left(), columns.bottom_left()]);
-                            }
-                        }),
+                        ),
                 )
                 .child(vline(p))
                 .child(self.transaction(compact, cx))
