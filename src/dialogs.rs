@@ -433,16 +433,22 @@ impl Workspace {
     }
     fn preferences(&self, d: &Dialog, cx: &Cx) -> Div {
         let p = self.theme;
-        let categories = ["Appearance", "SQL Editor", "Data Grid", "Shortcuts"];
+        let categories = [
+            ("Appearance", "sun"),
+            ("SQL Editor", "square-terminal"),
+            ("Data Grid", "table-2"),
+            ("Shortcuts", "keyboard"),
+        ];
+        let sidebar_width = px(192.);
         let mut side = col()
-            .w(px(160.))
+            .w(sidebar_width)
             .rounded_l(px(16.))
             .h_full()
             .flex_none()
-            .bg(p.head)
+            .bg(if p.dark { p.bg } else { p.head })
             .border_r_1()
-            .border_color(p.line)
-            .px(px(10.))
+            .border_color(p.line.opacity(0.65))
+            .px(px(8.))
             .child(drag(
                 row()
                     .h(px(36.))
@@ -463,29 +469,32 @@ impl Workspace {
             side = side.child(
                 row()
                     .debug_selector(move || format!("prefs-group-{group}"))
-                    .when(index > 0, |r| r.mt(px(12.)))
-                    .h(px(21.))
+                    .when(index > 0, |r| r.mt(px(16.)))
+                    .h(px(28.))
                     .px(px(8.))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.dim)
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.ink.opacity(0.62))
                     .child(group),
             );
             for i in pages {
+                let (name, symbol) = categories[i];
                 let selected = d.page == i;
                 // Keep adjacent hit areas continuous while separating their highlights.
                 let label = row()
                     .w_full()
                     .h(px(30.))
-                    .px(px(12.))
-                    .rounded(px(7.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(10.))
+                    .text_size(px(13.5))
                     .when_else(
                         selected,
-                        |r| r.bg(p.selected).text_color(p.blue),
-                        |r| r.group_hover("pref-item", move |s| s.bg(p.hover)),
+                        |r| r.bg(p.ink.opacity(0.10)),
+                        |r| r.group_hover("pref-item", move |s| s.bg(p.ink.opacity(0.055))),
                     )
-                    .child(categories[i]);
+                    .child(icon(symbol, 16., p.ink).debug_selector(|| format!("pref-icon-{i}")))
+                    .child(name);
                 side = side.child(hit(
                     row()
                         .id(("pref", i))
@@ -693,7 +702,7 @@ impl Workspace {
             }
         }
         row()
-            .w(px(692.))
+            .w(sidebar_width + px(532.))
             .h(px(410.))
             .bg(p.bar)
             .rounded(px(16.))
@@ -710,7 +719,7 @@ impl Workspace {
                             .px(px(22.))
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(categories[d.page]),
+                            .child(categories[d.page].0),
                         cx,
                     ))
                     .child(body)

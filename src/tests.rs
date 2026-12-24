@@ -755,49 +755,6 @@ fn tab_strips_keep_hover_and_selection_aligned(cx: &mut TestAppContext) {
     );
     perform(&view, cx, RunAll);
     check(cx, "result-tab-0", "result-tab-1");
-    perform(&view, cx, Preferences);
-    let first = bounds(cx, "pref-0");
-    let general = bounds(cx, "prefs-group-General");
-    let workspace = bounds(cx, "prefs-group-Workspace");
-    let close = bounds(cx, "prefs-close");
-    assert!((px(0.)..=px(10.)).contains(&(general.top() - close.bottom())));
-    assert_eq!(general.bottom(), first.top());
-    assert_eq!(first.bottom(), bounds(cx, "pref-3").top());
-    assert!(bounds(cx, "pref-3").bottom() < workspace.top());
-    assert_eq!(workspace.bottom(), bounds(cx, "pref-1").top());
-    assert_eq!(bounds(cx, "pref-1").bottom(), bounds(cx, "pref-2").top());
-    let theme = cx.update(|_, cx| view.read(cx).theme);
-    for (upper, lower) in [("pref-0", "pref-3"), ("pref-1", "pref-2")] {
-        click_control(cx, upper);
-        let selected = bounds(cx, upper);
-        let next = bounds(cx, lower);
-        let edge = point(next.center().x, next.top() + px(1.));
-        cx.simulate_mouse_move(edge, None, Modifiers::default());
-        cx.run_until_parked();
-        assert!(painted_at(cx, selected.center(), theme.selected));
-        assert!(painted_at(cx, next.center(), theme.hover));
-        assert!(!painted_at(cx, edge, theme.hover));
-        assert!(!painted_at(
-            cx,
-            point(edge.x, selected.bottom() - px(1.)),
-            theme.selected
-        ));
-    }
-    for (selector, page) in [("pref-3", 3), ("pref-1", 1), ("pref-2", 2), ("pref-0", 0)] {
-        click_control(cx, selector);
-        assert_eq!(first, bounds(cx, "pref-0"));
-        cx.update(|_, cx| assert_eq!(view.read(cx).dialog.as_ref().unwrap().page, page));
-    }
-    for (selector, theme) in [
-        ("scheme-Light", Some(false)),
-        ("scheme-Dark", Some(true)),
-        ("scheme-System", None),
-    ] {
-        click_control(cx, selector);
-        cx.update(|_, cx| assert_eq!(view.read(cx).settings.dark, theme));
-    }
-    click_control(cx, "prefs-close");
-    cx.update(|_, cx| assert!(view.read(cx).dialog.is_none()));
     perform(&view, cx, NewConnection);
     perform(&view, cx, Provider(1));
     check(cx, "connection-tab-0", "connection-tab-1");
@@ -823,6 +780,66 @@ fn tab_strips_keep_hover_and_selection_aligned(cx: &mut TestAppContext) {
     assert!(scrolled.top() < before.top() && form.contains(&scrolled.center()));
     click_control(cx, "connection-tab-0");
     assert_eq!(bounds(cx, "connection-tab-0"), scrolled);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn preferences_sidebar_keeps_rows_aligned_across_themes(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.run_until_parked();
+    perform(&view, cx, Preferences);
+    let first = bounds(cx, "pref-0");
+    let general = bounds(cx, "prefs-group-General");
+    let workspace = bounds(cx, "prefs-group-Workspace");
+    let close = bounds(cx, "prefs-close");
+    assert!((px(0.)..=px(10.)).contains(&(general.top() - close.bottom())));
+    assert_eq!(general.bottom(), first.top());
+    assert_eq!(first.bottom(), bounds(cx, "pref-3").top());
+    assert!(bounds(cx, "pref-3").bottom() < workspace.top());
+    assert_eq!(workspace.bottom(), bounds(cx, "pref-1").top());
+    assert_eq!(bounds(cx, "pref-1").bottom(), bounds(cx, "pref-2").top());
+    for (scheme, dark) in [("scheme-Dark", true), ("scheme-Light", false)] {
+        click_control(cx, "pref-0");
+        click_control(cx, scheme);
+        let theme = cx.update(|_, cx| view.read(cx).theme);
+        assert_eq!(theme.dark, dark);
+        let active = theme.ink.opacity(0.10);
+        let hover = theme.ink.opacity(0.055);
+        for (upper, lower) in [("pref-0", "pref-3"), ("pref-1", "pref-2")] {
+            click_control(cx, upper);
+            let selected = bounds(cx, upper);
+            let next = bounds(cx, lower);
+            let edge = point(next.center().x, next.top() + px(1.));
+            cx.simulate_mouse_move(edge, None, Modifiers::default());
+            cx.run_until_parked();
+            assert!(painted_at(cx, selected.center(), active));
+            assert!(painted_at(cx, next.center(), hover));
+            assert!(!painted_at(cx, edge, hover));
+            assert!(!painted_at(
+                cx,
+                point(edge.x, selected.bottom() - px(1.)),
+                active
+            ));
+        }
+    }
+    for (selector, glyph, page) in [
+        ("pref-3", "pref-icon-3", 3),
+        ("pref-1", "pref-icon-1", 1),
+        ("pref-2", "pref-icon-2", 2),
+        ("pref-0", "pref-icon-0", 0),
+    ] {
+        let icon = bounds(cx, glyph);
+        assert_eq!(icon.left(), first.left() + px(8.));
+        assert_eq!(icon.center().y, bounds(cx, selector).center().y);
+        click_control(cx, selector);
+        assert_eq!(first, bounds(cx, "pref-0"));
+        cx.update(|_, cx| assert_eq!(view.read(cx).dialog.as_ref().unwrap().page, page));
+    }
+    click_control(cx, "scheme-System");
+    cx.update(|_, cx| assert_eq!(view.read(cx).settings.dark, None));
+    click_control(cx, "prefs-close");
+    cx.update(|_, cx| assert!(view.read(cx).dialog.is_none()));
 }
 
 #[cfg(debug_assertions)]
@@ -3450,7 +3467,7 @@ fn dialog_animation_finishes_and_respects_reduced_motion(cx: &mut TestAppContext
         cx.simulate_mouse_move(tab, None, Modifiers::default());
         cx.run_until_parked();
         let theme = cx.update(|_, cx| view.read(cx).theme);
-        assert!(painted_at(cx, tab, theme.hover));
+        assert!(painted_at(cx, tab, theme.ink.opacity(0.055)));
         perform(&view, cx, Cancel);
     }
 }
