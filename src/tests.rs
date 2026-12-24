@@ -29,9 +29,9 @@ fn loading_database_and_first_query(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     draw_pending(&view, cx, Connect(0));
-    bounds(cx, "welcome-connecting");
+    bounds(cx, "profile-connecting-0");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("welcome-connecting").is_none());
+    assert!(cx.debug_bounds("profile-connecting-0").is_none());
 
     perform(&view, cx, Open("Test".into(), "SELECT 1".into()));
     bounds(cx, "result-empty");
@@ -120,25 +120,21 @@ fn welcome_first_connection_and_shortcuts(cx: &mut TestAppContext) {
 fn welcome_connect_then_open_query(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|w, cx| {
         let mut settings = crate::fixtures::settings();
-        settings.dark = Some(true);
-        let profile = &mut settings.profiles[0];
-        profile.online = false;
-        profile.name = "Long connection name ".repeat(12);
+        settings.profiles[0].online = false;
         Workspace::from_store((Default::default(), settings), w, cx)
     });
     cx.simulate_resize(gpui::size(px(800.), px(510.)));
     cx.run_until_parked();
-    let card = bounds(cx, "welcome-connection");
-    let connect = bounds(cx, "welcome-primary");
-    assert!(card.contains(&connect.center()));
-    assert!(connect.right() < card.right());
-    assert!(card.bottom() < bounds(cx, "welcome-New Query").top());
-    click_control(cx, "welcome-primary");
+    assert!(cx.debug_bounds("welcome-connection").is_none());
+    assert!(cx.debug_bounds("welcome-primary").is_none());
+    assert!(cx.debug_bounds("welcome-New Table").is_none());
+    assert!(bounds(cx, "welcome-New Query").bottom() < bounds(cx, "welcome-New Connection").top());
+    perform(&view, cx, Connect(0));
     cx.update(|_, cx| assert!(view.read(cx).session().is_some()));
     perform(&view, cx, ToggleTheme);
-    assert_eq!(bounds(cx, "welcome-connection"), card);
-    assert!(card.bottom() < bounds(cx, "welcome-New Table").top());
-    click_control(cx, "welcome-primary");
+    assert!(cx.debug_bounds("welcome-connection").is_none());
+    assert!(bounds(cx, "welcome-New Query").bottom() < bounds(cx, "welcome-New Table").top());
+    click_control(cx, "welcome-New Query");
     bounds(cx, "sql-editor");
     cx.update(|_, cx| assert!(view.read(cx).session().is_some()));
 }
@@ -632,6 +628,75 @@ fn create_and_alter_table(cx: &mut TestAppContext) {
     perform(&view, cx, Submit);
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.total, 0));
 }
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn connection_error_layout(cx: &mut TestAppContext) {
+    use crate::dialogs::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(820.), px(490.)));
+    cx.run_until_parked();
+    perform(&view, cx, NewConnection);
+    perform(&view, cx, Provider(1));
+    perform(&view, cx, Panel(Cmd::Advanced));
+    bounds(cx, "profile-form-info");
+    let footer = bounds(cx, "connection-footer");
+    perform(&view, cx, Panel(Cmd::Set(4, "0".into())));
+    perform(&view, cx, Check);
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).dialog.as_ref().unwrap().error,
+            "Port must be between 1 and 65535"
+        )
+    });
+    assert!(cx.debug_bounds("profile-form-info").is_none());
+    let short = bounds(cx, "connection-error");
+    assert!(
+        short.size.height >= px(40.) && short.size.height < px(50.),
+        "{short:?}"
+    );
+    assert_eq!(bounds(cx, "connection-footer"), footer);
+    let error = "error communicating with database: Connection refused (os error 61) ".repeat(28);
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.dialog.as_mut().unwrap().error = error.clone();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    for _ in 0..2 {
+        let frame = bounds(cx, "dialog-frame");
+        let form = bounds(cx, "connection-form");
+        let alert = bounds(cx, "connection-error");
+        assert!(frame.top() >= px(0.) && frame.bottom() <= px(490.));
+        assert!(form.size.height > px(0.) && form.bottom() <= alert.top());
+        assert!(
+            alert.size.height > short.size.height && alert.size.height <= px(116.),
+            "{alert:?}"
+        );
+        assert_eq!(alert.left() - frame.left(), px(22.));
+        assert_eq!(frame.right() - alert.right(), px(22.));
+        assert_eq!(footer.top() - alert.bottom(), px(14.));
+        assert_eq!(bounds(cx, "connection-footer"), footer);
+        assert!(alert.contains(&bounds(cx, "copy-connection-error").center()));
+        perform(&view, cx, ToggleTheme);
+    }
+    let message = bounds(cx, "connection-error-text");
+    let alert = bounds(cx, "connection-error");
+    cx.simulate_event(gpui::ScrollEvent {
+        position: alert.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-72.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(bounds(cx, "connection-error-text").top() < message.top());
+    assert_eq!(bounds(cx, "connection-error"), alert);
+    click_control(cx, "copy-connection-error");
+    cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), error));
+    perform(&view, cx, Panel(Cmd::Category(1)));
+    bounds(cx, "profile-form-info");
+    assert!(cx.debug_bounds("connection-error").is_none());
+}
+
 #[gpui::test]
 fn connections_and_preferences(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
@@ -3140,6 +3205,64 @@ fn filter_response_and_paging_never_submit_newer_text(cx: &mut TestAppContext) {
         assert_eq!(s.tab().data.page.index, 0);
         assert_eq!(s.tab().data.total, 0);
     });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn structure_inline_mixed_index_order(cx: &mut TestAppContext) {
+    use crate::design::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(1350.), px(780.)));
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, Design(true));
+    click_control(cx, "schema-tab-1");
+    let verify = |cx: &mut VisualTestContext, expected: &str| {
+        cx.update(|_, cx| {
+            let sql = view
+                .read(cx)
+                .tab()
+                .designer
+                .as_ref()
+                .unwrap()
+                .preview_sql(cx)
+                .unwrap();
+            assert!(sql.contains(expected), "{sql}");
+        });
+    };
+    click_control(cx, "design-0-Columns");
+    click_control(cx, "menu-label-status");
+    click_control(cx, "index-order-status-DESC");
+    click_control(cx, "menu-label-id");
+    verify(cx, r#"("created_at" ASC, "status" DESC, "id" ASC)"#);
+    click_control(cx, "menu-label-created_at");
+    verify(cx, r#"("status" DESC, "id" ASC)"#);
+    cx.simulate_keystrokes("escape");
+    click_control(cx, "design-0-Order");
+    click_control(cx, "index-order-id-DESC");
+    verify(cx, r#"("status" DESC, "id" DESC)"#);
+    cx.simulate_keystrokes("left");
+    verify(cx, r#"("status" DESC, "id" ASC)"#);
+    cx.simulate_keystrokes("escape");
+    perform(&view, cx, SchemaEdit(Cmd::Apply));
+    perform(&view, cx, SchemaEdit(Cmd::Apply));
+    click_control(cx, "schema-tab-1");
+    click_control(cx, "design-0-Order");
+    let dirty = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.read(cx).tab().designer.as_ref().unwrap().dirty(cx))
+    };
+    assert!(!dirty(cx));
+    let selected = cx.update(|_, cx| view.read(cx).theme.selected);
+    for name in ["index-order-status-DESC", "index-order-id-ASC"] {
+        let p = bounds(cx, name).center();
+        assert!(painted_at(cx, p, selected));
+    }
+    click_control(cx, "index-order-id-DESC");
+    assert!(dirty(cx));
+    click_control(cx, "index-order-id-ASC");
+    assert!(!dirty(cx));
+    click_control(cx, "menu-label-ASC");
+    verify(cx, r#"("status" ASC, "id" ASC)"#);
 }
 
 #[cfg(debug_assertions)]

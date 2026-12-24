@@ -30,9 +30,58 @@ pub enum Prop {
 }
 use Prop::Columns;
 use Prop::*;
+
+// Positions follow Columns so renaming a column keeps its direction.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub enum IndexOrder {
+    #[default]
+    Asc,
+    Desc,
+    Mixed(Vec<bool>),
+}
+impl IndexOrder {
+    pub fn set_uniform(&mut self, direction: &str) {
+        match direction {
+            "ASC" => *self = Self::Asc,
+            "DESC" => *self = Self::Desc,
+            _ => {}
+        }
+    }
+    pub fn from_descending(keys: Vec<bool>) -> Self {
+        if !keys.contains(&true) {
+            Self::Asc
+        } else if !keys.contains(&false) {
+            Self::Desc
+        } else {
+            Self::Mixed(keys)
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Asc => "ASC",
+            Self::Desc => "DESC",
+            Self::Mixed(_) => "Mixed",
+        }
+    }
+    pub fn descending(&self, position: usize) -> bool {
+        match self {
+            Self::Asc => false,
+            Self::Desc => true,
+            Self::Mixed(keys) => keys.get(position).copied().unwrap_or(false),
+        }
+    }
+    pub fn sql(&self, position: usize) -> &'static str {
+        if self.descending(position) {
+            "DESC"
+        } else {
+            "ASC"
+        }
+    }
+}
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Item<T> {
     pub fields: BTreeMap<Prop, T>,
+    pub order: IndexOrder,
     pub original: String,
     pub key: usize,
     pub required: bool,
@@ -62,6 +111,7 @@ impl<T> Item<T> {
     pub fn map<U>(&self, mut f: impl FnMut(Prop, &T) -> U) -> Item<U> {
         Item {
             fields: self.fields.iter().map(|(&k, v)| (k, f(k, v))).collect(),
+            order: self.order.clone(),
             original: self.original.clone(),
             key: self.key,
             required: self.required,
@@ -73,6 +123,9 @@ impl<T> Item<T> {
 }
 impl Record {
     pub fn val(&self, k: Prop) -> &str {
+        if k == Order {
+            return self.order.label();
+        }
         self.fields.get(&k).map_or("", String::as_str)
     }
     pub fn new(section: usize, name: &str) -> Self {
@@ -89,7 +142,7 @@ impl Record {
                 (Generated, "None"),
                 (Expression, ""),
             ],
-            IDX | UNIQUE => &[(Columns, ""), (Order, "ASC"), (Method, "BTREE")],
+            IDX | UNIQUE => &[(Columns, ""), (Method, "BTREE")],
             FK => &[
                 (Columns, ""),
                 (References, ""),
@@ -111,7 +164,11 @@ impl Record {
         }
     }
     pub fn put(&mut self, k: Prop, v: impl Into<String>) {
-        self.fields.insert(k, v.into());
+        if k == Order {
+            self.order.set_uniform(&v.into());
+        } else {
+            self.fields.insert(k, v.into());
+        }
     }
 }
 fn names(list: &str) -> Vec<&str> {
@@ -238,6 +295,7 @@ impl Model {
                 |r| r.get(0),
             )?;
             let mut keys = vec![];
+            let mut descending = vec![];
             for entry in db
                 .prepare("SELECT name,desc FROM pragma_index_xinfo(?1) WHERE key=1 ORDER BY seqno")?
                 .query_map([n], |r| {
@@ -246,8 +304,9 @@ impl Model {
             {
                 let (field, desc) = entry?;
                 keys.push(field.unwrap_or_default());
-                c.put(Order, if desc { "DESC" } else { "ASC" });
+                descending.push(desc);
             }
+            c.order = IndexOrder::from_descending(descending);
             c.put(Columns, keys.join(", "));
             m.rows[section].push(c);
         }
@@ -643,17 +702,17 @@ impl Model {
                     ));
                 } else {
                     ensure!(v(Method) == "BTREE", "SQLite requires a B-tree index");
-                    let keys = names(v(Columns));
+                    let keys = v(Columns).split(',').map(str::trim).collect::<Vec<_>>();
                     ensure!(
-                        !keys.is_empty()
-                            && keys
-                                .iter()
-                                .all(|n| self.rows[COL].iter().any(|f| f.val(Name) == *n)),
+                        keys.iter()
+                            .all(|n| !n.is_empty()
+                                && self.rows[COL].iter().any(|f| f.val(Name) == *n)),
                         "Choose existing columns for {name}"
                     );
                     let keys = keys
                         .into_iter()
-                        .map(|n| format!("{} {}", ident(n), v(Order)))
+                        .enumerate()
+                        .map(|(i, n)| format!("{} {}", ident(n), item.order.sql(i)))
                         .collect::<Vec<_>>()
                         .join(", ");
                     let unique = if section == UNIQUE { "UNIQUE " } else { "" };
@@ -778,6 +837,31 @@ mod tests {
     use super::{COL, FK, IDX, Model, Prop::*, Record, TRIGGER, UNIQUE};
     use crate::db;
     use anyhow::Result;
+    #[test]
+    fn mixed_unique_index_preserves_directions_on_rename() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE t (a INT, b INT, c INT);
+                          CREATE UNIQUE INDEX ix ON t (c DESC, b ASC, a DESC);",
+        )?;
+        let base = Model::read(&db, "t")?;
+        assert_eq!(base.rows[UNIQUE][0].val(Order), "Mixed");
+        let mut draft = base.clone();
+        draft.rows[UNIQUE][0].put(Name, "renamed");
+        draft.apply(&mut db, &base)?;
+        let saved = Model::read(&db, "t")?;
+        assert_eq!(saved.rows[UNIQUE][0].val(Columns), "c, b, a");
+        assert_eq!(
+            saved.rows[UNIQUE][0].order,
+            super::IndexOrder::Mixed(vec![true, false, true])
+        );
+        let mut uniform = saved.clone();
+        uniform.rows[UNIQUE][0].put(Order, "DESC");
+        uniform.apply(&mut db, &saved)?;
+        assert_eq!(Model::read(&db, "t")?.rows[UNIQUE][0].val(Order), "DESC");
+        Ok(())
+    }
+
     #[test]
     fn rebuild_orders_and_rollback_invalid_changes() -> Result<()> {
         let mut db = db::open(20, false)?;

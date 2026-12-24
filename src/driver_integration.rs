@@ -623,8 +623,25 @@ fn data_workflow_servers(cx: &mut gpui::TestAppContext) {
 }
 
 fn index_methods(p: &Profile, pg: bool) -> Result<()> {
-    use schema::{IDX, Prop::*, Record};
+    use schema::{IDX, IndexOrder, Prop::*, Record, UNIQUE};
     let mut db = Database::connect(p, &p.target(0, &p.databases[0]), false)?;
+    db.write("CREATE TABLE index_directions(a INT, b INT, c INT)")?;
+    db.write("CREATE INDEX idx_direction ON index_directions(a ASC, b DESC, c ASC)")?;
+    let base = db.model("index_directions")?;
+    let order = IndexOrder::Mixed(vec![false, true, false]);
+    assert_eq!(base.rows[IDX][0].order, order);
+    let mut draft = base.clone();
+    draft.rows[IDX][0].put(Name, "idx_renamed");
+    let mut unique = Record::new(UNIQUE, "uq_direction");
+    unique.put(Columns, "b, a");
+    unique.order = IndexOrder::Mixed(vec![true, false]);
+    draft.rows[UNIQUE].push(unique);
+    db.apply(&draft, &base)?;
+    let saved = db.model("index_directions")?;
+    assert_eq!(saved.rows[IDX][0].val(Name), "idx_renamed");
+    assert_eq!(saved.rows[IDX][0].order, order);
+    assert_eq!(saved.rows[UNIQUE][0].order, draft.rows[UNIQUE][0].order);
+    db.write("DROP TABLE index_directions")?;
     let cases: &[(&str, &str, &[(&str, &str)])] = if pg {
         &[(
             "access_types",

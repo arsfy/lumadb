@@ -754,6 +754,54 @@ impl Workspace {
             )
     }
 
+    fn connection_status(&self, d: &Dialog, cx: &Cx) -> Div {
+        let p = self.theme;
+        let status = row().flex_none().mx(px(22.)).mb(px(14.)).gap(px(9.));
+        if d.error.is_empty() {
+            return status
+                .debug_selector(|| "profile-form-info".into())
+                .child(if d.info == "Connecting…" {
+                    ui::spinner(p)
+                } else {
+                    icon("info", 14., p.dim)
+                })
+                .child(muted(p, &d.info).flex_1().min_w_0());
+        }
+        let color = if p.dark { rgb(0xffafab) } else { rgb(0xb42331) };
+        status
+            .debug_selector(|| "connection-error".into())
+            .items_start()
+            .pl(px(12.))
+            .pr(px(8.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color.opacity(0.22))
+            .bg(if p.dark { rgb(0x412a31) } else { rgb(0xffeded) })
+            .child(icon("circle-exclamation-point", 16., color).mt(px(4.)))
+            .child(
+                col()
+                    .flex_1()
+                    .my(px(3.))
+                    .max_h(px(90.))
+                    .id("connection-error-scroll")
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .debug_selector(|| "connection-error-text".into())
+                            .flex_none()
+                            .whitespace_normal()
+                            .text_size(px(12.5))
+                            .line_height(px(18.))
+                            .text_color(color)
+                            .child(d.error.clone()),
+                    ),
+            )
+            .child(
+                btn(p, "copy", "", Copy(d.error.clone()), cx)
+                    .debug_selector(|| "copy-connection-error".into()),
+            )
+    }
     fn connection(&self, d: &Dialog, height: f32, cx: &Cx) -> Div {
         let p = self.theme;
         let details = matches!(d.kind, Form::Profile(..));
@@ -793,6 +841,7 @@ impl Workspace {
             cx,
         );
         let mut footer = row()
+            .debug_selector(|| "connection-footer".into())
             .flex_none()
             .h(px(54.))
             .rounded_b(px(16.))
@@ -1019,16 +1068,6 @@ impl Workspace {
                     );
                 }
             }
-            body = body.child(
-                row()
-                    .gap(px(9.))
-                    .child(if d.info == "Connecting…" {
-                        ui::spinner(p)
-                    } else {
-                        icon("info", 14., p.dim)
-                    })
-                    .child(muted(p, &d.info)),
-            );
             footer = footer
                 .child(
                     btn(p, "plug", "Test Connection", Check, cx)
@@ -1120,15 +1159,18 @@ impl Workspace {
         }
         col()
             .w(px(780.))
+            .max_h(px(height - 44.))
             .child(header)
             .child(
                 col()
-                    .max_h(px(height - 150.))
                     .id("profile-form")
+                    .debug_selector(|| "connection-form".into())
                     .overflow_y_scroll()
                     .child(body),
             )
-            .child(error(d))
+            .when(details || !d.error.is_empty(), |form| {
+                form.child(self.connection_status(d, cx))
+            })
             .child(footer)
     }
     fn database(&self, d: &Dialog, i: usize, cx: &Cx) -> Div {

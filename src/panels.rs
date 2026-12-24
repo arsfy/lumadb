@@ -657,14 +657,21 @@ impl Workspace {
             MenuKind::Plain => menu.title.as_deref(),
         };
         let h = menu.panel_height(child, height);
-        let x = f32::from(menu.pos.x).min(width - 242.);
+        let index_keys = menu.entries.iter().any(|(_, a)| {
+            matches!(
+                a,
+                SchemaEdit(design::Cmd::Include(_) | design::Cmd::KeyOrder(_, _))
+            )
+        });
+        let panel_width = if index_keys { 312. } else { 232. };
+        let x = f32::from(menu.pos.x).min(width - panel_width - 10.).max(8.);
         let y = (f32::from(menu.pos.y) + if heading.is_some() { 4. } else { 0. })
             .clamp(8., (height - h - 8.).max(8.));
         let mut content = col()
             .absolute()
             .left(px(x))
             .top(px(y))
-            .w(px(232.))
+            .w(px(panel_width))
             .h(px(h))
             .bg(p.bar)
             .border_1()
@@ -758,10 +765,12 @@ impl Workspace {
                 .when(i == menu.index && menu.highlighted, |d| d.bg(p.hover));
             let mut disabled =
                 matches!(a, Noop) || matches!(a, SortBy(None)) && tab.data.page.sort.is_empty();
-            if let SchemaEdit(design::Cmd::Include(name)) = a
+            let mut direction = None;
+            if let SchemaEdit(design::Cmd::Include(name) | design::Cmd::KeyOrder(name, _)) = a
                 && let Some(d) = &tab.designer
             {
-                let position = d.key_position(name, cx);
+                let key = d.index_key(name, cx);
+                direction = key.and_then(|(_, desc)| desc);
                 item = item.child(
                     row()
                         .size(px(18.))
@@ -770,7 +779,7 @@ impl Workspace {
                         .rounded(px(4.))
                         .border_1()
                         .border_color(p.line)
-                        .when_some(position, |r, index| {
+                        .when_some(key, |r, (index, _)| {
                             r.debug_selector(|| format!("key-position-{index}"))
                                 .bg(p.selected)
                                 .text_color(p.blue)
@@ -811,8 +820,46 @@ impl Workspace {
                     gap()
                         .debug_selector(|| format!("menu-label-{label}"))
                         .truncate()
-                        .child(label.clone()),
+                        .child(
+                            if index_keys
+                                && matches!(
+                                    a,
+                                    SchemaEdit(design::Cmd::Set(_, schema::Prop::Order, _))
+                                )
+                            {
+                                format!("All columns · {label}")
+                            } else {
+                                label.clone()
+                            },
+                        ),
                 );
+            if let Some(descending) = direction {
+                let mut buttons = row().flex_none().gap(px(2.));
+                for (desc, title) in [(false, "ASC"), (true, "DESC")] {
+                    let active = desc == descending;
+                    buttons = buttons.child(hit(
+                        row()
+                            .id(("index-direction", 2 * i + usize::from(desc)))
+                            .debug_selector(|| format!("index-order-{label}-{title}"))
+                            .w(px(44.))
+                            .h(px(21.))
+                            .justify_center()
+                            .rounded(px(4.))
+                            .text_size(px(11.))
+                            .text_color(if active { p.blue } else { p.dim })
+                            .when(active, |r| {
+                                r.bg(p.selected).font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!active, |r| {
+                                r.hover(move |r| r.bg(p.head).text_color(p.ink))
+                            })
+                            .child(title),
+                        SchemaEdit(design::Cmd::KeyOrder(label.clone(), Some(desc))),
+                        cx,
+                    ));
+                }
+                item = item.child(buttons);
+            }
             if menu.title.is_some()
                 && let Some(hint) = menu::shortcut(label)
             {
@@ -868,7 +915,11 @@ impl Workspace {
                     }),
                 )
             } else {
-                hit(item.hover(move |s| s.bg(p.selected)), a.clone(), cx)
+                hit(
+                    item.hover(move |s| s.bg(if index_keys { p.hover } else { p.selected })),
+                    a.clone(),
+                    cx,
+                )
             });
         }
         content

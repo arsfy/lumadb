@@ -315,9 +315,11 @@ impl Workspace {
     }
     fn welcome(&self, cx: &Cx) -> Div {
         let p = self.theme;
-        let target = &self.tab().target;
-        let connected = self.session().is_some();
-        let profile = self.settings.profiles.get(target.profile);
+        let has_profile = self
+            .settings
+            .profiles
+            .get(self.tab().target.profile)
+            .is_some();
         let modifier = if cfg!(target_os = "macos") {
             "⌘"
         } else {
@@ -361,93 +363,30 @@ impl Workspace {
             )
         };
         let actions = col()
-            .mt(px(10.))
             .gap(px(2.))
-            .child(if connected {
-                shortcut("table-2", "New Table", NewTable, None)
-            } else {
-                shortcut("square-terminal", "New Query", NewQuery, Some("T"))
+            .when(!has_profile, |d| {
+                d.child(
+                    primary("New Connection", NewConnection, cx)
+                        .debug_selector(|| "welcome-primary".into())
+                        .h(px(34.))
+                        .mb(px(8.))
+                        .rounded(px(8.)),
+                )
             })
-            .when(profile.is_some(), |d| {
+            .child(shortcut(
+                "square-terminal",
+                "New Query",
+                NewQuery,
+                Some("T"),
+            ))
+            .when(self.session().is_some(), |d| {
+                d.child(shortcut("table-2", "New Table", NewTable, None))
+            })
+            .when(has_profile, |d| {
                 d.child(shortcut("plus", "New Connection", NewConnection, None))
             })
             .child(shortcut("settings", "Preferences", Preferences, Some(",")));
 
-        let main = if let Some(profile) = profile {
-            let (label, action) = if connected {
-                ("New Query", NewQuery)
-            } else {
-                ("Connect", Use(target.clone()))
-            };
-            let connecting = self.connecting() == Some(target);
-            let status = if connecting {
-                "Connecting…".to_owned()
-            } else if !connected {
-                "Disconnected".to_owned()
-            } else if target.db.is_empty() {
-                "Connected".to_owned()
-            } else {
-                format!("Connected  ·  {}", target.db)
-            };
-            let button = if connecting {
-                row()
-                    .size(px(28.))
-                    .justify_center()
-                    .child(spinner(p))
-                    .id("connecting")
-                    .debug_selector(|| "welcome-connecting".into())
-            } else {
-                primary(label, action, cx)
-                    .debug_selector(|| "welcome-primary".into())
-                    .h(px(28.))
-                    .rounded(px(7.))
-            };
-            row()
-                .debug_selector(|| "welcome-connection".into())
-                .h(px(64.))
-                .px(px(14.))
-                .gap(px(12.))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(p.grid)
-                .bg(p.head)
-                .child(self.logo(&profile.kind, 28., true))
-                .child(
-                    col()
-                        .flex_1()
-                        .gap(px(3.))
-                        .child(
-                            row()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(profile.name.clone()),
-                                )
-                                .when(profile.ssh.enabled, |r| {
-                                    r.child(icon("lock-keyhole", 12., p.dim))
-                                }),
-                        )
-                        .child(
-                            row()
-                                .gap(px(6.))
-                                .text_color(p.dim)
-                                .text_size(px(11.))
-                                .child(dot(if connected { p.green } else { p.dim }, 6.))
-                                .child(div().truncate().child(status)),
-                        ),
-                )
-                .child(button)
-                .into_any_element()
-        } else {
-            primary("New Connection", NewConnection, cx)
-                .debug_selector(|| "welcome-primary".into())
-                .h(px(34.))
-                .rounded(px(8.))
-                .into_any_element()
-        };
         col()
             .debug_selector(|| "empty-workspace".into())
             .flex_1()
@@ -467,7 +406,6 @@ impl Workspace {
                                 .child("LumaDB"),
                         ),
                     )
-                    .child(main)
                     .child(actions),
             )
     }
@@ -802,7 +740,7 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(!profile.online, |d| d.text_color(p.dim))
                     .when(!open && connecting.is_some_and(|t| t.profile == idx), |d| {
-                        d.child(spinner(p))
+                        d.child(spinner(p).debug_selector(|| format!("profile-connecting-{idx}")))
                     })
                     .when(profile.ssh.enabled, |d| {
                         d.child(

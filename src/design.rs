@@ -46,6 +46,7 @@ pub enum Cmd {
     Choose(usize, Prop),
     Set(usize, Prop, String),
     Include(String),
+    KeyOrder(String, Option<bool>),
     PairMenu(usize, usize, Prop),
     PairCount(usize, Option<usize>),
 }
@@ -156,6 +157,9 @@ fn entry(r: &Record, cx: &mut Cx) -> Entry {
     })
 }
 fn value<'a>(e: &'a Entry, k: Prop, cx: &'a App) -> &'a str {
+    if k == Order {
+        return e.order.label();
+    }
     &e.fields[&k].read(cx).value
 }
 fn set(e: &Entry, k: Prop, v: &str, cx: &mut App) {
@@ -245,6 +249,7 @@ impl Designer {
     }
     fn changed(row: &Entry, old: &Record, cx: &App) -> bool {
         row.key != old.key
+            || row.order != old.order
             || row.required != old.required
             || row.auto != old.auto
             || row.original != old.original
@@ -256,11 +261,14 @@ impl Designer {
                 .map(|(k, v)| (k, v.read(cx).value.trim()))
                 .eq(old.fields.iter().map(|(k, v)| (k, v.as_str())))
     }
-    pub(super) fn key_position(&self, name: &str, cx: &App) -> Option<usize> {
+    pub(super) fn index_key(&self, name: &str, cx: &App) -> Option<(usize, Option<bool>)> {
         let row = self.rows.get(self.section)?.get(self.selected?)?;
-        value(row, Columns, cx)
+        let position = value(row, Columns, cx)
             .split(',')
-            .position(|v| v.trim() == name)
+            .position(|v| v.trim() == name)?;
+        let descending =
+            (value(row, Method, cx) == "BTREE").then(|| row.order.descending(position));
+        Some((position, descending))
     }
     pub fn dirty(&self, cx: &App) -> bool {
         self.name.read(cx).value.trim() != self.base.name
@@ -683,16 +691,31 @@ impl Workspace {
                         (v, SchemaEdit(cmd))
                     })
                     .collect();
-                self.design_menu(w, items, value(&d.rows[section][i], k, cx));
+                let row = &d.rows[section][i];
+                self.design_menu(w, items, value(row, k, cx));
+                if k == Order
+                    && value(row, Columns, cx).contains(',')
+                    && let Some(menu) = &mut self.menu
+                {
+                    menu.breaks.push(menu.entries.len());
+                    menu.entries
+                        .extend(value(row, Columns, cx).split(',').map(|name| {
+                            let name = name.trim().to_string();
+                            (name.clone(), SchemaEdit(KeyOrder(name, None)))
+                        }));
+                }
+            }
+            Set(i, Order, v) => {
+                d.rows[section][i].order.set_uniform(&v);
             }
             Set(i, k, v) => {
+                if k == Method && v != "BTREE" {
+                    d.rows[section][i].order = IndexOrder::Asc;
+                }
                 let e = &d.rows[section][i];
                 let changing_type = k == Type && value(e, Type, cx) != v;
                 let changing_table = k == References && value(e, References, cx) != v;
                 set(e, k, &v, cx);
-                if k == Method && v != "BTREE" {
-                    set(e, Order, "ASC", cx);
-                }
                 if changing_table {
                     set(
                         e,
@@ -775,19 +798,42 @@ impl Workspace {
             }
             Include(n) => {
                 if let Some(i) = d.selected {
-                    let e = &d.rows[section][i];
+                    let e = &mut d.rows[section][i];
                     let mut cols = value(e, Columns, cx)
                         .split(',')
                         .map(str::trim)
                         .filter(|x| !x.is_empty())
                         .map(str::to_owned)
                         .collect::<Vec<_>>();
-                    if cols.contains(&n) {
-                        cols.retain(|v| v != &n)
+                    if let Some(position) = cols.iter().position(|v| v == &n) {
+                        cols.remove(position);
+                        if let IndexOrder::Mixed(keys) = &mut e.order
+                            && position < keys.len()
+                        {
+                            keys.remove(position);
+                            e.order = IndexOrder::from_descending(std::mem::take(keys));
+                        }
                     } else {
-                        cols.push(n)
+                        cols.push(n);
+                        if let IndexOrder::Mixed(keys) = &mut e.order {
+                            keys.push(false);
+                        }
                     }
                     set(e, Columns, &cols.join(", "), cx)
+                }
+            }
+            KeyOrder(name, descending) => {
+                if let Some(i) = d.selected
+                    && let Some((position, Some(current))) = d.index_key(&name, cx)
+                {
+                    let e = &mut d.rows[section][i];
+                    let mut keys = value(e, Columns, cx)
+                        .split(',')
+                        .enumerate()
+                        .map(|(j, _)| e.order.descending(j))
+                        .collect::<Vec<_>>();
+                    keys[position] = descending.unwrap_or(!current);
+                    e.order = IndexOrder::from_descending(keys);
                 }
             }
             _ => {}
@@ -1657,6 +1703,24 @@ impl Designer {
     fn object_cell(&self, i: usize, k: Prop, editable: bool, p: Theme, cx: &Cx) -> Div {
         let r = &self.rows[self.section][i];
         let text = value(r, k, cx);
+        let ordered;
+        let text = if k == Columns && matches!(r.order, IndexOrder::Mixed(_)) {
+            ordered = text
+                .split(',')
+                .enumerate()
+                .map(|(j, n)| {
+                    format!(
+                        "{} {}",
+                        n.trim(),
+                        if r.order.descending(j) { "↓" } else { "↑" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            &ordered
+        } else {
+            text
+        };
         let plain = |text: &str| {
             row()
                 .size_full()

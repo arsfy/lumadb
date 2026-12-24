@@ -264,16 +264,15 @@ impl Server {
         let table = literal(name);
         let indexes = if pg {
             format!("SELECT i.relname,x.indisunique::int,string_agg(pg_get_indexdef(i.oid,s.i,true),', ' ORDER BY s.i),pg_get_indexdef(i.oid),coalesce(k.conname,''),am.amname,
-             CASE WHEN bool_and(pg_index_column_has_property(i.oid,s.i,'desc')) THEN 'DESC'
-                  WHEN bool_or(pg_index_column_has_property(i.oid,s.i,'desc')) THEN 'Mixed' ELSE 'ASC' END
+             string_agg(CASE WHEN pg_index_column_has_property(i.oid,s.i,'desc') THEN 'D' ELSE 'A' END,'' ORDER BY s.i)
              FROM pg_index x JOIN pg_class c ON c.oid=x.indrelid JOIN pg_namespace n ON c.relnamespace=n.oid JOIN pg_class i ON i.oid=x.indexrelid
              JOIN pg_am am ON am.oid=i.relam
              CROSS JOIN LATERAL generate_series(1,x.indnkeyatts) s(i)
              LEFT JOIN pg_constraint k ON k.conindid=i.oid AND k.contype='u'
              WHERE n.nspname={schema} AND c.relname={table} AND NOT x.indisprimary GROUP BY i.oid,x.indisunique,k.conname,am.amname ORDER BY 1")
         } else {
-            format!("SELECT index_name,1-non_unique,group_concat(column_name ORDER BY seq_in_index SEPARATOR ', '),'','',index_type,
-            CASE WHEN count(distinct collation)>1 THEN 'Mixed' WHEN min(collation)='D' THEN 'DESC' ELSE 'ASC' END
+            format!("SELECT index_name,1-non_unique,group_concat(coalesce(column_name,'') ORDER BY seq_in_index SEPARATOR ', '),'','',index_type,
+            group_concat(IF(collation='D','D','A') ORDER BY seq_in_index SEPARATOR '')
             FROM information_schema.statistics
             WHERE table_schema={schema} AND table_name={table} AND index_name<>'PRIMARY' GROUP BY index_name,non_unique,index_type ORDER BY 1")
         };
@@ -291,7 +290,9 @@ impl Server {
                     method
                 },
             );
-            item.put(Order, field(&r, 6));
+            item.order = crate::schema::IndexOrder::from_descending(
+                field(&r, 6).bytes().map(|b| b == b'D').collect(),
+            );
             item.put(Columns, field(&r, 2).replace('"', ""));
             model.rows[section].push(item);
         }
@@ -700,7 +701,7 @@ fn index_sql(m: &Model, c: &Record, unique: bool) -> Result<String> {
     );
     let mut names = HashSet::new();
     let mut columns = vec![];
-    for name in c.val(Columns).split(',').map(str::trim) {
+    for (i, name) in c.val(Columns).split(',').map(str::trim).enumerate() {
         ensure!(
             !name.is_empty() && names.insert(name),
             "Choose distinct columns for {}",
@@ -737,13 +738,8 @@ fn index_sql(m: &Model, c: &Record, unique: bool) -> Result<String> {
         }
         let mut column = ident(name);
         if method == "BTREE" {
-            ensure!(
-                matches!(c.val(Order), "ASC" | "DESC"),
-                "Select an order for {}",
-                c.val(Name)
-            );
             column.push(' ');
-            column.push_str(c.val(Order));
+            column.push_str(c.order.sql(i));
         }
         columns.push(column);
     }

@@ -638,9 +638,11 @@ impl Workspace {
             }
             NewTable => self.new_design(w, cx),
             SchemaEdit(cmd) => {
-                if let design::Cmd::Include(name) = &cmd
+                if let design::Cmd::Include(name) | design::Cmd::KeyOrder(name, _) = &cmd
                     && let Some(mut menu) = previous_menu
-                    && let Some(i) = menu.entries.iter().position(|(label, _)| label == name)
+                    && let Some(i) = menu.entries.iter().position(|(_, a)| matches!(
+                        a, SchemaEdit(design::Cmd::Include(n) | design::Cmd::KeyOrder(n, _)) if n == name
+                    ))
                 {
                     menu.index = i;
                     menu.highlighted = true;
@@ -1280,6 +1282,12 @@ impl Workspace {
                 "right" if menu.highlighted && matches!(menu.entries[menu.index].1, Submenu(_)) => {
                     menu.entries[menu.index].1.clone()
                 }
+                "left" | "right" if menu.highlighted => match &menu.entries[menu.index].1 {
+                    SchemaEdit(design::Cmd::Include(name) | design::Cmd::KeyOrder(name, _)) => {
+                        SchemaEdit(design::Cmd::KeyOrder(name.clone(), Some(k.key == "right")))
+                    }
+                    _ => Noop,
+                },
                 "left" | "right" => Noop,
                 "enter" | "space" if menu.highlighted => menu.entries[menu.index].1.clone(),
                 "enter" | "space" => Noop,
