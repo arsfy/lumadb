@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="2">
+  <defs>
+    <linearGradient id="sweep">
+      <stop offset="0" stop-opacity="0"/>
+      <stop offset=".6"/>
+      <stop offset=".9"/>
+      <stop offset="1" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" width="112" height="2" fill="url(#sweep)"/>
+</svg>

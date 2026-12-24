@@ -4,6 +4,40 @@ const GUTTER: f32 = 46.;
 const PADDING: f32 = 12.;
 const HEADER_HEIGHT: f32 = 38.;
 
+fn refresh_track(p: Theme, width: f32, reduced_motion: bool) -> Div {
+    let track = row()
+        .absolute()
+        .top_0()
+        .w_full()
+        .h(px(2.))
+        .justify_center()
+        .overflow_hidden();
+    if reduced_motion {
+        return track.bg(p.blue);
+    }
+
+    // The visible 112px strip fully exits before looping. Its transparent
+    // padding keeps GPUI from culling the sprite at the initial position.
+    let segment = width * 0.34;
+    let travel = px((width + segment) / 2.);
+    let pose = Transformation::scale(size(segment / 112., 1.));
+    let sweep = TimedTransformation::new(std::time::Duration::from_millis(1400))
+        .from(pose.with_translation(point(-travel, px(0.))))
+        .to(pose.with_translation(point(travel, px(0.))))
+        .with_translation_easing(Easing::EaseInOut)
+        .with_max_fps(60.);
+    track.bg(p.blue.opacity(0.22)).child(
+        svg()
+            .debug_selector(|| "refresh-sweep".into())
+            .data(include_bytes!("../assets/refresh-sweep.svg"))
+            .flex_none()
+            .w(px(128.))
+            .h_full()
+            .text_color(p.blue)
+            .with_timed_transformation(sweep),
+    )
+}
+
 fn thumb_size(track: f32, content: f32) -> Option<f32> {
     (content > track && track > 16.).then(|| (track * track / content).max(16.))
 }
@@ -225,7 +259,11 @@ impl Workspace {
     fn result_activity(&self) -> Option<&'static str> {
         let tab = self.tab();
         match &self.busy.as_ref()?.operation {
-            Operation::Write { tab_id, label } if *tab_id == tab.id => Some(label),
+            Operation::Write { tab_id, label } | Operation::Refresh { tab_id, label, .. }
+                if *tab_id == tab.id =>
+            {
+                Some(label)
+            }
             Operation::Connect { tab_id, .. } if *tab_id == tab.id => Some("Connecting…"),
             Operation::Query(id) if *id == tab.id => Some(if tab.table.is_some() {
                 "Loading data…"
@@ -797,6 +835,54 @@ impl Workspace {
         true
     }
 
+    fn refresh_indicator(&self, header: f32, width: f32, cx: &Cx) -> Option<Div> {
+        let Operation::Refresh {
+            tab_id,
+            label,
+            show_overlay,
+        } = self.busy.as_ref()?.operation
+        else {
+            return None;
+        };
+        if tab_id != self.tab().id {
+            return None;
+        }
+        let p = self.theme;
+        // Stay outside the scroll views, so neither scrolling nor wide rows
+        // move the indicator. Leave the previous results scrollable.
+        Some(
+            row()
+                .debug_selector(|| "grid-refresh".into())
+                .absolute()
+                .top(px(header))
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .overflow_hidden()
+                .justify_center()
+                .child(refresh_track(p, width, cx.reduce_motion()))
+                .when(show_overlay, |layer| {
+                    layer.bg(p.bg.opacity(0.38)).child(
+                        row()
+                            .debug_selector(|| "grid-refresh-status".into())
+                            .gap(px(9.))
+                            .px(px(15.))
+                            .py(px(10.))
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(p.line)
+                            .bg(p.bar)
+                            .shadow_md()
+                            .text_color(p.ink)
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(ui::spinner(p).size(px(18.)))
+                            .child(label),
+                    )
+                }),
+        )
+    }
+
     fn records(&self, width: f32, cx: &Cx) -> Div {
         let p = self.theme;
         let tab = self.tab();
@@ -987,6 +1073,7 @@ impl Workspace {
                 )
                 .size_full(),
             );
+        let refresh = self.refresh_indicator(HEADER_HEIGHT, width, cx);
         let viewport = div()
             .flex_1()
             .min_h_0()
@@ -1006,7 +1093,7 @@ impl Workspace {
                             .h_full()
                             .child(header)
                             .child(grid)
-                            .when(row_count == 0, |r| {
+                            .when(row_count == 0 && refresh.is_none(), |r| {
                                 r.child(
                                     row()
                                         .absolute()
@@ -1023,7 +1110,8 @@ impl Workspace {
                             }),
                     ),
             )
-            .child(rail);
+            .child(rail)
+            .children(refresh);
         col()
             .flex_1()
             .child(viewport)
@@ -1725,7 +1813,10 @@ impl Workspace {
                         .min_w_0()
                         .overflow_hidden()
                         .when(width > pane, |d| d.child(self.records(width - pane, cx)))
-                        .child(self.inspector(pane, cx)),
+                        .child(self.inspector(pane, cx))
+                        .when(width <= pane, |d| {
+                            d.relative().children(self.refresh_indicator(32., pane, cx))
+                        }),
                 );
             } else {
                 root = root.child(self.records(width, cx));

@@ -264,9 +264,20 @@ impl Tab {
     }
 }
 enum Operation {
-    Connect { target: Target, tab_id: usize },
+    Connect {
+        target: Target,
+        tab_id: usize,
+    },
     Query(usize),
-    Write { tab_id: usize, label: &'static str },
+    Refresh {
+        tab_id: usize,
+        label: &'static str,
+        show_overlay: bool,
+    },
+    Write {
+        tab_id: usize,
+        label: &'static str,
+    },
     Metadata,
 }
 

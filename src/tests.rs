@@ -91,6 +91,112 @@ fn loading_table_is_scoped_to_the_active_view(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn grid_refresh_identifies_the_request_and_keeps_rows_visible(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    for (action, expected) in [
+        (FilterValue(3, "paid".into()), "Applying filters…"),
+        (Sort(2), "Sorting rows…"),
+        (Page(1), "Loading page…"),
+        (ClearFilter, "Clearing filters…"),
+        (Refresh, "Refreshing data…"),
+    ] {
+        draw_pending(&view, cx, action);
+        let layer = bounds(cx, "grid-refresh");
+        assert_eq!(layer.top(), bounds(cx, "row-0").top());
+        assert_eq!(layer.bottom(), bounds(cx, "grid-scrollbar").bottom());
+        let blue = cx.update(|_, cx| {
+            let s = view.read(cx);
+            let crate::Operation::Refresh { label, .. } = s.busy.as_ref().unwrap().operation else {
+                panic!("expected a grid refresh");
+            };
+            assert_eq!(label, expected);
+            s.theme.blue
+        });
+        let sweep = bounds(cx, "refresh-sweep");
+        assert_eq!(sweep.top(), layer.top());
+        assert_eq!(sweep.size.height, px(2.));
+        assert!(painted_at(
+            cx,
+            point(layer.center().x, layer.top() + px(1.)),
+            blue.opacity(0.22)
+        ));
+        assert!(cx.debug_bounds("grid-refresh-status").is_none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("grid-refresh").is_none());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn grid_refresh_delays_the_badge_and_leaves_the_grid_scrollable(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let clock = cx.executor();
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Limit(100));
+    // Hold the request open while advancing GPUI's clock independently of SQL.
+    let start = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.update(cx, |s, cx| {
+                s.start_operation(crate::Operation::Refresh {
+                    tab_id: s.tab().id,
+                    label: "Sorting rows…",
+                    show_overlay: false,
+                });
+                s.delay_refresh_overlay(cx);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    };
+    start(cx);
+    clock.advance_clock(Duration::from_millis(100));
+    start(cx);
+    clock.advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("grid-refresh-status").is_none());
+    clock.advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    let badge = bounds(cx, "grid-refresh-status");
+    bounds(cx, "refresh-sweep");
+    let observe =
+        cx.update(|_, cx| cx.observe(&view, |_, _| panic!("refresh sweep invalidated workspace")));
+    for _ in 0..8 {
+        clock.advance_clock(Duration::from_millis(160));
+        cx.run_until_parked();
+        cx.update(|w, cx| assert_eq!(w.simulate_next_frame(cx), 0));
+    }
+    drop(observe);
+    let center = bounds(cx, "grid-refresh").center();
+    assert!((badge.center().x - center.x).abs() <= px(0.5));
+    assert!((badge.center().y - center.y).abs() <= px(0.5));
+    let rail = bounds(cx, "grid-scrollbar");
+    cx.simulate_click(
+        point(rail.center().x, rail.bottom() - px(1.)),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert_eq!(bounds(cx, "row-99").bottom(), rail.bottom());
+    assert_eq!(badge, bounds(cx, "grid-refresh-status"));
+    perform(&view, cx, Switch(1));
+    assert!(cx.debug_bounds("grid-refresh").is_none());
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    perform(&view, cx, Switch(0));
+    bounds(cx, "grid-refresh-status");
+    assert!(cx.debug_bounds("refresh-sweep").is_none());
+    let layer = bounds(cx, "grid-refresh");
+    let blue = cx.update(|_, cx| view.read(cx).theme.blue);
+    assert!(painted_at(
+        cx,
+        point(layer.center().x, layer.top() + px(1.)),
+        blue
+    ));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn welcome_first_connection_and_shortcuts(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|w, cx| Workspace::from_store(Default::default(), w, cx));
     cx.run_until_parked();

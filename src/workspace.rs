@@ -11,6 +11,36 @@ enum RunMode {
     Transaction,
 }
 
+impl RunMode {
+    fn operation(self, tab: &Tab, page: &Page) -> Operation {
+        let tab_id = tab.id;
+        if tab.data.cols.is_empty() || self == Self::Transaction {
+            return Operation::Query(tab_id);
+        }
+        let current = &tab.data.page;
+        let label = if self == Self::Editor {
+            "Running query…"
+        } else if page.filters != current.filters {
+            if page.filters.is_empty() {
+                "Clearing filters…"
+            } else {
+                "Applying filters…"
+            }
+        } else if page.sort != current.sort {
+            "Sorting rows…"
+        } else if page.index != current.index || page.size != current.size {
+            "Loading page…"
+        } else {
+            "Refreshing data…"
+        };
+        Operation::Refresh {
+            tab_id,
+            label,
+            show_overlay: false,
+        }
+    }
+}
+
 impl Tab {
     fn invalidate_model(&mut self, cx: &App) {
         Arc::make_mut(&mut self.data).grid_metadata = None;
@@ -169,7 +199,7 @@ impl Workspace {
         self.tab_mut().stale = false;
         self.with_database(
             target.clone(),
-            Operation::Query(id),
+            mode.operation(self.tab(), &page),
             cx,
             move |db, flag| {
                 let start = Instant::now();
@@ -317,7 +347,39 @@ impl Workspace {
                 }
             },
         );
+        self.delay_refresh_overlay(cx);
     }
+
+    // Fast refreshes only need the accent below the header. A timer from a
+    // completed request must never reveal the overlay for its successor.
+    pub(super) fn delay_refresh_overlay(&self, cx: &mut Cx) {
+        let Some(Busy {
+            operation: Operation::Refresh { .. },
+            cancel,
+        }) = &self.busy
+        else {
+            return;
+        };
+        let request = cancel.clone();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            let _ = view.update(cx, |s, cx| {
+                if let Some(Busy {
+                    operation: Operation::Refresh { show_overlay, .. },
+                    cancel,
+                }) = &mut s.busy
+                    && Arc::ptr_eq(cancel, &request)
+                {
+                    *show_overlay = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn invalidate(&mut self, target: &Target, except: Option<usize>, cx: &Cx) {
         for tab in &mut self.tabs {
             if &tab.target != target || Some(tab.id) == except || tab.history {
