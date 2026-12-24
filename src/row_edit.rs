@@ -656,6 +656,7 @@ impl Workspace {
                 let result = match result {
                     Ok(done) => done,
                     Err(e) => {
+                        s.check_connections(Some(&target), cx);
                         s.row_write_failed(tab_id, deleted_row, e.to_string(), w, cx);
                         return;
                     }

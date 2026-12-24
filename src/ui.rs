@@ -1098,7 +1098,10 @@ impl Workspace {
             }
         }
         let profile = self.profile();
-        let status = if connecting == Some(&self.tab().target) {
+        let reconnect = self.link_status();
+        let status = if let Some(message) = reconnect {
+            message.into()
+        } else if connecting == Some(&self.tab().target) {
             "Connecting…".to_string()
         } else if !profile.online {
             "Disconnected".to_string()
@@ -1174,7 +1177,16 @@ impl Workspace {
                     .gap(px(8.))
                     .text_color(p.dim)
                     .text_size(px(12.))
-                    .child(dot(if profile.online { p.green } else { p.dim }, 8.))
+                    .child(dot(
+                        if reconnect.is_some() {
+                            rgb(0xf7b94c)
+                        } else if profile.online {
+                            p.green
+                        } else {
+                            p.dim
+                        },
+                        8.,
+                    ))
                     .child(gap().truncate().child(status))
                     .child(
                         btn(p, "settings-2", "", Info(self.tab().target.profile), cx)

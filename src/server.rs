@@ -50,7 +50,8 @@ pub struct Server {
     pub dialect: Dialect,
     options: Options,
     _tunnel: Option<tunnel::Tunnel>,
-    conn: Mutex<Wire>,
+    conn: Arc<Mutex<Wire>>,
+    pub(super) health: Arc<crate::reconnect::Health>,
     pub version: String,
     pub databases: Vec<String>,
     pub schemas: Vec<String>,
@@ -359,7 +360,8 @@ impl Server {
             dialect,
             options,
             _tunnel: tunnel,
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            health: Default::default(),
             version,
             backend,
             databases,
@@ -371,6 +373,31 @@ impl Server {
             requests: Default::default(),
             timeout,
         })
+    }
+    pub(super) fn ping_task(&self) -> impl FnOnce() -> bool + Send + use<> {
+        let weak = Arc::downgrade(&self.conn);
+        let timeout = self.timeout.min(Duration::from_secs(5));
+        move || {
+            let Some(conn) = weak.upgrade() else {
+                return true;
+            };
+            // Skip a connection that was checked out after scheduling the probe.
+            let Ok(mut wire) = conn.try_lock() else {
+                return true;
+            };
+            IO.block_on(async {
+                matches!(
+                    tokio::time::timeout(timeout, async {
+                        match &mut *wire {
+                            Wire::My(c) => c.ping().await,
+                            Wire::Pg(c) => c.ping().await,
+                        }
+                    })
+                    .await,
+                    Ok(Ok(()))
+                )
+            })
+        }
     }
     pub fn details(&self) -> Result<Vec<(&'static str, String)>> {
         let (sql, labels): (_, &[&str]) = match self.dialect {

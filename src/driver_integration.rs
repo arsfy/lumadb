@@ -1100,3 +1100,60 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
     cx.update(|_, cx| assert!(v.read(cx).sessions.is_empty()));
     eprintln!("{engine} grid and request checks passed");
 }
+
+#[gpui::test]
+#[ignore = "scripts/test-drivers.sh --workflows"]
+fn data_workflow_recovers_idle_connection(root: &mut gpui::TestAppContext) {
+    use crate::{Action::*, Settings, Workspace, tests::perform};
+    for provider in [0, 1] {
+        let p = test_profile(provider).unwrap();
+        let settings = Settings {
+            profiles: vec![p],
+            ..Default::default()
+        };
+        let clock = root.executor();
+        let (view, cx) = root.add_window_view(move |w, cx| {
+            Workspace::from_store((Default::default(), settings), w, cx)
+        });
+        for a in [Connect(0), Open("Draft".into(), "SELECT 7".into()), Run] {
+            perform(&view, cx, a);
+        }
+        let old = cx.update(|_, cx| {
+            let s = view.read(cx);
+            let Some(crate::Database::Remote(server)) = &s.session().unwrap().db else {
+                unreachable!()
+            };
+            let page = s.first();
+            // Close only this test connection, outside the query history.
+            let sql = if provider == 1 {
+                "SELECT pg_terminate_backend(pg_backend_pid())".to_string()
+            } else {
+                let id = server
+                    .execute("SELECT CONNECTION_ID()", page.clone(), Default::default())
+                    .unwrap()
+                    .visible(0, 0);
+                format!("KILL CONNECTION {}", id.parse::<u64>().unwrap())
+            };
+            let _ = server.execute(&sql, page, Default::default());
+            server.health.clone()
+        });
+        clock.advance_clock(Duration::from_secs(31));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            let session = s.session().unwrap();
+            let Some(crate::Database::Remote(server)) = &session.db else {
+                unreachable!()
+            };
+            assert!(!Arc::ptr_eq(&old, &server.health));
+            assert_eq!(session.history.len(), 1);
+            assert_eq!(s.tab().editor.read(cx).value, "SELECT 7");
+            assert_eq!(s.tab().data.visible(0, 0), "7");
+        });
+        perform(&view, cx, Run);
+        cx.update(|w, cx| {
+            assert!(view.read(cx).tab().error.is_empty());
+            w.remove_window();
+        });
+    }
+}

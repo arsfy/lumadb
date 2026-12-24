@@ -63,6 +63,7 @@ impl Workspace {
         let mut app = Self::from_settings(settings, w, cx);
         app.store = store;
         app.restore_workspace(cx);
+        app.monitor_connections(cx);
         app
     }
     #[cfg(test)]
@@ -366,6 +367,9 @@ impl Workspace {
                             tab.messages = true;
                         }
                     }
+                }
+                if error.is_some() {
+                    s.check_connections(Some(&target), cx);
                 }
                 s.locate_column(id, cx);
                 if let RunMode::Jump(..) = mode

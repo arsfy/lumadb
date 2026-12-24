@@ -24,6 +24,7 @@ use history::Entry;
 mod input;
 mod menu;
 mod panels;
+mod reconnect;
 mod recovery;
 mod removal;
 mod results;
