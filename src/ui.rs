@@ -373,8 +373,6 @@ impl Workspace {
                 d.when(cfg!(target_os = "macos"), |d| d.pl(px(86.)))
                     .child(btn(p, "panel-left", "", Sidebar, cx))
             })
-            .child(btn(p, "unplug", label("New Connection"), NewConnection, cx))
-            .child(vline(p))
             .child(
                 btn(p, "square-pen", label("New Query"), NewQuery, cx)
                     .debug_selector(|| "new-query-button".into()),
