@@ -153,12 +153,9 @@ impl Workspace {
                 }
             }
         }
+        let current = &self.tab().target;
         f.items.sort_by(|a, b| {
-            (&a.target != &self.tab().target, &a.path, &a.name).cmp(&(
-                &b.target != &self.tab().target,
-                &b.path,
-                &b.name,
-            ))
+            (a.target != *current, &a.path, &a.name).cmp(&(b.target != *current, &b.path, &b.name))
         });
         f.search("");
         let mut d = Dialog::new(Form::Finder(f), "Quick Open", "");
