@@ -737,7 +737,15 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
     };
     let check = |cx: &mut gpui::VisualTestContext, total: usize, ids: &[&str]| {
         cx.update(|_, cx| {
-            let o = &v.read(cx).tab().data;
+            let tab = v.read(cx).tab();
+            let o = &tab.data;
+            if tab.table.as_deref() == Some("workflow_grid") {
+                assert!(
+                    o.executed.starts_with("SELECT * FROM \"workflow_grid\" "),
+                    "{engine} {}",
+                    o.executed
+                );
+            }
             assert_eq!(o.total, total, "{engine} {}", o.executed);
             assert_eq!(
                 o.rows
@@ -876,6 +884,10 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
     check(cx, 7, &["4", "5", "6"]);
     step(cx, FilterValue(1, "B".into()), 3);
     check(cx, 3, &["4", "5", "7"]);
+    cx.update(|_, cx| {
+        let sql = &v.read(cx).tab().data.executed;
+        assert!(sql.starts_with("SELECT * FROM ("), "{engine} {sql}");
+    });
     step(cx, RunAll, 4);
     check(cx, 3, &["4", "5", "7"]);
     step(cx, ClearFilter, 3);

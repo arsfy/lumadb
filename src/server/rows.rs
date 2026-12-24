@@ -169,7 +169,11 @@ impl Server {
         let base = db::statement_start(sql).trim_end_matches(';').trim_end();
         ensure!(!base.is_empty(), "Enter SQL to run");
         let head = base.split_whitespace().next().unwrap().to_ascii_uppercase();
-        let direct = projection(base);
+        let table = db::selected_table(base);
+        let table_view = table.is_some();
+        let direct = table
+            .map(|name| (name, vec!["*".to_owned()]))
+            .or_else(|| projection(base));
         let mut executed = sql.to_string();
         let mut total = None;
         page.size = page.size.max(1);
@@ -178,9 +182,12 @@ impl Server {
         let mut described = None;
         if let Some((table, fields)) = &direct {
             self.verify_context()?;
-            let table_view = base == db::select(table).trim_end_matches(';');
             metadata = cached.filter(|m| m.table == *table && m.dialect == self.dialect);
-            let mut outer = format!("FROM ({base}\n) AS luma_result");
+            let mut source = if table_view {
+                format!("FROM {}", ident(table))
+            } else {
+                format!("FROM ({base}\n) AS luma_result")
+            };
             if !page.filters.is_empty() {
                 // A wildcard already has ordered column names from the catalog.
                 // Reuse them for both the predicate and the empty-result header.
@@ -200,7 +207,7 @@ impl Server {
                     },
                 );
                 let expressions = cols.iter().map(|col| ident(&col.name)).collect::<Vec<_>>();
-                outer.push_str(&page.where_sql(&expressions, Some(self.dialect))?);
+                source.push_str(&page.where_sql(&expressions, Some(self.dialect))?);
             }
             // Batch the small grid descriptors with the count on the first page.
             // Never request indexes, trigger bodies or table DDL on this path.
@@ -213,7 +220,7 @@ impl Server {
                     count_sql.push_str("; ");
                 }
             }
-            count_sql.push_str(&format!("SELECT count(*) {outer}"));
+            count_sql.push_str(&format!("SELECT count(*) {source}"));
             let result = self.run(&count_sql, &cancel)?;
             let n: usize = result.first()?.parse()?;
             let mut parts = result.previous.into_iter();
@@ -240,11 +247,14 @@ impl Server {
             }
             static LIMITED: LazyLock<Regex> =
                 LazyLock::new(|| Regex::new(r"(?i)\b(limit|offset|fetch)\b").unwrap());
-            let plain = page.filters.is_empty() && page.sort.is_empty() && !LIMITED.is_match(base);
+            let plain = !table_view
+                && page.filters.is_empty()
+                && page.sort.is_empty()
+                && !LIMITED.is_match(base);
             let mut query: String = if plain {
                 base.into()
             } else {
-                format!("SELECT * {outer}")
+                format!("SELECT * {source}")
             };
             if !order.is_empty() {
                 query.push_str(" ORDER BY ");
