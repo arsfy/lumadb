@@ -3,7 +3,7 @@
 use crate::{Page, literal, server::Dialect};
 use anyhow::{Result, ensure};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Op {
     #[default]
     Contains,
@@ -42,7 +42,7 @@ impl Op {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterJoin {
     And,
     Or,
@@ -64,7 +64,7 @@ impl FilterJoin {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Predicate {
     /// Connects this predicate to its predecessor. The first always uses And.
     pub join: FilterJoin,

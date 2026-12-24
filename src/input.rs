@@ -137,6 +137,14 @@ impl Field {
     pub(super) fn range(&self) -> Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
     }
+    pub(super) fn restore_cursor(&mut self, cursor: usize, anchor: usize) {
+        self.cursor = self.value.floor_char_boundary(cursor.min(self.value.len()));
+        self.anchor = self.value.floor_char_boundary(anchor.min(self.value.len()));
+        self.reveal = true;
+    }
+    pub(super) fn anchor(&self) -> usize {
+        self.anchor
+    }
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.value.len();

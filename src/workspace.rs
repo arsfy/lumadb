@@ -62,6 +62,7 @@ impl Workspace {
     ) -> Self {
         let mut app = Self::from_settings(settings, w, cx);
         app.store = store;
+        app.restore_workspace(cx);
         app
     }
     #[cfg(test)]
@@ -125,6 +126,7 @@ impl Workspace {
             dialog: None,
             edit: None,
             busy: None,
+            recovery: Default::default(),
             notice: String::new(),
             notice_id: 0,
             theme: Theme::new(true),
@@ -180,7 +182,7 @@ impl Workspace {
         .detach();
         cx.notify();
     }
-    fn run(&mut self, sql: String, page: Page, mode: RunMode, cx: &mut Cx) {
+    fn run(&mut self, sql: String, mut page: Page, mode: RunMode, cx: &mut Cx) {
         if self.busy.is_some() {
             self.toast("A query is already running", cx);
             return;
@@ -191,6 +193,12 @@ impl Workspace {
             return;
         }
         let id = self.tab().id;
+        if matches!(mode, RunMode::Editor | RunMode::Page | RunMode::Reload)
+            && let Some(saved) = &self.tab().resume_grid
+            && saved.matches(&sql)
+        {
+            page = saved.page.clone();
+        }
         let metadata = if matches!(mode, RunMode::Page | RunMode::Reload | RunMode::Jump(..)) {
             self.tab().data.grid_metadata.clone()
         } else {
@@ -309,6 +317,11 @@ impl Workspace {
                             }
                             tab.messages = data.cols.is_empty();
                             tab.data = Arc::new(data);
+                            if let Some(saved) = tab.resume_grid.take()
+                                && saved.matches(&sql)
+                            {
+                                saved.apply(tab, cx);
+                            }
                         }
                         Err(e) => {
                             if mode == RunMode::Editor {
@@ -422,6 +435,13 @@ impl Workspace {
         }
     }
     pub(super) fn load_active(&mut self, cx: &mut Cx) {
+        if self.busy.is_none() && self.tab().resume_connection {
+            self.tab_mut().resume_connection = false;
+            if self.session().is_none() {
+                self.resume_target(cx);
+                return;
+            }
+        }
         if self.busy.is_some()
             || self.tab().row_draft.is_some()
             || self.edit.is_some()
@@ -796,6 +816,8 @@ impl Workspace {
                 if self.tab().table.is_none() && !self.tab().history {
                     let tab = self.tab_mut();
                     if tab.target != t {
+                        tab.resume_grid = None;
+                        tab.resume_connection = false;
                         tab.saved_name = None;
                         tab.assistant = None;
                     }

@@ -23,6 +23,7 @@ use history::Entry;
 mod input;
 mod menu;
 mod panels;
+mod recovery;
 mod removal;
 mod results;
 mod row_edit;
@@ -192,6 +193,8 @@ struct Session {
     history_revision: Option<i64>,
 }
 struct Tab {
+    resume_grid: Option<recovery::Grid>,
+    resume_connection: bool,
     id: usize,
     target: Target,
     title: String,
@@ -249,6 +252,8 @@ impl Tab {
             saved_name: None,
             table,
             editor,
+            resume_grid: None,
+            resume_connection: false,
             assistant: None,
             history: false,
             history_status: None,
@@ -302,6 +307,7 @@ struct Busy {
 }
 
 struct Workspace {
+    recovery: recovery::Autosave,
     logos: ui::ProviderLogos,
     settings: Settings,
     store: storage::Store,

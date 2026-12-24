@@ -88,7 +88,7 @@ pub struct Schema {
     pub ddl: std::collections::HashMap<String, String>,
 }
 
-#[derive(Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Page {
     pub index: usize,
     pub size: usize,

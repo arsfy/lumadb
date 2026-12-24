@@ -409,6 +409,7 @@ impl Workspace {
         self.settings.profiles[i].online = false;
         for tab in &mut self.tabs {
             if tab.target.profile == i {
+                tab.resume_connection = false;
                 tab.assistant = None;
                 tab.data = Default::default();
                 tab.install_results(vec![]);

@@ -156,7 +156,9 @@ impl Store {
             revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(endpoint,db,namespace));
             CREATE TABLE IF NOT EXISTS ai_settings(
             id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,
-            endpoint TEXT NOT NULL,api_key TEXT NOT NULL,model TEXT NOT NULL)",
+            endpoint TEXT NOT NULL,api_key TEXT NOT NULL,model TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS workspace_tabs(
+            id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, revision INTEGER NOT NULL)",
         )?;
         let revision = db.query_row(
             "SELECT coalesce(max(revision),0) FROM preferences",
@@ -194,6 +196,30 @@ impl Store {
             }
         }
         Ok(s)
+    }
+    pub(super) fn tabs(&self) -> Result<Option<(String, i64)>> {
+        let Some(db) = &self.db else { return Ok(None) };
+        Ok(db
+            .query_row(
+                "SELECT payload,revision FROM workspace_tabs WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+    pub(super) fn save_tabs(&self, payload: &str, revision: Option<i64>) -> Result<Option<i64>> {
+        let Some(db) = &self.db else { return Ok(None) };
+        let rev = db
+            .query_row(
+                "INSERT INTO workspace_tabs(id,payload,revision)
+             SELECT 1,?1,random() WHERE (SELECT revision FROM preferences WHERE id=1)=?2
+             ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=excluded.revision
+             WHERE workspace_tabs.revision=?3 RETURNING revision",
+                params![payload, self.revision, revision],
+                |r| r.get(0),
+            )
+            .context("Unable to save tabs. Check whether another window changed the workspace.")?;
+        Ok(Some(rev))
     }
     pub fn save(&mut self, s: &Settings) -> Result<()> {
         if let Some(error) = &self.error {
@@ -429,7 +455,7 @@ fn validate(s: &Settings) -> Result<()> {
 
 // Profile positions change on removal. Scope histories to connection identity
 // without including passwords or key material in the lookup key.
-fn endpoint(p: &Profile) -> String {
+pub(super) fn endpoint(p: &Profile) -> String {
     serde_json::to_string(&(
         &p.name,
         &p.kind,

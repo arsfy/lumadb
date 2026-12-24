@@ -4383,3 +4383,65 @@ fn query_assistant_stop_is_local_to_the_request(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn workspace_restores_drafts_and_table_filters_without_running_sql(root: &mut TestAppContext) {
+    use crate::storage::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tabs.sqlite");
+    let mut store = Store::isolated(&path).unwrap().0;
+    let settings = crate::fixtures::settings();
+    store.save(&settings).unwrap();
+    let clock = root.executor();
+    let (view, cx) =
+        root.add_window_view(move |w, cx| Workspace::from_store((store, settings), w, cx));
+    perform(
+        &view,
+        cx,
+        Open("Draft".into(), "DELETE FROM orders; -- 恢复".into()),
+    );
+    cx.update(|_, cx| {
+        view.read(cx).tab().editor.clone().update(cx, |f, cx| {
+            f.restore_cursor(6, 0);
+            cx.notify()
+        })
+    });
+    let t = cx.update(|_, cx| view.read(cx).tab().target.clone());
+    perform(&view, cx, Table(t, "orders".into(), false));
+    perform(&view, cx, Filter(Some(3)));
+    cx.simulate_input("paid");
+    perform(&view, cx, ApplyFilter);
+    perform(&view, cx, Sort(0));
+    clock.advance_clock(std::time::Duration::from_millis(700));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(view.read(cx).store.tabs().unwrap().is_some()));
+    cx.update(|w, _| w.remove_window());
+    drop(view);
+    cx.run_until_parked();
+    let (store, mut settings) = Store::isolated(&path).unwrap();
+    settings.profiles[0].fixture = true;
+    let (view, cx) =
+        root.add_window_view(move |w, cx| Workspace::from_store((store, settings), w, cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(s.active, 1);
+        assert_eq!(
+            s.tab().filter.as_ref().unwrap().input.read(cx).value,
+            "paid"
+        );
+        assert_eq!(s.tab().data.page.filters.len(), 1);
+        assert_eq!(s.tab().data.page.sort.len(), 1);
+        assert!(
+            s.session()
+                .unwrap()
+                .history
+                .iter()
+                .all(|h| !h.sql.contains("DELETE"))
+        );
+        let f = s.tabs[0].editor.read(cx);
+        assert_eq!(f.selection(), "DELETE");
+        assert!(f.value.ends_with("恢复"));
+    });
+}
