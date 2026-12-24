@@ -453,7 +453,6 @@ impl Workspace {
             .border_r_1()
             .border_color(p.line)
             .px(px(10.))
-            .gap(px(2.))
             .child(drag(
                 row()
                     .h(px(43.))
@@ -481,13 +480,10 @@ impl Workspace {
                     .debug_selector(|| format!("pref-{i}"))
                     .px(px(8.))
                     .gap(px(8.))
-                    .h(px(28.))
+                    .h(px(30.))
                     .rounded(px(7.))
-                    .when(d.page == i, |r| {
-                        r.bg(if p.dark { p.selected } else { rgb(0xe6f0ff) })
-                            .text_color(p.blue)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(d.page == i, |r| r.bg(p.selected).text_color(p.blue))
                     .hover(|s| if d.page == i { s } else { s.bg(p.hover) })
                     .child(
                         row()
@@ -805,6 +801,7 @@ impl Workspace {
     fn connection(&self, d: &Dialog, height: f32, cx: &Cx) -> Div {
         let p = self.theme;
         let details = matches!(d.kind, Form::Profile(..));
+        let tabbed = matches!(&d.kind, Form::Profile(_, kind) if kind != "SQLite");
         let edit = matches!(d.kind, Form::Profile(Some(_), _));
         let header = drag(
             row()
@@ -930,13 +927,21 @@ impl Workspace {
                 }));
             if !file {
                 let tab = |index, label| {
-                    btn(p, "", label, Panel(Category(index)), cx)
-                        .id(("connection-tab", index))
-                        .when(d.page == index, |b| b.bg(p.selected).text_color(p.blue))
+                    hit(
+                        ui::tab(p, ("connection-tab", index), d.page == index)
+                            .debug_selector(|| format!("connection-tab-{index}"))
+                            .child(label),
+                        Panel(Category(index)),
+                        cx,
+                    )
                 };
-                body = body.child(
+                // Reserve the taller page's scroll extent so switching at the
+                // bottom of a short window doesn't clamp the scroll position.
+                body = body.min_h(px(484.)).child(
                     row()
-                        .gap(px(4.))
+                        .h(px(30.))
+                        .border_b_1()
+                        .border_color(p.line)
                         .child(tab(0, "General"))
                         .child(tab(1, "SSH Tunnel"))
                         .when(v(10) == "On", |r| r.child(dot(p.green, 7.))),
@@ -1159,10 +1164,13 @@ impl Workspace {
         }
         col()
             .w(px(780.))
+            // Keep the centered dialog anchored across General, Advanced and SSH.
+            .when(tabbed, |form| form.h(px(620.)))
             .max_h(px(height - 44.))
             .child(header)
             .child(
                 col()
+                    .flex_grow(1.)
                     .id("profile-form")
                     .debug_selector(|| "connection-form".into())
                     .overflow_y_scroll()

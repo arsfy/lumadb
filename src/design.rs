@@ -867,38 +867,21 @@ impl Workspace {
             .overflow_hidden()
             .flex_none()
             .p(px(2.))
-            .gap(px(1.))
             .mr(px(3.))
             .bg(p.hover)
-            .rounded(px(8.))
-            .font_weight(FontWeight::MEDIUM);
+            .rounded(px(8.));
         for (design, label, symbol, size) in [
-            (false, "Data", "table-2", 64.),
+            (false, "Data", "table-2", 65.),
             (true, "Structure", "table-properties", 91.),
         ] {
             let active = design == self.tab().structure;
             let color = if active { p.blue } else { p.dim };
             switch = switch.child(hit(
-                row()
-                    .id(label)
+                ui::segment(p, label, active)
                     .debug_selector(|| format!("view-{label}"))
-                    .flex_none()
                     .h_full()
                     .w(px(if compact { 26. } else { size }))
-                    .justify_center()
                     .gap(px(6.))
-                    .rounded(px(6.))
-                    .text_color(color)
-                    // Keep listening for mouse leave while selected, or GPUI can
-                    // retain the previous hover until the next pointer exit.
-                    .when(active, |r| r.bg(p.bg).shadow_sm())
-                    .hover(|s| {
-                        if active {
-                            s
-                        } else {
-                            s.text_color(p.blue).bg(p.selected)
-                        }
-                    })
                     .child(icon(symbol, 14., color))
                     .when(!compact, |r| r.child(label)),
                 Design(design),
@@ -1017,26 +1000,16 @@ impl Workspace {
             .overflow_x_scroll()
             .h(px(34.))
             .flex_none()
-            .px(px(14.))
-            .gap(px(9.))
+            .px(px(10.))
             .border_b_1()
             .border_color(p.line);
         for (i, (title, _, symbol)) in SECTIONS.iter().enumerate() {
             let current = i == section;
             let c = if current { p.blue } else { p.dim };
             tabs = tabs.child(hit(
-                row()
-                    .id(("schema-tab", i))
+                ui::tab(p, ("schema-tab", i), current)
                     .debug_selector(|| format!("schema-tab-{i}"))
-                    .h_full()
-                    .flex_none()
-                    .gap(px(6.))
-                    .px(px(5.))
-                    .text_color(c)
                     .font_weight(FontWeight::MEDIUM)
-                    .border_b_2()
-                    .border_color(if current { c } else { p.bg })
-                    .hover(move |s| s.text_color(p.blue))
                     .child(icon(symbol, 15., c))
                     .child(*title)
                     .when(i != PREVIEW, |r| {
@@ -1064,27 +1037,15 @@ impl Workspace {
         }
         root = root.child(tabs);
         if preview {
-            let mut toggle = row()
-                .p(px(2.))
-                .bg(p.hover)
-                .rounded(px(7.))
-                .gap(px(2.))
-                .flex_none();
+            let mut toggle = row().p(px(2.)).bg(p.hover).rounded(px(8.)).flex_none();
             for (changes, label) in [(false, "Full SQL"), (true, "Changes")] {
                 let active = d.changes_only == changes;
                 toggle = toggle.child(hit(
-                    row()
-                        .id(label)
+                    ui::segment(p, label, active)
                         .debug_selector(|| format!("preview-{label}"))
-                        .justify_center()
-                        .w(px(96.))
+                        .w(px(97.))
                         .h(px(26.))
-                        .rounded(px(5.))
-                        .font_weight(FontWeight::MEDIUM)
                         .text_size(px(12.))
-                        .text_color(if active { p.blue } else { p.dim })
-                        .when(active, |r| r.bg(p.bg).shadow_sm())
-                        .hover(|s| if active { s } else { s.text_color(p.blue) })
                         .child(label),
                     SchemaEdit(PreviewChanges(changes)),
                     cx,

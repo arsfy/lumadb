@@ -58,7 +58,6 @@ impl Workspace {
             .id(("result-sets", t.id))
             .h(px(30.))
             .px(px(10.))
-            .gap(px(4.))
             .bg(p.strip)
             .border_b_1()
             .border_color(p.grid)
@@ -77,15 +76,15 @@ impl Workspace {
             } else {
                 ("table-2", format!("Result {} · {}", i + 1, data.total))
             };
-            tabs = tabs.child(
-                btn(p, symbol, &label, SelectResult(i), cx)
-                    .id(("result-tab", i))
+            tabs = tabs.child(hit(
+                ui::tab(p, ("result-tab", i), current)
                     .debug_selector(|| format!("result-tab-{i}"))
-                    .h(px(24.))
                     .text_size(px(12.))
-                    .text_color(if current { p.blue } else { p.dim })
-                    .when(current, |b| b.bg(p.selected)),
-            );
+                    .child(icon(symbol, 14., if current { p.blue } else { p.dim }))
+                    .child(label),
+                SelectResult(i),
+                cx,
+            ));
         }
         tabs
     }

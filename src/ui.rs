@@ -123,15 +123,57 @@ pub(super) fn icon(name: &str, n: f32, c: Rgba) -> Svg {
 }
 // The scene rotates this sprite without re-rendering the workspace or its grid.
 pub(super) fn spinner(p: Theme) -> Svg {
-    icon("refresh-cw", 14., p.blue)
+    icon("loader", 14., p.blue)
         .debug_selector(|| "busy-indicator".into())
         .with_timed_transformation(
             TimedTransformation::rotation(
-                std::time::Duration::from_millis(950),
+                std::time::Duration::from_millis(900),
                 Transformation::default(),
             )
-            .with_max_fps(30.),
+            .with_max_fps(60.),
         )
+}
+
+pub(super) fn tab(p: Theme, id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+    row()
+        .id(id)
+        .relative()
+        .flex_none()
+        .h_full()
+        .px(px(9.))
+        .gap(px(6.))
+        .text_color(if selected { p.blue } else { p.dim })
+        .hover(move |s| s.bg(p.hover))
+        // The indicator must never participate in layout or move the label.
+        .when(selected, |r| {
+            r.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.))
+                    .bg(p.blue),
+            )
+        })
+}
+
+pub(super) fn segment(p: Theme, label: &'static str, active: bool) -> Stateful<Div> {
+    row()
+        .id(label)
+        .flex_none()
+        .justify_center()
+        .rounded(px(6.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if active { p.blue } else { p.dim })
+        .when(active, |r| r.bg(p.bg).shadow_sm())
+        .hover(move |s| {
+            if active {
+                s
+            } else {
+                s.text_color(p.blue).bg(p.selected)
+            }
+        })
 }
 
 pub(super) fn vline(p: Theme) -> Div {
@@ -430,27 +472,21 @@ impl Workspace {
             } else {
                 "square-terminal"
             };
-            let tab = row()
-                .id(("workspace-tab", t.id))
+            let tab = tab(p, ("workspace-tab", t.id), current)
                 .group("workspace-tab")
-                .gap(px(6.))
                 .pl(px(12.))
                 .pr(px(5.))
-                .h_full()
-                .flex_none()
                 .min_w(px(112.))
                 .max_w(px(244.))
                 .overflow_hidden()
                 .border_r_1()
                 .border_color(p.line)
-                .text_color(if current { p.ink } else { p.dim })
                 .when(current, |d| d.bg(p.bar))
-                .hover(|s| if current { s } else { s.bg(p.hover) })
                 .when(
                     self.menu.as_ref().and_then(|m| m.target) == Some(TargetMenu::Tab(i)),
                     |d| d.bg(p.selected),
                 )
-                .child(icon(name, 14., p.blue))
+                .child(icon(name, 14., if current { p.blue } else { p.dim }))
                 .child(
                     div().truncate().child(
                         t.designer
@@ -959,6 +995,11 @@ impl Workspace {
                                             cx.stop_propagation();
                                             if category == "Tables" {
                                                 if s.pick_node(Some(target.clone()), &n, e, cx) {
+                                                    return;
+                                                }
+                                                if e.click_count != 2 {
+                                                    s.selected_node =
+                                                        format!("{}{n}", target.key());
                                                     return;
                                                 }
                                             } else {

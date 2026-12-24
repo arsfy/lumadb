@@ -150,6 +150,7 @@ fn table_switch_keeps_its_frame_and_hit_targets(cx: &mut TestAppContext) {
     };
     let original = layout(cx);
     assert_eq!(original[0].size, gpui::size(px(160.), px(26.)));
+    assert_eq!(original[1].right(), original[2].left());
     let theme = cx.update(|_, cx| view.read(cx).theme);
     for (step, i) in [2, 1, 2, 1].into_iter().enumerate() {
         let position = original[i].center();
@@ -496,6 +497,89 @@ fn painted_at(
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn tab_strips_keep_hover_and_selection_aligned(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui::size(px(1360.), px(900.)));
+    cx.run_until_parked();
+    let check = |cx: &mut VisualTestContext, left, right| {
+        let theme = cx.update(|_, cx| view.read(cx).theme);
+        let tabs = [bounds(cx, left), bounds(cx, right)];
+        assert_eq!(tabs[0].right(), tabs[1].left(), "{left} / {right}");
+        for i in [1, 0, 1] {
+            let x = tabs[0].right() + px(if i == 1 { 2. } else { -2. });
+            let pos = point(x, tabs[i].center().y);
+            cx.simulate_mouse_move(pos, None, Modifiers::default());
+            cx.run_until_parked();
+            assert!(painted_at(cx, pos, theme.hover), "{left} / {right}");
+            cx.simulate_click(pos, Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(
+                [bounds(cx, left), bounds(cx, right)],
+                tabs,
+                "{left} / {right}"
+            );
+            for (j, tab) in tabs.iter().enumerate() {
+                let marker = point(tab.center().x, tab.bottom() - px(1.));
+                assert_eq!(
+                    painted_at(cx, marker, theme.blue),
+                    i == j,
+                    "{left} / {right}"
+                );
+            }
+        }
+    };
+    check(cx, "tab-0", "tab-1");
+    perform(&view, cx, Design(true));
+    check(cx, "schema-tab-0", "schema-tab-1");
+    click_control(cx, "schema-tab-5");
+    let full = bounds(cx, "preview-Full SQL");
+    let changes = bounds(cx, "preview-Changes");
+    assert_eq!(full.right(), changes.left());
+    click_control(cx, "preview-Changes");
+    assert_eq!(bounds(cx, "preview-Changes"), changes);
+    perform(
+        &view,
+        cx,
+        Open("batch".into(), "SELECT 1; SELECT 2;".into()),
+    );
+    perform(&view, cx, RunAll);
+    check(cx, "result-tab-0", "result-tab-1");
+    perform(&view, cx, Preferences);
+    let first = bounds(cx, "pref-0");
+    assert_eq!(first.bottom(), bounds(cx, "pref-1").top());
+    click_control(cx, "pref-1");
+    assert_eq!(first, bounds(cx, "pref-0"));
+    perform(&view, cx, Cancel);
+    perform(&view, cx, NewConnection);
+    perform(&view, cx, Provider(1));
+    check(cx, "connection-tab-0", "connection-tab-1");
+    let general = bounds(cx, "connection-tab-0");
+    cx.simulate_mouse_move(general.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    click_control(cx, "connection-tab-0");
+    perform(&view, cx, Panel(crate::dialogs::Cmd::Advanced));
+    assert_eq!(bounds(cx, "connection-tab-0"), general);
+    check(cx, "connection-tab-0", "connection-tab-1");
+    perform(&view, cx, Panel(crate::dialogs::Cmd::Advanced));
+    cx.simulate_resize(gpui::size(px(900.), px(580.)));
+    cx.run_until_parked();
+    let form = bounds(cx, "connection-form");
+    let before = bounds(cx, "connection-tab-0");
+    cx.simulate_event(gpui::ScrollEvent {
+        position: form.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-500.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let scrolled = bounds(cx, "connection-tab-0");
+    assert!(scrolled.top() < before.top() && form.contains(&scrolled.center()));
+    click_control(cx, "connection-tab-0");
+    assert_eq!(bounds(cx, "connection-tab-0"), scrolled);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn query_tabs_share_hover_boundary_and_stay_aligned(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
@@ -602,15 +686,37 @@ fn sidebar_hover_without_scrolling(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn sidebar_click_without_scrolling(cx: &mut TestAppContext) {
+fn sidebar_table_click_selects_and_double_click_opens(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     let theme = cx.update(|_, cx| view.read(cx).theme);
+    let state = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            (s.active, s.tabs.len(), s.session().unwrap().history.len())
+        })
+    };
+    let double_click = |cx: &mut VisualTestContext, position| {
+        cx.simulate_event(gpui::MouseDownEvent {
+            position,
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+            modifiers: Modifiers::default(),
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(position, gpui::MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    };
+    let initial = state(cx);
     let customers = bounds(cx, "node-Tables-customers").center();
     cx.simulate_mouse_move(customers, None, Modifiers::default());
     cx.simulate_click(customers, Modifiers::default());
     cx.run_until_parked();
+    assert_eq!(state(cx), initial);
+    assert!(painted_at(cx, customers, theme.selected));
+    double_click(cx, customers);
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().title, "customers"));
+    assert_eq!(state(cx).1, initial.1);
     assert!(painted_at(cx, customers, theme.selected));
     let tables = bounds(cx, "folder-Tables").center();
     cx.simulate_click(tables, Modifiers::default());
@@ -619,6 +725,17 @@ fn sidebar_click_without_scrolling(cx: &mut TestAppContext) {
     cx.simulate_click(tables, Modifiers::default());
     cx.run_until_parked();
     assert!(painted_at(cx, customers, theme.selected));
+    let current = state(cx);
+    let items = bounds(cx, "node-Tables-order_items").center();
+    cx.simulate_click(items, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(state(cx), current);
+    double_click(cx, items);
+    assert_eq!(state(cx).1, initial.1 + 1);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().title, "order_items"));
+    right_click(cx, "node-Tables-orders");
+    click_control(cx, "menu-Open Table");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().title, "orders"));
 }
 #[gpui::test]
 fn create_and_alter_table(cx: &mut TestAppContext) {

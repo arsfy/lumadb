@@ -267,17 +267,8 @@ impl Workspace {
         let section = |name: &'static str, icon_name: &str, selected: bool, a: Action| {
             let c = if selected { p.blue } else { p.dim };
             hit(
-                row()
-                    .id(name)
+                ui::tab(p, name, selected)
                     .debug_selector(|| format!("query-tab-{name}"))
-                    .hover(|s| s.bg(p.hover))
-                    .h_full()
-                    .flex_none()
-                    .px(px(9.))
-                    .gap(px(6.))
-                    .text_color(c)
-                    .border_b_2()
-                    .border_color(if selected { c } else { rgba(0) })
                     .child(
                         icon(icon_name, 15., c).debug_selector(|| format!("query-tab-icon-{name}")),
                     )
