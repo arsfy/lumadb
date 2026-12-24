@@ -206,12 +206,30 @@ impl Session {
     }
 }
 impl Workspace {
+    pub(super) fn active_busy(&self) -> Option<&Busy> {
+        self.queries.get(&self.tab().id).or(self.busy.as_ref())
+    }
+
+    pub(super) fn tab_in_transaction(&self, tab: &Tab) -> bool {
+        tab.private_transaction
+            || tab.private_db.is_none()
+                && self.sessions.get(&tab.target).is_some_and(|s| {
+                    s.transaction && s.transaction_owner.is_none_or(|id| id == tab.id)
+                })
+    }
+
     pub(super) fn start_operation(&mut self, operation: Operation) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.busy = Some(Busy {
+        let busy = Busy {
             operation,
             cancel: cancel.clone(),
-        });
+        };
+        match busy.operation {
+            Operation::Query(id) | Operation::Refresh { tab_id: id, .. } => {
+                self.queries.insert(id, busy);
+            }
+            _ => self.busy = Some(busy),
+        }
         cancel
     }
 
@@ -251,24 +269,57 @@ impl Workspace {
         work: impl FnOnce(&Database, Arc<AtomicBool>) -> Result<T> + Send + 'static,
         done: impl FnOnce(&mut Self, Result<T>, &mut Cx) + 'static,
     ) {
-        if self.busy.is_some() {
+        let query = match operation {
+            Operation::Query(id) | Operation::Refresh { tab_id: id, .. } => Some(id),
+            _ => None,
+        };
+        let occupied = self.sessions.get(&target).is_some_and(|s| s.db.is_none())
+            || self.tabs.iter().any(|t| {
+                t.target == target
+                    && self.queries.contains_key(&t.id)
+                    && !self.sessions.contains_key(&target)
+            });
+        if self.busy.is_some()
+            || query.is_some_and(|id| self.queries.contains_key(&id))
+            || occupied
+                && (query.is_none()
+                    || self.tab().private_db.is_none() && self.tab_in_transaction(self.tab()))
+        {
             self.toast("Wait for the current query", cx);
             return;
         }
-        let db = self.sessions.get_mut(&target).and_then(|s| s.db.take());
+        // Overlapping tabs keep their own physical connection for subsequent pages,
+        // temporary tables, transaction commands and row edits.
+        let private = query.is_some()
+            && (occupied
+                || self.tab().private_db.is_some()
+                || self.sessions.get(&target).is_some_and(|s| {
+                    s.transaction && s.transaction_owner.is_some() && s.transaction_owner != query
+                }));
+        let db = if private {
+            self.tab_mut().private_db.take()
+        } else {
+            self.sessions.get_mut(&target).and_then(|s| s.db.take())
+        };
         let profile = db
             .is_none()
             .then(|| self.settings.profiles[target.profile].clone());
+        let need_catalog = !self.sessions.contains_key(&target);
         let cancel = self.start_operation(operation);
         let t = target.clone();
         let task = cx.background_executor().spawn(async move {
-            let mut new_session = match profile {
-                Some(p) => Some(Session::connect(&p, &t, false)?),
-                None => None,
+            let mut new_session = None;
+            let db = match (db, profile) {
+                (Some(db), _) => db,
+                (_, Some(p)) if need_catalog => {
+                    let mut session = Session::connect(&p, &t, false)?;
+                    let db = session.db.take().context("Connection unavailable")?;
+                    new_session = Some(session);
+                    db
+                }
+                (_, Some(p)) => Database::connect(&p, &t, false)?,
+                _ => anyhow::bail!("Connection unavailable"),
             };
-            let db = db
-                .or_else(|| new_session.as_mut()?.db.take())
-                .context("Connection unavailable")?;
             let result = if cancel.load(Ordering::Relaxed) {
                 Err(anyhow::anyhow!("Query cancelled"))
             } else {
@@ -279,17 +330,33 @@ impl Workspace {
         cx.spawn(async move |view, cx| {
             let outcome = task.await;
             let _ = view.update(cx, |s, cx| {
-                s.busy = None;
+                if let Some(id) = query {
+                    s.queries.remove(&id);
+                } else {
+                    s.busy = None;
+                }
                 cx.notify();
                 let result = match outcome {
                     Ok((db, new_session, result)) => {
-                        if let Some(session) = new_session {
+                        if let Some(session) = new_session
+                            && !s.sessions.contains_key(&target)
+                        {
                             s.attach(target.clone(), session);
                         }
-                        let Some(session) = s.sessions.get_mut(&target) else {
+                        if private {
+                            let Some(tab) = s
+                                .tabs
+                                .iter_mut()
+                                .find(|t| Some(t.id) == query && t.target == target)
+                            else {
+                                return;
+                            };
+                            tab.private_db = Some(db);
+                        } else if let Some(session) = s.sessions.get_mut(&target) {
+                            session.db = Some(db);
+                        } else {
                             return;
-                        };
-                        session.db = Some(db);
+                        }
                         result
                     }
                     Err(e) => Err(e),
@@ -384,7 +451,14 @@ impl Workspace {
         self.sessions.insert(t, session);
     }
     pub fn can_disconnect(&self, i: usize, cx: &App) -> Result<()> {
-        ensure!(self.busy.is_none(), "Wait for the current query");
+        ensure!(
+            self.busy.is_none()
+                && !self
+                    .tabs
+                    .iter()
+                    .any(|t| t.target.profile == i && self.queries.contains_key(&t.id)),
+            "Wait for the current query"
+        );
         ensure!(!self.has_transaction(i, None), "Commit or roll back first");
         ensure!(
             !self
@@ -410,6 +484,7 @@ impl Workspace {
         for tab in &mut self.tabs {
             if tab.target.profile == i {
                 tab.resume_connection = false;
+                tab.private_db = None;
                 tab.assistant = None;
                 tab.data = Default::default();
                 tab.install_results(vec![]);

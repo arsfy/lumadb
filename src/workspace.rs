@@ -126,6 +126,7 @@ impl Workspace {
             dialog: None,
             edit: None,
             busy: None,
+            queries: Default::default(),
             recovery: Default::default(),
             notice: String::new(),
             notice_id: 0,
@@ -183,7 +184,7 @@ impl Workspace {
         cx.notify();
     }
     fn run(&mut self, sql: String, mut page: Page, mode: RunMode, cx: &mut Cx) {
-        if self.busy.is_some() {
+        if self.active_busy().is_some() {
             self.toast("A query is already running", cx);
             return;
         }
@@ -226,23 +227,46 @@ impl Workspace {
                 let (sql, result, schema, elapsed, changed, transaction) = match outcome {
                     Ok(values) => values,
                     Err(e) => {
-                        s.toast(e.to_string(), cx);
+                        if let Some(t) = s.tabs.iter_mut().find(|t| t.id == id) {
+                            t.error = e.to_string();
+                            t.error_sql.clear();
+                            t.messages = true;
+                        }
                         if s.tab().id != id || s.tab().structure {
                             s.load_active(cx);
                         }
                         return;
                     }
                 };
-                if s.menu.as_ref().is_some_and(|m| {
-                    matches!(
-                        m.target,
-                        Some(menu::TargetMenu::Cell(..) | menu::TargetMenu::Column(_))
-                    )
-                }) {
+                if s.tab().id == id
+                    && s.menu.as_ref().is_some_and(|m| {
+                        matches!(
+                            m.target,
+                            Some(menu::TargetMenu::Cell(..) | menu::TargetMenu::Column(_))
+                        )
+                    })
+                {
                     s.menu = None;
                 }
                 let session = s.sessions.get_mut(&target).unwrap();
-                session.transaction = transaction;
+                if let Some(tab) = s
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == id && t.private_db.is_some())
+                {
+                    tab.private_transaction = transaction;
+                } else {
+                    // Table transactions historically span the target. SQL tabs pin
+                    // their own explicit transaction until commit or rollback.
+                    if !transaction {
+                        session.transaction_owner = None;
+                    } else if !session.transaction
+                        && s.tabs.iter().any(|t| t.id == id && t.table.is_none())
+                    {
+                        session.transaction_owner = Some(id);
+                    }
+                    session.transaction = transaction;
+                }
                 if let Some(schema) = schema {
                     session.schema = schema
                 }
@@ -370,10 +394,11 @@ impl Workspace {
         let Some(Busy {
             operation: Operation::Refresh { .. },
             cancel,
-        }) = &self.busy
+        }) = self.active_busy()
         else {
             return;
         };
+        let id = self.tab().id;
         let request = cancel.clone();
         cx.spawn(async move |view, cx| {
             cx.background_executor()
@@ -383,7 +408,7 @@ impl Workspace {
                 if let Some(Busy {
                     operation: Operation::Refresh { show_overlay, .. },
                     cancel,
-                }) = &mut s.busy
+                }) = s.queries.get_mut(&id).or(s.busy.as_mut())
                     && Arc::ptr_eq(cancel, &request)
                 {
                     *show_overlay = true;
@@ -396,7 +421,11 @@ impl Workspace {
 
     pub(super) fn invalidate(&mut self, target: &Target, except: Option<usize>, cx: &Cx) {
         for tab in &mut self.tabs {
-            if &tab.target != target || Some(tab.id) == except || tab.history {
+            if &tab.target != target
+                || Some(tab.id) == except
+                || tab.history
+                || self.queries.contains_key(&tab.id)
+            {
                 continue;
             }
             tab.invalidate_model(cx);
@@ -436,14 +465,14 @@ impl Workspace {
         }
     }
     pub(super) fn load_active(&mut self, cx: &mut Cx) {
-        if self.busy.is_none() && self.tab().resume_connection {
+        if self.active_busy().is_none() && self.tab().resume_connection {
             self.tab_mut().resume_connection = false;
             if self.session().is_none() {
                 self.resume_target(cx);
                 return;
             }
         }
-        if self.busy.is_some()
+        if self.active_busy().is_some()
             || self.tab().row_draft.is_some()
             || self.edit.is_some()
             || !self.profile().online
@@ -571,7 +600,8 @@ impl Workspace {
             return;
         }
         if let Some((id, label)) = self.row_write()
-            && (matches!(action, Stop | Close(_) | CloseOthers(_))
+            && (matches!(action, Close(_) | CloseOthers(_))
+                || matches!(action, Stop) && !self.queries.contains_key(&self.tab().id)
                 || matches!(action, RefreshTab(i) if self.tabs[i].id == id)
                 || self.tab().id == id
                     && matches!(action, Design(_) | PickCell(..) | Refresh | Messages(_)))
@@ -583,7 +613,7 @@ impl Workspace {
         let profile = target.profile;
         let editor = self.tab().editor.clone();
         let out = &self.tab().data;
-        if self.busy.is_some()
+        if self.active_busy().is_some()
             && matches!(
                 action,
                 Inline(..)
@@ -809,6 +839,10 @@ impl Workspace {
                 }
             }
             Use(t) => {
+                if self.tab().target != t && self.tab_in_transaction(self.tab()) {
+                    self.toast("Commit or roll back before changing databases", cx);
+                    return;
+                }
                 if !self.sessions.contains_key(&t) {
                     self.open_session(t.clone(), Use(t), w, cx);
                     return;
@@ -822,6 +856,7 @@ impl Workspace {
                 if self.tab().table.is_none() && !self.tab().history {
                     let tab = self.tab_mut();
                     if tab.target != t {
+                        tab.private_db = None;
                         tab.resume_grid = None;
                         tab.resume_connection = false;
                         tab.saved_name = None;
@@ -942,7 +977,7 @@ impl Workspace {
                 ("Format SQL".into(), Format),
             ]),
             Stop => {
-                if let Some(busy) = &self.busy {
+                if let Some(busy) = self.active_busy() {
                     busy.cancel.store(true, Ordering::Relaxed)
                 }
             }
@@ -958,7 +993,7 @@ impl Workspace {
                 );
                 f.replace_all(&sql, w, cx)
             }),
-            Transaction => self.popup(if self.session().is_some_and(|s| s.transaction) {
+            Transaction => self.popup(if self.tab_in_transaction(self.tab()) {
                 vec![
                     ("Commit".into(), Sql("COMMIT;".into())),
                     ("Roll Back".into(), Sql("ROLLBACK;".into())),
@@ -968,7 +1003,7 @@ impl Workspace {
             }),
             Sql(sql) => self.run(sql, self.first(), RunMode::Transaction, cx),
             Refresh => {
-                if self.busy.is_none() {
+                if self.active_busy().is_none() {
                     self.tab_mut().invalidate_model(cx);
                 }
                 if self.tab().structure {

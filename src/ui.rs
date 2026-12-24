@@ -534,6 +534,8 @@ impl Workspace {
                 )
                 .child(if self.row_write().is_some_and(|(id, _)| id == t.id) {
                     spinner(p).debug_selector(|| format!("writing-tab-{i}"))
+                } else if self.queries.contains_key(&t.id) {
+                    spinner(p).debug_selector(|| format!("running-tab-{i}"))
                 } else {
                     icon(name, 14., if current { p.blue } else { p.dim })
                 })
@@ -556,10 +558,9 @@ impl Workspace {
                             .child(format!("/  {}", t.target.db)),
                     )
                 })
-                .when(
-                    self.sessions.get(&t.target).is_some_and(|s| s.transaction),
-                    |d| d.child(dot(rgb(0xf7b94c), 6.)),
-                )
+                .when(self.tab_in_transaction(t), |d| {
+                    d.child(dot(rgb(0xf7b94c), 6.))
+                })
                 .child(gap())
                 .child(hit(
                     row()
@@ -682,7 +683,9 @@ impl Workspace {
                     p,
                     "square",
                     "",
-                    if self.busy.is_some() && self.row_write().is_none() {
+                    if self.queries.contains_key(&self.tab().id)
+                        || self.busy.is_some() && self.row_write().is_none()
+                    {
                         Stop
                     } else {
                         Noop
@@ -737,7 +740,7 @@ impl Workspace {
             })
     }
     pub(super) fn transaction(&self, compact: bool, cx: &Cx) -> Stateful<Div> {
-        let tx = self.session().is_some_and(|s| s.transaction);
+        let tx = self.tab_in_transaction(self.tab());
         btn(
             self.theme,
             "git-branch",

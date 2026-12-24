@@ -183,6 +183,7 @@ impl Default for Settings {
 }
 #[derive(Default)]
 struct Session {
+    transaction_owner: Option<usize>,
     db: Option<Database>,
     version: String,
     details: Vec<(&'static str, String)>,
@@ -194,6 +195,8 @@ struct Session {
     history_revision: Option<i64>,
 }
 struct Tab {
+    private_db: Option<Database>,
+    private_transaction: bool,
     seek_column: Option<String>,
     resume_grid: Option<recovery::Grid>,
     resume_connection: bool,
@@ -255,6 +258,8 @@ impl Tab {
             table,
             editor,
             resume_grid: None,
+            private_db: None,
+            private_transaction: false,
             seek_column: None,
             resume_connection: false,
             assistant: None,
@@ -336,6 +341,7 @@ struct Workspace {
     dialog: Option<Dialog>,
     edit: Option<row_edit::Draft>,
     busy: Option<Busy>,
+    queries: HashMap<usize, Busy>,
     notice: String,
     notice_id: usize,
     theme: Theme,

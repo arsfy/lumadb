@@ -258,7 +258,7 @@ impl Workspace {
     }
     pub(super) fn open_context(&mut self, target: TargetMenu, w: &mut Window, cx: &mut Cx) {
         use TargetMenu::*;
-        let idle = self.busy.is_none();
+        let idle = self.active_busy().is_none();
         if let Cell(r, i) = target {
             if self.edit.is_some() {
                 return;
@@ -541,6 +541,15 @@ impl Workspace {
             {
                 dirty += 1;
             }
+        }
+        if self.tabs.iter().any(|t| {
+            ids.contains(&t.id) && (self.queries.contains_key(&t.id) || self.tab_in_transaction(t))
+        }) {
+            self.toast(
+                "Stop running queries and finish transactions before closing",
+                cx,
+            );
+            return;
         }
         if dirty == 0 {
             self.close_tabs(&ids, cx);

@@ -140,7 +140,7 @@ fn grid_refresh_identifies_the_request_and_keeps_rows_visible(cx: &mut TestAppCo
         assert_eq!(layer.bottom(), bounds(cx, "grid-scrollbar").bottom());
         let blue = cx.update(|_, cx| {
             let s = view.read(cx);
-            let crate::Operation::Refresh { label, .. } = s.busy.as_ref().unwrap().operation else {
+            let crate::Operation::Refresh { label, .. } = s.active_busy().unwrap().operation else {
                 panic!("expected a grid refresh");
             };
             assert_eq!(label, expected);
@@ -647,7 +647,7 @@ fn clearing_an_inflight_filter_does_not_leave_hidden_results(cx: &mut TestAppCon
     cx.update(|w, cx| {
         view.update(cx, |s, cx| {
             s.action(FilterValue(3, "paid".into()), w, cx);
-            assert!(s.busy.is_some());
+            assert!(s.active_busy().is_some());
             s.action(ClearFilter, w, cx);
         })
     });
@@ -2956,7 +2956,7 @@ fn structure_requested_while_first_page_is_pending(cx: &mut TestAppContext) {
         cx.update(|w, cx| {
             view.update(cx, |s, cx| {
                 s.action(Switch(i), w, cx);
-                assert!(s.busy.is_some());
+                assert!(s.active_busy().is_some());
                 if cancel {
                     s.action(Stop, w, cx);
                 }
@@ -3018,7 +3018,7 @@ fn opening_structure_defers_rows_and_preserves_drafts(cx: &mut TestAppContext) {
     cx.update(|w, cx| {
         view.update(cx, |s, cx| {
             s.action(Table(target.clone(), "orders".into(), true), w, cx);
-            assert!(s.busy.is_some());
+            assert!(s.active_busy().is_some());
             assert!(s.tab().data.rows.is_empty());
         })
     });
@@ -3877,7 +3877,7 @@ fn filter_response_and_paging_never_submit_newer_text(cx: &mut TestAppContext) {
         view.update(cx, |s, cx| {
             let count = s.session().unwrap().history.len();
             s.action(FilterValue(3, "paid".into()), w, cx);
-            assert!(s.busy.is_some());
+            assert!(s.active_busy().is_some());
             s.tab()
                 .filter
                 .as_ref()
@@ -4483,4 +4483,53 @@ fn quick_open_navigates_columns_views_and_offline_queries(cx: &mut TestAppContex
         assert_eq!(s.tab().editor.read(cx).value, "SELECT 42");
         assert!(s.session().is_none());
     });
+}
+
+#[gpui::test]
+fn parallel_queries_have_independent_results_cancellation_and_transactions(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |s, cx| {
+            s.action(Open("first".into(), "SELECT 11".into()), w, cx);
+            s.action(Run, w, cx);
+            let first = s.tab().id;
+            s.action(Open("second".into(), "SELECT 22".into()), w, cx);
+            s.action(Run, w, cx);
+            assert_eq!(s.queries.len(), 2);
+            s.action(Stop, w, cx);
+            assert!(
+                !s.queries[&first]
+                    .cancel
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+            assert!(
+                s.active_busy()
+                    .unwrap()
+                    .cancel
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tabs[3].data.visible(0, 0), "11");
+        assert!(s.queries.is_empty());
+        assert!(s.tab().data.rows.is_empty());
+        assert!(s.tab().private_db.is_some());
+    });
+    perform(&view, cx, Sql("BEGIN".into()));
+    perform(&view, cx, Switch(3));
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(!s.tab_in_transaction(s.tab()));
+        assert!(s.tab_in_transaction(&s.tabs[4]));
+    });
+    perform(&view, cx, Switch(4));
+    perform(&view, cx, Sql("ROLLBACK".into()));
+    perform(&view, cx, Run);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "22"));
 }

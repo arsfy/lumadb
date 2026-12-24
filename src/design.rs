@@ -456,7 +456,7 @@ impl Workspace {
         self.activate(self.tabs.len() - 1, cx);
     }
     pub(super) fn load_design(&mut self, cx: &mut Cx) {
-        if !self.tab().structure || self.tab().designer.is_some() || self.busy.is_some() {
+        if !self.tab().structure || self.tab().designer.is_some() || self.active_busy().is_some() {
             return;
         }
         let Some(table) = self.tab().table.clone() else {
@@ -561,7 +561,7 @@ impl Workspace {
             return;
         };
         let section = d.section;
-        let writable = d.base.reason.is_empty() && self.busy.is_none();
+        let writable = d.base.reason.is_empty() && self.active_busy().is_none();
         d.error.clear();
         match cmd {
             PreviewChanges(changes) => {
@@ -900,7 +900,7 @@ impl Workspace {
                 row()
                     .p(px(22.))
                     .gap(px(8.))
-                    .when(self.busy.is_some(), |d| d.child(ui::spinner(p)))
+                    .when(self.active_busy().is_some(), |d| d.child(ui::spinner(p)))
                     .child(if self.tab().structure_error.is_empty() {
                         "Loading structure…".to_string()
                     } else {
@@ -921,7 +921,7 @@ impl Workspace {
             .filter(|r| r.key != 0)
             .collect::<Vec<_>>();
         keys.sort_by_key(|r| r.key);
-        let editable = d.base.reason.is_empty() && self.busy.is_none();
+        let editable = d.base.reason.is_empty() && self.active_busy().is_none();
         let compact = width < 800.;
         let act = |ok, cmd| if ok { SchemaEdit(cmd) } else { Noop };
         let sql = if preview {
@@ -990,7 +990,7 @@ impl Workspace {
                 p,
                 "refresh-cw",
                 "",
-                act(!dirty && self.busy.is_none(), Reload),
+                act(!dirty && self.active_busy().is_none(), Reload),
                 cx,
             ));
         }

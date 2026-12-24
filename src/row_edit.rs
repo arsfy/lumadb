@@ -539,7 +539,12 @@ impl Workspace {
             self.focus.focus(w, cx);
             return true;
         }
-        let changes = match self.session().and_then(|s| s.db.as_ref()) {
+        let changes = match self
+            .tab()
+            .private_db
+            .as_ref()
+            .or_else(|| self.session().and_then(|s| s.db.as_ref()))
+        {
             Some(db) => edit.validate(&self.tab().data, db, cx),
             None => Err((edit.active, "Database unavailable".to_owned())),
         };
@@ -595,8 +600,18 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) -> Result<()> {
-        ensure!(self.busy.is_none(), "Wait for the current operation");
+        ensure!(
+            self.active_busy().is_none(),
+            "Wait for the current operation"
+        );
         ensure!(self.profile().online, "Connect first");
+        ensure!(
+            self.tab().private_db.is_some()
+                || !self
+                    .session()
+                    .is_some_and(|s| s.transaction && !self.tab_in_transaction(self.tab())),
+            "Finish the other tab's transaction first"
+        );
         let tab = self.tab();
         let tab_id = tab.id;
         let target = tab.target.clone();
@@ -606,10 +621,12 @@ impl Workspace {
             _ => None,
         };
         // A write must use the existing connection, including its open transaction.
+        let private = self.tab().private_db.is_some();
         let mut db = self
-            .sessions
-            .get_mut(&target)
-            .and_then(|s| s.db.take())
+            .tab_mut()
+            .private_db
+            .take()
+            .or_else(|| self.sessions.get_mut(&target).and_then(|s| s.db.take()))
             .context("Database unavailable")?;
         self.start_operation(Operation::Write {
             tab_id,
@@ -629,7 +646,13 @@ impl Workspace {
                 let Some(session) = s.sessions.get_mut(&target) else {
                     return;
                 };
-                session.db = Some(db);
+                if private {
+                    if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        t.private_db = Some(db)
+                    }
+                } else {
+                    session.db = Some(db);
+                }
                 let result = match result {
                     Ok(done) => done,
                     Err(e) => {

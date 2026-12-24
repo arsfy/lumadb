@@ -679,6 +679,11 @@ impl Workspace {
         self.sessions
             .iter()
             .any(|(t, s)| t.profile == profile && db.is_none_or(|n| t.db == n) && s.transaction)
+            || self.tabs.iter().any(|t| {
+                t.target.profile == profile
+                    && db.is_none_or(|n| t.target.db == n)
+                    && t.private_transaction
+            })
     }
     fn refresh_targets(&mut self, source: Node, mut targets: Vec<Target>, cx: &mut Cx) {
         let Some(t) = targets.pop() else {

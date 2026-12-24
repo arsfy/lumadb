@@ -191,7 +191,7 @@ impl Workspace {
         });
     }
     pub(super) fn apply_filter(&mut self, cx: &mut Cx) {
-        if self.busy.is_some() || self.edit.is_some() {
+        if self.active_busy().is_some() || self.edit.is_some() {
             return;
         }
         let mut page = self.tab().data.page.clone();
@@ -258,7 +258,7 @@ impl Workspace {
 
     fn result_activity(&self) -> Option<&'static str> {
         let tab = self.tab();
-        match &self.busy.as_ref()?.operation {
+        match &self.active_busy()?.operation {
             Operation::Write { tab_id, label } | Operation::Refresh { tab_id, label, .. }
                 if *tab_id == tab.id =>
             {
@@ -435,8 +435,8 @@ impl Workspace {
         let count = total.div_ceil(size).max(1);
         let first = page.index * size;
         let last = first + out.rows.len();
-        let left = page.index > 0 && self.busy.is_none();
-        let right = page.index + 1 < count && self.busy.is_none();
+        let left = page.index > 0 && self.active_busy().is_none();
+        let right = page.index + 1 < count && self.active_busy().is_none();
         let button = |name: &'static str, action| btn(p, name, "", action, cx).id(name).px(px(5.));
         let mut footer = row()
             .h(px(32.))
@@ -451,7 +451,7 @@ impl Workspace {
         if !t.messages && !out.cols.is_empty() {
             let dirty = self.edit.as_ref().map_or(0, |d| d.changes(cx));
             let add = out.editable.as_ref().is_some_and(|s| s.insert)
-                && self.busy.is_none()
+                && self.active_busy().is_none()
                 && self.edit.as_ref().is_none_or(|d| d.row.is_some());
             for (i, (symbol, enabled, action, fg, bg)) in [
                 ("plus", add, Edit(None, 0), p.blue, rgba(0)),
@@ -506,7 +506,7 @@ impl Workspace {
                 |d| {
                     d.child(button(
                         "refresh-cw",
-                        if self.busy.is_some() || !t.can_refresh() {
+                        if self.active_busy().is_some() || !t.can_refresh() {
                             Noop
                         } else {
                             Refresh
@@ -619,7 +619,7 @@ impl Workspace {
                     p,
                     "",
                     &format!("{} / {}", page.index + 1, count),
-                    if total > 0 && self.busy.is_none() {
+                    if total > 0 && self.active_busy().is_none() {
                         GoToRow
                     } else {
                         Noop
@@ -840,7 +840,7 @@ impl Workspace {
             tab_id,
             label,
             show_overlay,
-        } = self.busy.as_ref()?.operation
+        } = self.active_busy()?.operation
         else {
             return None;
         };
@@ -1493,7 +1493,7 @@ impl Workspace {
             .filter(|(r, _)| *r < out.rows.len())
             .unwrap_or((0, 0));
         let index = r + out.page.index * out.page.size;
-        let idle = self.busy.is_none();
+        let idle = self.active_busy().is_none();
         let header = row()
             .flex_none()
             .h(px(32.))
@@ -1628,7 +1628,7 @@ impl Workspace {
         {
             let compact = width < 740.;
             let has_term = f.has_term(cx);
-            let can_apply = self.busy.is_none() && f.changed(&out.page.filters, cx);
+            let can_apply = self.active_busy().is_none() && f.changed(&out.page.filters, cx);
             let connector = |index: usize, join: FilterJoin| {
                 btn(p, "", join.label(), ToggleFilterJoin(index), cx)
                     .id(("filter-join", index))
