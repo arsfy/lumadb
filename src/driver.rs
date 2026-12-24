@@ -464,7 +464,7 @@ impl Workspace {
             !self
                 .tabs
                 .iter()
-                .any(|tab| tab.target.profile == i && tab.row_draft.is_some()),
+                .any(|tab| tab.target.profile == i && tab.pending_rows()),
             "Save or discard pending row edits before disconnecting."
         );
         ensure!(
@@ -485,6 +485,7 @@ impl Workspace {
             if tab.target.profile == i {
                 tab.resume_connection = false;
                 tab.private_db = None;
+                tab.batch = None;
                 tab.assistant = None;
                 tab.data = Default::default();
                 tab.install_results(vec![]);

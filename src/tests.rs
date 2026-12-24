@@ -4533,3 +4533,113 @@ fn parallel_queries_have_independent_results_cancellation_and_transactions(
     perform(&view, cx, Run);
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "22"));
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn batch_edit_stages_previews_discards_and_commits(cx: &mut TestAppContext) {
+    use crate::batch::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    click_control(cx, "batch-start");
+    click_control(cx, "batch-row-0");
+    perform(&view, cx, Batch(Cmd::Toggle(2, true)));
+    click_control(cx, "batch-edit");
+    perform(
+        &view,
+        cx,
+        Panel(crate::dialogs::Cmd::Set(0, "status".into())),
+    );
+    cx.simulate_input("reviewed");
+    perform(&view, cx, Submit);
+    perform(&view, cx, Sort(1));
+    perform(&view, cx, Switch(2));
+    perform(&view, cx, Switch(1));
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert_eq!(t.batch.as_ref().unwrap().pending.len(), 3);
+        assert_ne!(t.data.visible(0, 3), "reviewed");
+    });
+    click_control(cx, "batch-apply");
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert!(t.batch.is_none());
+        for r in 0..3 {
+            assert_eq!(t.data.visible(r, 3), "reviewed");
+        }
+    });
+    for cmd in [
+        Cmd::Start,
+        Cmd::All,
+        Cmd::Delete,
+        Cmd::Discard,
+        Cmd::Start,
+        Cmd::Toggle(1, false),
+        Cmd::Toggle(2, false),
+        Cmd::Delete,
+        Cmd::Apply,
+    ] {
+        perform(&view, cx, Batch(cmd));
+    }
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(matches!(
+            s.dialog.as_ref().unwrap().kind,
+            crate::Form::BatchDelete
+        ));
+        assert_eq!(s.tab().data.total, 2256);
+    });
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert!(t.batch.is_none());
+        assert_eq!(t.data.total, 2254);
+    });
+}
+
+#[gpui::test]
+fn batch_conflict_keeps_edits_and_protects_the_tab(cx: &mut TestAppContext) {
+    use crate::batch::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    for a in [
+        Switch(1),
+        Batch(Cmd::Start),
+        Batch(Cmd::Toggle(0, false)),
+        Batch(Cmd::Edit),
+        Panel(crate::dialogs::Cmd::Set(0, "payment_method".into())),
+        OptionToggle,
+        Submit,
+    ] {
+        perform(&view, cx, a);
+    }
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let id = s.tab().data.editable.as_ref().unwrap().ids[0];
+        let Some(crate::Database::Local(db)) = s.session().unwrap().db.as_ref() else {
+            panic!()
+        };
+        db.execute("UPDATE orders SET status='external' WHERE id=?", [id])
+            .unwrap();
+    });
+    perform(&view, cx, Batch(Cmd::Apply));
+    perform(&view, cx, Connect(0));
+    perform(&view, cx, Close(1));
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.profile().online);
+        assert!(s.tab().pending_rows());
+        assert!(matches!(
+            s.dialog.as_ref().unwrap().kind,
+            crate::Form::CloseTabs(_)
+        ));
+    });
+    perform(&view, cx, Cancel);
+    perform(&view, cx, Batch(Cmd::Discard));
+    perform(&view, cx, Refresh);
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert_eq!(t.data.visible(0, 3), "external");
+        assert!(t.data.rows[0][4].is_some());
+    });
+}

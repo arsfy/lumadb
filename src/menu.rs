@@ -533,7 +533,7 @@ impl Workspace {
                 .saved_name
                 .as_ref()
                 .and_then(|n| self.settings.saved.get(&t.target.key())?.get(n));
-            if t.row_draft.is_some()
+            if t.pending_rows()
                 || t.designer.as_ref().is_some_and(|d| d.dirty(cx))
                 || (!t.history
                     && t.table.is_none()
@@ -555,20 +555,19 @@ impl Workspace {
             self.close_tabs(&ids, cx);
             return;
         }
-        let mut d =
-            if !others && self.tabs[i].row_draft.is_none() && self.tabs[i].designer.is_some() {
-                Dialog::new(Form::CloseDraft(i), "Close Tab", "Discard")
-            } else {
-                Dialog::new(
-                    Form::CloseTabs(ids),
-                    if others {
-                        "Close Other Tabs"
-                    } else {
-                        "Close Tab"
-                    },
-                    "Discard",
-                )
-            };
+        let mut d = if !others && !self.tabs[i].pending_rows() && self.tabs[i].designer.is_some() {
+            Dialog::new(Form::CloseDraft(i), "Close Tab", "Discard")
+        } else {
+            Dialog::new(
+                Form::CloseTabs(ids),
+                if others {
+                    "Close Other Tabs"
+                } else {
+                    "Close Tab"
+                },
+                "Discard",
+            )
+        };
         d.info = if dirty == 1 {
             "Discard unsaved changes in one tab?".into()
         } else {

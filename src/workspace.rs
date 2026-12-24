@@ -185,6 +185,10 @@ impl Workspace {
         cx.notify();
     }
     fn run(&mut self, sql: String, mut page: Page, mode: RunMode, cx: &mut Cx) {
+        if self.tab().batch.is_some() {
+            self.toast("Apply or discard the batch first", cx);
+            return;
+        }
         if self.active_busy().is_some() {
             self.toast("A query is already running", cx);
             return;
@@ -478,6 +482,7 @@ impl Workspace {
         }
         if self.active_busy().is_some()
             || self.tab().row_draft.is_some()
+            || self.tab().batch.is_some()
             || self.edit.is_some()
             || !self.profile().online
         {
@@ -600,6 +605,41 @@ impl Workspace {
         if !matches!(action, ApplyLimit | CancelLimit | Noop) {
             self.limit_input = None;
         }
+        if self.tab().batch.is_some()
+            && matches!(
+                action,
+                Inline(..)
+                    | Edit(..)
+                    | Delete(_)
+                    | Use(_)
+                    | Design(_)
+                    | Messages(true)
+                    | ToggleFilter
+                    | ToggleSearch
+                    | SelectResult(_)
+                    | InspectRow
+                    | ApplyFilter
+                    | ClearFilter
+                    | FilterValue(..)
+                    | FilterNull(_)
+                    | Filter(_)
+                    | Sort(_)
+                    | ExtendSort(_)
+                    | SortBy(_)
+                    | JumpRow(_)
+                    | Limit(_)
+                    | ApplyLimit
+                    | Page(_)
+                    | Refresh
+                    | Hide(_)
+                    | Export
+                    | Related(..)
+                    | Transaction
+            )
+        {
+            self.toast("Apply or discard the batch first", cx);
+            return;
+        }
         if !self.before_grid_action(&action, w, cx) {
             return;
         }
@@ -656,6 +696,11 @@ impl Workspace {
         }
         let mut page = out.page.clone();
         match action {
+            Batch(cmd) => {
+                if let Err(e) = self.batch_action(cmd, w, cx) {
+                    self.toast(e.to_string(), cx)
+                }
+            }
             QuickOpen => self.quick_open(w, cx),
             PickObject(i) => self.pick_object(i, w, cx),
             Submit if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(Form::Finder(_))) => {
@@ -763,7 +808,7 @@ impl Workspace {
                             .push(Tab::new(self.serial, t, &name, "", Some(name.clone()), cx));
                         self.tabs.len() - 1
                     });
-                self.tabs[i].structure = structure;
+                self.tabs[i].structure = structure && self.tabs[i].batch.is_none();
                 self.activate(i, cx);
             }
             Design(v) => {

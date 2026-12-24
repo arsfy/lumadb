@@ -85,56 +85,67 @@ impl Draft {
             {
                 continue;
             }
-            let name = &out.cols[i].name;
-            let Some(s) = val else {
-                if !field.nullable {
-                    return Err((i, format!("{name} is required.")));
-                }
-                changes.push((i, Value::Null));
-                continue;
-            };
-            if field.key && s.trim().is_empty() {
-                return Err((i, format!("{name} is required.")));
-            }
-            let ty = &out.cols[i].ty;
-            let members = &out.cols[i].enum_values;
-            let value = if !members.is_empty() {
-                if !members.iter().any(|v| v == s) {
-                    return Err((i, format!("Choose a value from the {name} enum.")));
-                }
-                Value::Text(s.to_owned())
-            } else if let Some(kind) = cell.temporal {
-                if matches!(db, Database::Local(_)) && !kind.valid(s) {
-                    return Err((i, format!("{name} must be a valid {} value.", kind.hint())));
-                }
-                Value::Text(s.into())
-            } else if matches!(db, Database::Remote(_)) {
-                Value::Text(s.into())
-            } else if ty.contains("INT") {
-                Value::Integer(
-                    s.trim()
-                        .parse()
-                        .map_err(|_| (i, format!("{name} must be an integer.")))?,
-                )
-            } else if ["REAL", "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC"]
-                .iter()
-                .any(|v| ty.contains(v))
-            {
-                Value::Real(
-                    s.trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite())
-                        .ok_or_else(|| (i, format!("{name} must be a valid number.")))?,
-                )
-            } else {
-                Value::Text(s.to_owned())
-            };
+            let value = parse_value(out, i, val, matches!(db, Database::Remote(_)))?;
             changes.push((i, value));
         }
         Ok(changes)
     }
 }
+pub(super) fn parse_value(
+    out: &Output,
+    i: usize,
+    val: Option<&str>,
+    remote: bool,
+) -> std::result::Result<Value, (usize, String)> {
+    let field = &out.editable.as_ref().unwrap().fields[i];
+    let name = &out.cols[i].name;
+    let Some(s) = val else {
+        if !field.nullable {
+            return Err((i, format!("{name} is required.")));
+        }
+        return Ok(Value::Null);
+    };
+    if field.key && s.trim().is_empty() {
+        return Err((i, format!("{name} is required.")));
+    }
+    let ty = &out.cols[i].ty;
+    let members = &out.cols[i].enum_values;
+    let value = if !members.is_empty() {
+        if !members.iter().any(|v| v == s) {
+            return Err((i, format!("Choose a value from the {name} enum.")));
+        }
+        Value::Text(s.to_owned())
+    } else if let Some(kind) = temporal::Kind::for_column(&out.cols[i]) {
+        if !remote && !kind.valid(s) {
+            return Err((i, format!("{name} must be a valid {} value.", kind.hint())));
+        }
+        Value::Text(s.into())
+    } else if remote {
+        Value::Text(s.into())
+    } else if ty.contains("INT") {
+        Value::Integer(
+            s.trim()
+                .parse()
+                .map_err(|_| (i, format!("{name} must be an integer.")))?,
+        )
+    } else if ["REAL", "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC"]
+        .iter()
+        .any(|v| ty.contains(v))
+    {
+        Value::Real(
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| (i, format!("{name} must be a valid number.")))?,
+        )
+    } else {
+        Value::Text(s.to_owned())
+    };
+
+    Ok(value)
+}
+
 fn write(db: &Connection, sql: &str, values: &[Value], log: &mut Vec<String>) -> Result<()> {
     let mut stmt = db.prepare(sql)?;
     ensure!(
@@ -145,6 +156,9 @@ fn write(db: &Connection, sql: &str, values: &[Value], log: &mut Vec<String>) ->
     Ok(())
 }
 fn check_row(db: &Connection, out: &Output, row: usize) -> Result<()> {
+    check_rows(db, out, [row])
+}
+fn check_rows(db: &Connection, out: &Output, rows: impl IntoIterator<Item = usize>) -> Result<()> {
     let source = out.editable.as_ref().context("Read-only results")?;
     let current = db::execute(db, &out.source, out.page.clone(), Default::default())?;
     let now = current
@@ -155,9 +169,11 @@ fn check_row(db: &Connection, out: &Output, row: usize) -> Result<()> {
         source.base == now.base
             && source.join == now.join
             && now.fields == source.fields
-            && source.ids.get(row) == now.ids.get(row)
-            && source.linked_ids.get(row) == now.linked_ids.get(row)
-            && current.rows.get(row) == out.rows.get(row),
+            && rows
+                .into_iter()
+                .all(|row| source.ids.get(row) == now.ids.get(row)
+                    && source.linked_ids.get(row) == now.linked_ids.get(row)
+                    && current.rows.get(row) == out.rows.get(row)),
         "This row changed. Refresh the results before editing."
     );
     Ok(())
@@ -335,7 +351,56 @@ struct WriteResult {
     refreshed: Option<(Output, i64)>,
 }
 
+pub(super) fn batch_write(
+    db: &mut Database,
+    out: &Output,
+    changes: batch::Changes,
+) -> Result<String> {
+    use batch::Change;
+    let source = out.editable.as_ref().context("Read-only results")?;
+    ensure!(
+        source.join.is_none() && !changes.is_empty(),
+        "Select changes in a single table"
+    );
+    if let Database::Remote(c) = db {
+        return c.batch_rows(out, changes);
+    }
+    let Database::Local(c) = db else {
+        unreachable!()
+    };
+    let tx = c.savepoint()?;
+    check_rows(&tx, out, changes.keys().copied())?;
+    let mut log = vec![];
+    for (r, change) in changes {
+        match change {
+            Change::Delete => write(&tx, &delete_sql(out, r)?, &[], &mut log)?,
+            Change::Update(fields) => {
+                let mut names = vec![];
+                let mut values = vec![];
+                for (i, val) in fields {
+                    names.push(format!("{} = ?", ident(&source.fields[i].name)));
+                    values.push(
+                        parse_value(out, i, val.as_deref(), false)
+                            .map_err(|(_, e)| anyhow::anyhow!(e))?,
+                    );
+                }
+                values.push(Value::Integer(source.ids[r]));
+                let sql = format!(
+                    "UPDATE main.{} SET {} WHERE {} = ?;",
+                    ident(&source.base.table),
+                    names.join(", "),
+                    source.base.rowid
+                );
+                write(&tx, &sql, &values, &mut log)?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(log.join("\n"))
+}
+
 enum RowWrite {
+    Batch(batch::Changes),
     Save(Option<usize>, Vec<(usize, Value)>),
     Delete(usize, String),
 }
@@ -346,6 +411,7 @@ impl RowWrite {
             Self::Save(Some(_), _) => "Saving changes…",
             Self::Save(None, _) => "Adding row…",
             Self::Delete(..) => "Deleting row…",
+            Self::Batch(_) => "Applying changes…",
         }
     }
 
@@ -361,6 +427,10 @@ impl RowWrite {
                     refreshed: Some((data, id)),
                 })
             }
+            Self::Batch(changes) => Ok(WriteResult {
+                sql: batch_write(db, out, changes)?,
+                refreshed: None,
+            }),
             Self::Delete(row, sql) => {
                 match db {
                     Database::Local(c) => {
@@ -593,6 +663,17 @@ impl Workspace {
         self.write_row(RowWrite::Delete(row, sql), None, w, cx)
     }
 
+    pub(super) fn apply_batch(&mut self, w: &mut Window, cx: &mut Cx) -> Result<()> {
+        let changes = self
+            .tab()
+            .batch
+            .as_ref()
+            .context("No pending batch")?
+            .pending
+            .clone();
+        self.write_row(RowWrite::Batch(changes), None, w, cx)
+    }
+
     fn write_row(
         &mut self,
         write: RowWrite,
@@ -616,6 +697,7 @@ impl Workspace {
         let tab_id = tab.id;
         let target = tab.target.clone();
         let data = tab.data.clone();
+        let batch = matches!(write, RowWrite::Batch(_));
         let deleted_row = match write {
             RowWrite::Delete(row, _) => Some(row),
             _ => None,
@@ -673,6 +755,10 @@ impl Workspace {
                     return;
                 };
                 tab.log = true;
+                if batch {
+                    tab.batch = None;
+                    tab.selected = None;
+                }
                 if let Some((data, id)) = result.refreshed {
                     let column = tab.row_draft.take().expect("pending save draft").active;
                     let pos = data

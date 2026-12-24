@@ -128,11 +128,9 @@ impl Workspace {
                         }
                 };
                 ensure!(
-                    !self
-                        .tabs
-                        .iter()
-                        .any(|t| closing(t) && t.designer.as_ref().is_some_and(|d| d.dirty(cx))),
-                    "Apply or discard unsaved structure changes first"
+                    !self.tabs.iter().any(|t| closing(t)
+                        && (t.pending_rows() || t.designer.as_ref().is_some_and(|d| d.dirty(cx)))),
+                    "Apply or discard unsaved changes first"
                 );
                 let sql = if let Removal::Index(_, index) = object
                     && self.settings.profiles[target.profile].kind == "MySQL"
@@ -187,12 +185,9 @@ impl Workspace {
         );
         let affected = |t: &Target| t.profile == profile && db.is_none_or(|name| t.db == name);
         ensure!(
-            !self
-                .tabs
-                .iter()
-                .any(|tab| affected(&tab.target)
-                    && tab.designer.as_ref().is_some_and(|d| d.dirty(cx))),
-            "Apply or discard unsaved structure changes first"
+            !self.tabs.iter().any(|tab| affected(&tab.target)
+                && (tab.pending_rows() || tab.designer.as_ref().is_some_and(|d| d.dirty(cx)))),
+            "Apply or discard unsaved changes first"
         );
         if let Some(name) = db {
             ensure!(
@@ -273,6 +268,7 @@ impl Workspace {
             tab.saved_name = None;
             tab.assistant = None;
             tab.private_db = None;
+            tab.batch = None;
             tab.target = fallback.clone();
             tab.data = Default::default();
             tab.install_results(vec![]);

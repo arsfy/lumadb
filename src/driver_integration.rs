@@ -1157,3 +1157,62 @@ fn data_workflow_recovers_idle_connection(root: &mut gpui::TestAppContext) {
         });
     }
 }
+
+fn check_batch(db: &mut Database) -> Result<()> {
+    use crate::{
+        batch::{Change, Changes},
+        row_edit::batch_write,
+    };
+    db.write("CREATE TABLE batch_checks(id INT PRIMARY KEY, label VARCHAR(64) UNIQUE)")?;
+    db.write("INSERT INTO batch_checks VALUES (1, 'one'), (2, 'two'), (3, 'three')")?;
+    let load = |db: &Database| {
+        db.execute(
+            "SELECT * FROM batch_checks ORDER BY id",
+            Page {
+                size: 10,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+    };
+    let original = load(db)?;
+    let set = |value: &str| Change::Update([(1, Some(value.to_owned()))].into());
+    let batch = |value: &str| Changes::from([(0, Change::Delete), (1, set(value))]);
+    // A constraint failure on row two must also undo the first deletion.
+    assert!(batch_write(db, &original, batch("three")).is_err());
+    assert_eq!(load(db)?.rows, original.rows);
+    db.write("UPDATE batch_checks SET label='changed' WHERE id=2")?;
+    assert!(batch_write(db, &original, batch("stale")).is_err());
+    let current = load(db)?;
+    assert_eq!(current.rows.len(), 3);
+    assert_eq!(current.visible(1, 1), "changed");
+    db.execute("BEGIN", Page::default(), Default::default())?;
+    batch_write(db, &current, batch("client's edit"))?;
+    assert_eq!(load(db)?.visible(0, 1), "client's edit");
+    db.execute("ROLLBACK", Page::default(), Default::default())?;
+    assert_eq!(load(db)?.rows, current.rows);
+    batch_write(db, &current, batch("client's edit"))?;
+    let after = load(db)?;
+    assert_eq!(after.rows.len(), 2);
+    assert_eq!(after.visible(0, 1), "client's edit");
+    db.write("DROP TABLE batch_checks")?;
+    Ok(())
+}
+
+#[test]
+fn data_workflow_local_batch() {
+    check_batch(&mut Database::Local(
+        rusqlite::Connection::open_in_memory().unwrap(),
+    ))
+    .unwrap();
+}
+
+#[test]
+#[ignore = "scripts/test-drivers.sh --workflows"]
+fn data_workflow_remote_batch() {
+    for provider in [0, 1] {
+        let p = test_profile(provider).unwrap();
+        let mut db = Database::connect(&p, &p.target(0, "lumadb_test"), false).unwrap();
+        check_batch(&mut db).unwrap();
+    }
+}

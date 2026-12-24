@@ -157,6 +157,8 @@ pub fn steps(p: Theme, names: &[&str], current: usize, wide: bool) -> Div {
 impl Dialog {
     pub fn tab_order(&self) -> Vec<usize> {
         match &self.kind {
+            Form::BatchValue(_) if self.option => vec![],
+            Form::BatchValue(_) => vec![1],
             Form::Profile(_, kind) => {
                 let mut order = vec![0];
                 if self.fields[2].0 == "New group name" {
@@ -1459,7 +1461,26 @@ impl Workspace {
                     body = body.child(preview(&sql));
                 }
             }
-            Form::CloseDraft(_) | Form::CloseTabs(_) => {
+            Form::BatchValue(names) => {
+                danger = false;
+                body = body
+                    .child(d.combo(
+                        0,
+                        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+                        p,
+                        cx,
+                    ))
+                    .when(!d.option, |body| body.child(d.input(1, p, cx)))
+                    .child(hit(
+                        row()
+                            .gap(px(8.))
+                            .child(ui::checkbox(p, d.option, false))
+                            .child("Set to NULL"),
+                        OptionToggle,
+                        cx,
+                    ));
+            }
+            Form::BatchDelete | Form::CloseDraft(_) | Form::CloseTabs(_) => {
                 danger = true;
                 body = body.child(div().whitespace_normal().child(d.info.clone()));
             }

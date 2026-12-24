@@ -448,6 +448,9 @@ impl Workspace {
             .text_size(px(12.))
             .border_t_1()
             .border_color(p.line);
+        if let Some(b) = &t.batch {
+            return self.batch_footer(footer, b, cx);
+        }
         if !t.messages && !out.cols.is_empty() {
             let dirty = self.edit.as_ref().map_or(0, |d| d.changes(cx));
             let add = out.editable.as_ref().is_some_and(|s| s.insert)
@@ -498,6 +501,12 @@ impl Workspace {
                 .debug_selector(|| "inspect-toggle".into())
                 .when(t.inspect, |b| b.bg(p.selected)),
             );
+            if t.can_batch() && self.edit.is_none() && !loading {
+                footer = footer.child(
+                    btn(p, "list-checks", "Batch", Batch(batch::Cmd::Start), cx)
+                        .debug_selector(|| "batch-start".into()),
+                );
+            }
         }
         footer = footer
             .when_else(
@@ -896,12 +905,20 @@ impl Workspace {
             .border_b_1()
             .border_color(p.grid)
             .child(
-                div()
+                row()
                     .flex_none()
                     .w(px(GUTTER))
                     .h_full()
+                    .justify_center()
                     .border_r_1()
-                    .border_color(p.grid),
+                    .border_color(p.grid)
+                    .when_some(tab.batch.as_ref(), |g, b| {
+                        hit(
+                            g.child(ui::checkbox(p, b.selected.len() == out.rows.len(), false)),
+                            Batch(batch::Cmd::All),
+                            cx,
+                        )
+                    }),
             );
         for &(i, ref key, cell_width) in &columns {
             let c = &out.cols[i];
@@ -1136,7 +1153,18 @@ impl Workspace {
         let selected = tab
             .selected
             .filter(|(r, _)| Some(*r) == row_index && draft.is_none());
-        let current = editing.is_some() || selected.is_some();
+        let pending = tab.batch.as_ref().and_then(|b| b.pending.get(&index));
+        let deleting = matches!(pending, Some(batch::Change::Delete));
+        let checked = tab
+            .batch
+            .as_ref()
+            .is_some_and(|b| b.selected.contains(&index));
+        let current = editing.is_some()
+            || if tab.batch.is_some() {
+                checked
+            } else {
+                selected.is_some()
+            };
         let color = move |dark, light| rgb(if p.dark { dark } else { light });
         let accent = color(0x59a9ff, 0x1177fa);
         let row_fill = color(0x233d60, 0xe4f0ff);
@@ -1156,7 +1184,9 @@ impl Workspace {
             .relative()
             .border_b_1()
             .border_color(border)
-            .bg(if editing.is_some() {
+            .bg(if deleting {
+                color(0x522d36, 0xffe1e3)
+            } else if editing.is_some() {
                 row_fill
             } else if current {
                 color(0x253449, 0xeff6ff)
@@ -1166,7 +1196,7 @@ impl Workspace {
                 p.bg
             })
             .hover(|s| {
-                if current {
+                if current || deleting {
                     s
                 } else {
                     s.bg(color(0x29354a, 0xeef6ff))
@@ -1202,8 +1232,22 @@ impl Workspace {
                     accent,
                 ))
             })
-            .when_some(number, |r, n| r.child(n.to_string()));
-        if let Some(r) = row_index
+            .when_some(number.filter(|_| tab.batch.is_none()), |r, n| {
+                r.child(n.to_string())
+            });
+        if tab.batch.is_some() {
+            gutter = gutter
+                .child(ui::checkbox(p, checked, false))
+                .debug_selector(|| format!("batch-row-{index}"))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        s.action(Batch(batch::Cmd::Toggle(index, e.modifiers.shift)), w, cx)
+                    }),
+                );
+        } else if let Some(r) = row_index
             && editing.is_none()
         {
             let first = cols[0].0;
@@ -1227,7 +1271,11 @@ impl Workspace {
         for &(i, _, width) in cols {
             let active = self.edit.is_some() && editing.is_some_and(|d| d.active == i);
             let invalid = editing.is_some_and(|d| d.error.as_ref().is_some_and(|e| e.column == i));
-            let picked = selected.is_some_and(|(_, c)| c == i);
+            let staged = match pending {
+                Some(batch::Change::Update(values)) => values.get(&i),
+                _ => None,
+            };
+            let picked = !deleting && selected.is_some_and(|(_, c)| c == i);
             let field = editing.map(|d| &d.fields[i]);
             let changed = field.is_some_and(|f| f.dirty(cx));
             let writable = self.edit.is_some() && field.is_some_and(|f| f.writable);
@@ -1243,6 +1291,7 @@ impl Workspace {
                 .border_r_1()
                 .border_color(border)
                 .when(picked, |r| r.bg(color(0x243f62, 0xe2efff)))
+                .when(staged.is_some(), |r| r.bg(color(0x514322, 0xffedb2)))
                 .when(active, |r| r.bg(color(0x192c43, 0xffffff)))
                 .when(editing.is_some() && !writable, |r| {
                     r.text_color(color(0xa8c4e3, 0x557394))
@@ -1376,7 +1425,12 @@ impl Workspace {
                     ));
                 }
             } else {
-                let (text, null) = if let Some(f) = field
+                let (text, null) = if let Some(value) = staged {
+                    (
+                        value.clone().unwrap_or_else(|| "NULL".into()),
+                        value.is_none(),
+                    )
+                } else if let Some(f) = field
                     && (changed || row_index.is_none())
                 {
                     match f.value(cx) {
@@ -1436,7 +1490,7 @@ impl Workspace {
                             cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                                 cx.stop_propagation();
                                 s.action(
-                                    if e.click_count >= 2 {
+                                    if e.click_count >= 2 && s.tab().batch.is_none() {
                                         Inline(r, i)
                                     } else {
                                         PickCell(r, i)

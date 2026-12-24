@@ -544,6 +544,37 @@ impl Server {
         );
         Ok(predicate)
     }
+    pub(crate) fn batch_rows(&self, out: &Output, changes: batch::Changes) -> Result<String> {
+        let src = out.editable.as_ref().context("Read-only results")?;
+        self.verify_context()?;
+        self.atomic(|| {
+            let mut log = vec![];
+            for (r, change) in changes {
+                let condition = self.lock_row(out, r)?;
+                let stmt = match change {
+                    batch::Change::Delete => delete_statement(out, r)?,
+                    batch::Change::Update(fields) => {
+                        let values = fields.into_iter().map(|(i, v)| {
+                            let field = &src.fields[i];
+                            (Alias::new(&field.name), self.dialect.param(field, v))
+                        });
+                        self.dialect.backend().build(
+                            Query::update()
+                                .table(Alias::new(&src.base.table))
+                                .values(values)
+                                .cond_where(condition),
+                        )
+                    }
+                };
+                ensure!(
+                    self.bound(&stmt, false)?.affected == 1,
+                    "Expected to change exactly one row."
+                );
+                log.push(format!("{stmt};"));
+            }
+            Ok(log.join("\n"))
+        })
+    }
     pub fn remove(&self, out: &Output, r: usize) -> Result<()> {
         self.verify_context()?;
         self.atomic(|| {

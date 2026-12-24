@@ -1,5 +1,6 @@
 mod ai;
 mod assist;
+mod batch;
 mod db;
 mod driver;
 #[cfg(test)]
@@ -218,6 +219,7 @@ struct Tab {
     structure_error: String,
     data: Arc<Output>,
     row_draft: Option<row_edit::Draft>,
+    batch: Option<batch::Draft>,
     results: Vec<results::ResultView>,
     result_index: usize,
     error: String,
@@ -274,6 +276,7 @@ impl Tab {
             structure_error: String::new(),
             data: Default::default(),
             row_draft: None,
+            batch: None,
             results: vec![],
             result_index: 0,
             error: String::new(),
@@ -361,6 +364,7 @@ enum Drag {
 }
 #[derive(Clone)]
 enum Action {
+    Batch(batch::Cmd),
     QuickOpen,
     PickObject(usize),
     AskAi(ai::query::Cmd),
@@ -512,6 +516,8 @@ struct Dialog {
 }
 #[derive(Clone)]
 enum Form {
+    BatchValue(Vec<String>),
+    BatchDelete,
     Finder(finder::Finder),
     Members(explorer::Members),
     CloseDraft(usize),
