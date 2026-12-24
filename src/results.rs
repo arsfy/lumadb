@@ -4,7 +4,7 @@ use super::*;
 // scroll handles, filter input and page intact without cloning any row data.
 #[derive(Default)]
 pub struct ResultView {
-    pub data: Output,
+    pub data: Arc<Output>,
     error: String,
     error_sql: String,
     messages: bool,
@@ -22,7 +22,7 @@ impl Tab {
             .into_iter()
             .map(|data| ResultView {
                 messages: data.cols.is_empty(),
-                data,
+                data: Arc::new(data),
                 ..Default::default()
             })
             .collect();

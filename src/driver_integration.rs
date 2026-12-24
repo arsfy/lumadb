@@ -1067,6 +1067,23 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
         cx.simulate_keystrokes("tab");
         cx.update(|_, cx| assert!(v.read(cx).tab().editor.read(cx).value.ends_with(expected)));
     }
+    for action in [
+        Table(target, "workflow_grid".into(), false),
+        SortBy(Some((0, false))),
+        Inline(0, 2),
+        CellValue(Some("saved".into())),
+        Submit,
+    ] {
+        perform(&v, cx, action);
+    }
+    cx.update(|_, cx| {
+        let s = v.read(cx);
+        assert!(s.busy.is_none() && s.edit.is_none(), "{engine}");
+        assert_eq!(s.tab().data.visible(0, 2), "saved", "{engine}");
+    });
+    perform(&v, cx, Delete(0));
+    perform(&v, cx, Submit);
+    check(cx, 6, &["2", "3", "4"]);
     perform(&v, cx, Connect(0));
     cx.update(|_, cx| assert!(v.read(cx).sessions.is_empty()));
     eprintln!("{engine} grid and request checks passed");

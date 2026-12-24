@@ -480,39 +480,7 @@ impl Workspace {
                 self.action(Close(*i), w, cx);
             }
             Form::Remove(object) => self.remove_object(object, cx)?,
-            Form::Confirm(row, sql) => {
-                let db = self
-                    .session()
-                    .and_then(|s| s.db.as_ref())
-                    .context("Database busy")?;
-                match db {
-                    Database::Local(c) => {
-                        row_edit::check_row(c, &self.tab().data, *row)?;
-                        self.apply_write(sql, cx)?;
-                    }
-                    Database::Remote(c) => {
-                        let start = Instant::now();
-                        c.remove(&self.tab().data, *row)?;
-                        self.sessions
-                            .get_mut(&target)
-                            .unwrap()
-                            .record_write(sql.clone(), start);
-                        self.invalidate(&target, None, cx);
-                    }
-                }
-                let missing = self.tab().table.as_ref().is_some_and(|name| {
-                    self.session()
-                        .is_some_and(|session| !session.schema.tables.contains(name))
-                });
-                if missing {
-                    self.action(Close(self.active), w, cx);
-                } else if !self.tab().data.source.is_empty() {
-                    self.tab_mut().log = true;
-                    self.reload(cx)
-                } else {
-                    self.toast("Changes applied", cx)
-                }
-            }
+            Form::Confirm(row, sql) => self.delete_row(*row, sql.clone(), w, cx)?,
             Form::Rename(t, old) => {
                 let sql = format!("ALTER TABLE {} RENAME TO {};", ident(old), ident(name));
                 self.rename_table(t, old, name, &sql, cx)?;
@@ -547,16 +515,13 @@ impl Workspace {
                 tab.designer = None;
                 tab.table = Some(name.into());
                 tab.title = name.into();
-                tab.data.source = select(name);
+                Arc::make_mut(&mut tab.data).source = select(name);
             }
         }
         self.rename_member(t, old, name, cx);
         self.selected_node = format!("{}{name}", t.key());
         self.toast("Table renamed", cx);
         Ok(())
-    }
-    pub(super) fn apply_write(&mut self, sql: &str, cx: &mut Cx) -> Result<()> {
-        self.apply_write_at(self.tab().target.clone(), sql, cx)
     }
     pub(super) fn apply_write_at(&mut self, target: Target, sql: &str, cx: &mut Cx) -> Result<()> {
         ensure!(

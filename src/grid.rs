@@ -225,6 +225,7 @@ impl Workspace {
     fn result_activity(&self) -> Option<&'static str> {
         let tab = self.tab();
         match &self.busy.as_ref()?.operation {
+            Operation::Write { tab_id, label } if *tab_id == tab.id => Some(label),
             Operation::Connect { tab_id, .. } if *tab_id == tab.id => Some("Connecting…"),
             Operation::Query(id) if *id == tab.id => Some(if tab.table.is_some() {
                 "Loading data…"
@@ -476,7 +477,15 @@ impl Workspace {
                 },
             )
             .child(vline(p));
-        if let Some(d) = &self.edit {
+        if let Some((_, label)) = self.row_write().filter(|(id, _)| *id == t.id) {
+            footer = footer.child(
+                div()
+                    .debug_selector(|| "row-write-status".into())
+                    .flex_none()
+                    .text_color(p.blue)
+                    .child(label),
+            );
+        } else if let Some(d) = &self.edit {
             let changes = d.changes(cx);
             let mut label = d.row.map_or("New row".to_string(), |r| {
                 format!("Editing row {}", first + r + 1)
@@ -686,7 +695,12 @@ impl Workspace {
     }
     fn grid_row_count(&self) -> usize {
         self.tab().data.rows.len()
-            + usize::from(self.edit.as_ref().is_some_and(|d| d.row.is_none()))
+            + usize::from(
+                self.edit
+                    .as_ref()
+                    .or(self.tab().row_draft.as_ref())
+                    .is_some_and(|d| d.row.is_none()),
+            )
     }
     fn layout_columns(&self, width: f32) -> Vec<(usize, String, f32)> {
         let t = self.tab();
@@ -1026,13 +1040,14 @@ impl Workspace {
         let p = self.theme;
         let tab = self.tab();
         let out = &tab.data;
-        let adding = self.edit.as_ref().is_some_and(|d| d.row.is_none());
+        let draft = self.edit.as_ref().or(tab.row_draft.as_ref());
+        let adding = draft.is_some_and(|d| d.row.is_none());
         let row_index = index.checked_sub(usize::from(adding));
-        let editing = self.edit.as_ref().filter(|d| d.row == row_index);
+        let editing = draft.filter(|d| d.row == row_index);
         let number = row_index.map(|r| out.page.index * out.page.size + r + 1);
         let selected = tab
             .selected
-            .filter(|(r, _)| Some(*r) == row_index && self.edit.is_none());
+            .filter(|(r, _)| Some(*r) == row_index && draft.is_none());
         let current = editing.is_some() || selected.is_some();
         let color = move |dark, light| rgb(if p.dark { dark } else { light });
         let accent = color(0x59a9ff, 0x1177fa);
@@ -1122,12 +1137,12 @@ impl Workspace {
         }
         line = line.child(gutter);
         for &(i, _, width) in cols {
-            let active = editing.is_some_and(|d| d.active == i);
+            let active = self.edit.is_some() && editing.is_some_and(|d| d.active == i);
             let invalid = editing.is_some_and(|d| d.error.as_ref().is_some_and(|e| e.column == i));
             let picked = selected.is_some_and(|(_, c)| c == i);
             let field = editing.map(|d| &d.fields[i]);
             let changed = field.is_some_and(|f| f.dirty(cx));
-            let writable = field.is_some_and(|f| f.writable);
+            let writable = self.edit.is_some() && field.is_some_and(|f| f.writable);
             // The editor and focus ring are painted inside the same cell. Never change
             // its padding, flex basis or grid lines as focus moves.
             let mut cell = row()

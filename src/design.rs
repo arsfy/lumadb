@@ -543,7 +543,7 @@ impl Workspace {
         tab.structure = !d.creating();
         tab.selected = None;
         tab.hidden.clear();
-        tab.data = Output::default();
+        tab.data = Default::default();
         tab.filter = None;
         self.reload(cx);
         self.toast(
@@ -582,7 +582,7 @@ impl Workspace {
             }
             Reset => d.widths.retain(|(s, _), _| *s != section),
             Reload if writable && !d.dirty(cx) && !d.creating() => {
-                self.tab_mut().data.grid_metadata = None;
+                Arc::make_mut(&mut self.tab_mut().data).grid_metadata = None;
                 self.tab_mut().stale = true;
                 self.load_design(cx);
                 return;

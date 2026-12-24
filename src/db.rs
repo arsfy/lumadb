@@ -106,20 +106,20 @@ pub struct FieldInfo {
     pub declared_type: String,
     pub linked: bool,
 }
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct WriteTarget {
     pub table: String,
     pub rowid: String,
     pub primary: Vec<String>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Join {
     pub target: WriteTarget,
     pub foreign_key: String,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RowSource {
     pub dialect: Option<crate::server::Dialect>,
     pub base: WriteTarget,
@@ -391,7 +391,7 @@ pub fn batch_error(cause: anyhow::Error, completed: Vec<Output>) -> anyhow::Erro
         BatchFailure { completed, cause }.into()
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Output {
     pub previous: Vec<Output>,
     // Only row editing and paging metadata. The designer owns the table definition.

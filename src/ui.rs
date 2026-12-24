@@ -215,10 +215,7 @@ pub(super) fn hit<E: InteractiveElement + Styled + ParentElement>(d: E, a: Actio
                     if matches!(a, SchemaEdit(_)) {
                         s.focus.focus(w, cx);
                     }
-                    s.action(a.clone(), w, cx);
-                    if let Some(menu) = &mut s.menu {
-                        menu.anchor = menu::MenuAnchor::Control(bounds.get());
-                    }
+                    s.open_dropdown(a.clone(), bounds.get(), w, cx);
                 }),
             );
     }
@@ -528,7 +525,11 @@ impl Workspace {
                     self.menu.as_ref().and_then(|m| m.target) == Some(TargetMenu::Tab(i)),
                     |d| d.bg(p.selected),
                 )
-                .child(icon(name, 14., if current { p.blue } else { p.dim }))
+                .child(if self.row_write().is_some_and(|(id, _)| id == t.id) {
+                    spinner(p).debug_selector(|| format!("writing-tab-{i}"))
+                } else {
+                    icon(name, 14., if current { p.blue } else { p.dim })
+                })
                 .child(
                     div().truncate().child(
                         t.designer
@@ -670,7 +671,11 @@ impl Workspace {
                 p,
                 "square",
                 "",
-                if self.busy.is_some() { Stop } else { Noop },
+                if self.busy.is_some() && self.row_write().is_none() {
+                    Stop
+                } else {
+                    Noop
+                },
                 cx,
             ))
             .child(vline(p))

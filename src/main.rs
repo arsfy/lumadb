@@ -194,7 +194,8 @@ struct Tab {
     structure: bool,
     designer: Option<design::Designer>,
     structure_error: String,
-    data: Output,
+    data: Arc<Output>,
+    row_draft: Option<row_edit::Draft>,
     results: Vec<results::ResultView>,
     result_index: usize,
     error: String,
@@ -243,7 +244,8 @@ impl Tab {
             structure: false,
             designer: None,
             structure_error: String::new(),
-            data: Output::default(),
+            data: Default::default(),
+            row_draft: None,
             results: vec![],
             result_index: 0,
             error: String::new(),
@@ -264,6 +266,7 @@ impl Tab {
 enum Operation {
     Connect { target: Target, tab_id: usize },
     Query(usize),
+    Write { tab_id: usize, label: &'static str },
     Metadata,
 }
 

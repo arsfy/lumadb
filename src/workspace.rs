@@ -13,7 +13,7 @@ enum RunMode {
 
 impl Tab {
     fn invalidate_model(&mut self, cx: &App) {
-        self.data.grid_metadata = None;
+        Arc::make_mut(&mut self.data).grid_metadata = None;
         if self.designer.as_ref().is_some_and(|d| !d.dirty(cx)) && self.table.as_deref() != Some("")
         {
             self.designer = None;
@@ -278,7 +278,7 @@ impl Workspace {
                                     .map(|_| (row, column));
                             }
                             tab.messages = data.cols.is_empty();
-                            tab.data = data;
+                            tab.data = Arc::new(data);
                         }
                         Err(e) => {
                             if mode == RunMode::Editor {
@@ -288,7 +288,7 @@ impl Workspace {
                                     .map(|failure| failure.completed)
                                     .unwrap_or_default();
                                 tab.install_results(prior);
-                                tab.data = Output::default();
+                                tab.data = Default::default();
                                 tab.selected = None;
                                 tab.filter = None;
                                 tab.hidden.clear();
@@ -353,14 +353,18 @@ impl Workspace {
             self.run(self.tab().data.source.clone(), page, RunMode::Page, cx)
         } else {
             let t = self.tab_mut();
-            t.data.refine(page);
+            Arc::make_mut(&mut t.data).refine(page);
             t.selected = None;
             t.scroll.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         }
     }
     pub(super) fn load_active(&mut self, cx: &mut Cx) {
-        if self.busy.is_some() || !self.profile().online {
+        if self.busy.is_some()
+            || self.tab().row_draft.is_some()
+            || self.edit.is_some()
+            || !self.profile().online
+        {
             return;
         }
         if self.tab().structure {
@@ -480,7 +484,16 @@ impl Workspace {
         if !matches!(action, ApplyLimit | CancelLimit | Noop) {
             self.limit_input = None;
         }
-        if !self.before_grid_action(&mut action, w, cx) {
+        if !self.before_grid_action(&action, w, cx) {
+            return;
+        }
+        if let Some((id, label)) = self.row_write()
+            && (matches!(action, Stop | Close(_) | CloseOthers(_))
+                || matches!(action, RefreshTab(i) if self.tabs[i].id == id)
+                || self.tab().id == id
+                    && matches!(action, Design(_) | PickCell(..) | Refresh | Messages(_)))
+        {
+            self.toast(label, cx);
             return;
         }
         let target = self.tab().target.clone();
@@ -509,7 +522,13 @@ impl Workspace {
                     | Use(_)
             )
         {
-            self.toast("Wait for the running statement or press Stop", cx);
+            self.toast(
+                self.row_write().map_or(
+                    "Wait for the running statement or press Stop",
+                    |(_, label)| label,
+                ),
+                cx,
+            );
             return;
         }
         if matches!(
@@ -720,7 +739,7 @@ impl Workspace {
                     tab.log = false;
                     tab.log_expanded = false;
                     tab.stale = false;
-                    tab.data = Output::default();
+                    tab.data = Default::default();
                     tab.install_results(vec![]);
                     tab.filter = None;
                     tab.error.clear();
@@ -1199,6 +1218,7 @@ impl Workspace {
             Noop => {}
             other => self.panel_action(other, w, cx),
         }
+        self.restore_row_draft(w, cx);
         cx.notify();
     }
     pub(super) fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx) {

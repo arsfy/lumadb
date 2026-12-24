@@ -269,7 +269,7 @@ impl Workspace {
             }
             tab.saved_name = None;
             tab.target = fallback.clone();
-            tab.data = Output::default();
+            tab.data = Default::default();
             tab.install_results(vec![]);
             tab.selected = None;
             tab.filter = None;

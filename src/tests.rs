@@ -437,7 +437,15 @@ fn dropdowns_follow_controls_instead_of_click_position(cx: &mut TestAppContext) 
     click_control(cx, "menu-label-Roll Back");
     cx.update(|_, cx| assert!(!view.read(cx).session().unwrap().transaction));
     perform(&view, cx, Switch(1));
+    perform(&view, cx, Inline(0, 4));
+    perform(&view, cx, CellValue(Some("save before dropdown".into())));
     check(cx, "transaction-trigger", false);
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).tab().data.visible(0, 4),
+            "save before dropdown"
+        )
+    });
     perform(&view, cx, Design(true));
     check(cx, "transaction-trigger", false);
     cx.simulate_resize(gpui::size(px(900.), px(480.)));
@@ -1247,6 +1255,145 @@ fn dialog_pages_and_export_mapping(cx: &mut TestAppContext) {
         let tab = view.read(cx).tab();
         assert_eq!(tab.title, "orders_copy");
         assert_eq!(tab.data.total, 2256);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn row_write_keeps_the_grid_visible_and_allows_tab_switches(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    for a in [
+        Switch(1),
+        Inline(0, 4),
+        CellValue(Some("pending note".into())),
+    ] {
+        perform(&view, cx, a);
+    }
+    draw_pending(&view, cx, Submit);
+    bounds(cx, "row-write-status");
+    bounds(cx, "writing-tab-1");
+    bounds(cx, "row-0");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.edit.is_none());
+        assert!(s.session().unwrap().db.is_none());
+        let draft = s.tab().row_draft.as_ref().unwrap();
+        assert_eq!(draft.fields[4].value(cx), Some("pending note"));
+    });
+    draw_pending(&view, cx, Submit);
+    draw_pending(&view, cx, Switch(2));
+    bounds(cx, "writing-tab-1");
+    assert!(cx.debug_bounds("row-write-status").is_none());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.active, 2);
+        assert!(s.busy.is_none() && s.session().unwrap().db.is_some());
+        assert!(s.tabs[1].row_draft.is_none());
+        assert_eq!(s.tabs[1].data.visible(0, 4), "pending note");
+        assert_eq!(
+            s.session()
+                .unwrap()
+                .history
+                .iter()
+                .filter(|h| h.statement().starts_with("UPDATE"))
+                .count(),
+            1
+        );
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn row_write_failure_restores_the_draft_on_its_own_tab(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    cx.update(|_, cx| {
+        view.read(cx).session().unwrap().db.as_ref().unwrap().local().unwrap()
+            .execute_batch("CREATE TRIGGER reject BEFORE UPDATE ON orders BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+    });
+    perform(&view, cx, Inline(0, 4));
+    perform(&view, cx, CellValue(Some("keep me".into())));
+    draw_pending(&view, cx, Switch(2));
+    bounds(cx, "writing-tab-1");
+    cx.update(|_, cx| assert_eq!(view.read(cx).active, 2));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.active, 2);
+        assert!(s.edit.is_none() && s.busy.is_none());
+    });
+    perform(&view, cx, Switch(1));
+    bounds(cx, "cell-error");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let edit = s.edit.as_ref().unwrap();
+        assert_eq!(edit.fields[4].value(cx), Some("keep me"));
+        assert!(edit.error.as_ref().unwrap().message.contains("blocked"));
+        assert_ne!(s.tab().data.visible(0, 4), "keep me");
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn row_write_shows_insert_and_delete_progress(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    for a in [
+        Switch(2),
+        SortBy(Some((0, true))),
+        Edit(None, 0),
+        CellValue(Some("new customer".into())),
+    ] {
+        perform(&view, cx, a);
+    }
+    draw_pending(&view, cx, Submit);
+    bounds(cx, "row-write-status");
+    cx.update(|_, cx| assert_eq!(view.read(cx).row_write().unwrap().1, "Adding row…"));
+    cx.run_until_parked();
+    let count = cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert_eq!(t.data.visible(0, 1), "new customer");
+        t.data.total
+    });
+    perform(&view, cx, Delete(0));
+    draw_pending(&view, cx, Submit);
+    bounds(cx, "row-write-status");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.dialog.is_none());
+        assert_eq!(s.row_write().unwrap().1, "Deleting row…");
+        assert_eq!(s.tab().data.total, count);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.busy.is_none());
+        assert_eq!(s.tab().data.total, count - 1);
+    });
+}
+
+#[gpui::test]
+fn row_write_follows_the_clicked_record_after_resorting(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, SortBy(Some((2, false))));
+    let clicked = cx.update(|_, cx| view.read(cx).tab().data.visible(1, 0));
+    for a in [
+        Inline(0, 2),
+        CellValue(Some("98765".into())),
+        PickCell(1, 4),
+    ] {
+        perform(&view, cx, a);
+    }
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        let (row, column) = t.selected.unwrap();
+        assert_eq!(column, 4);
+        assert_eq!(t.data.visible(row, 0), clicked);
     });
 }
 
@@ -2355,7 +2502,8 @@ fn only_driver_enum_members_enable_badges_and_picker(cx: &mut TestAppContext) {
     // Simulate catalog metadata from a driver with native enum support.
     cx.update(|_, cx| {
         view.update(cx, |s, cx| {
-            s.tab_mut().data.cols[0].enum_values = vec!["Low".into(), "HIGH".into(), "NULL".into()];
+            std::sync::Arc::make_mut(&mut s.tab_mut().data).cols[0].enum_values =
+                vec!["Low".into(), "HIGH".into(), "NULL".into()];
             cx.notify();
         })
     });

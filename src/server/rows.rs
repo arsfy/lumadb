@@ -602,7 +602,12 @@ impl Server {
             {
                 next[i] = Some(self.raw("SELECT LAST_INSERT_ID()")?.first()?.into());
             }
-            let refreshed = self.execute(&out.source, out.page.clone(), Default::default())?;
+            let refreshed = self.execute_page(
+                &out.source,
+                out.page.clone(),
+                Default::default(),
+                out.grid_metadata.clone(),
+            )?;
             Ok((refreshed, row_id(&next, &src.fields), format!("{stmt};")))
         })
     }

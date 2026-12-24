@@ -206,7 +206,7 @@ impl Session {
     }
 }
 impl Workspace {
-    fn start_operation(&mut self, operation: Operation) -> Arc<AtomicBool> {
+    pub(super) fn start_operation(&mut self, operation: Operation) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
         self.busy = Some(Busy {
             operation,
@@ -390,6 +390,13 @@ impl Workspace {
             !self
                 .tabs
                 .iter()
+                .any(|tab| tab.target.profile == i && tab.row_draft.is_some()),
+            "Save or discard pending row edits before disconnecting."
+        );
+        ensure!(
+            !self
+                .tabs
+                .iter()
                 .any(|tab| tab.target.profile == i
                     && tab.designer.as_ref().is_some_and(|d| d.dirty(cx))),
             "Apply or discard pending structure changes before disconnecting."
@@ -402,7 +409,7 @@ impl Workspace {
         self.settings.profiles[i].online = false;
         for tab in &mut self.tabs {
             if tab.target.profile == i {
-                tab.data = Output::default();
+                tab.data = Default::default();
                 tab.install_results(vec![]);
                 tab.selected = None;
                 tab.hidden.clear();

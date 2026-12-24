@@ -45,6 +45,14 @@ impl Draft {
             .find(|&i| self.fields[i].writable)
             .unwrap_or(self.active)
     }
+    fn reject(&mut self, column: usize, message: String, cx: &App) {
+        self.error = Some(CellError {
+            column,
+            message,
+            value: self.fields[column].value(cx).map(str::to_owned),
+        });
+        self.active = column;
+    }
     fn validate(
         &self,
         out: &Output,
@@ -136,7 +144,7 @@ fn write(db: &Connection, sql: &str, values: &[Value], log: &mut Vec<String>) ->
     log.push(stmt.expanded_sql().unwrap_or_else(|| sql.to_owned()));
     Ok(())
 }
-pub(super) fn check_row(db: &Connection, out: &Output, row: usize) -> Result<()> {
+fn check_row(db: &Connection, out: &Output, row: usize) -> Result<()> {
     let source = out.editable.as_ref().context("Read-only results")?;
     let current = db::execute(db, &out.source, out.page.clone(), Default::default())?;
     let now = current
@@ -317,7 +325,69 @@ fn save(
     Ok((refreshed, id, log.join("\n")))
 }
 
+enum AfterSave {
+    Action(Action, Option<i64>),
+    Dropdown(Action, Bounds<Pixels>),
+}
+
+struct WriteResult {
+    sql: String,
+    refreshed: Option<(Output, i64)>,
+}
+
+enum RowWrite {
+    Save(Option<usize>, Vec<(usize, Value)>),
+    Delete(usize, String),
+}
+
+impl RowWrite {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Save(Some(_), _) => "Saving changes…",
+            Self::Save(None, _) => "Adding row…",
+            Self::Delete(..) => "Deleting row…",
+        }
+    }
+
+    fn execute(self, db: &mut Database, out: &Output) -> Result<WriteResult> {
+        match self {
+            Self::Save(row, changes) => {
+                let (data, id, sql) = match db {
+                    Database::Local(c) => save(c, out, row, changes),
+                    Database::Remote(c) => c.save(out, row, changes),
+                }?;
+                Ok(WriteResult {
+                    sql,
+                    refreshed: Some((data, id)),
+                })
+            }
+            Self::Delete(row, sql) => {
+                match db {
+                    Database::Local(c) => {
+                        let tx = c.savepoint()?;
+                        check_row(&tx, out, row)?;
+                        ensure!(tx.execute(&sql, [])? == 1, "The row could not be deleted");
+                        tx.commit()?;
+                    }
+                    Database::Remote(c) => c.remove(out, row)?,
+                }
+                Ok(WriteResult {
+                    sql,
+                    refreshed: None,
+                })
+            }
+        }
+    }
+}
+
 impl Workspace {
+    pub(super) fn row_write(&self) -> Option<(usize, &'static str)> {
+        match self.busy.as_ref()?.operation {
+            Operation::Write { tab_id, label } => Some((tab_id, label)),
+            _ => None,
+        }
+    }
+
     pub(super) fn begin_edit(
         &mut self,
         row: Option<usize>,
@@ -451,6 +521,16 @@ impl Workspace {
         self.focus_cell(i, w, cx)
     }
     pub(super) fn finish_edit(&mut self, commit: bool, w: &mut Window, cx: &mut Cx) -> bool {
+        self.commit_before(commit, None, w, cx)
+    }
+
+    fn commit_before(
+        &mut self,
+        commit: bool,
+        after: Option<AfterSave>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> bool {
         let Some(mut edit) = self.edit.take() else {
             return true;
         };
@@ -459,108 +539,275 @@ impl Workspace {
             self.focus.focus(w, cx);
             return true;
         }
-        let t = &self.tabs[self.active];
-        let result = (|| {
-            let err = |s: &str| (edit.active, s.to_string());
-            if !self.settings.profiles[t.target.profile].online {
-                return Err(err("Connect first"));
-            }
-            let session = self
-                .sessions
-                .get_mut(&t.target)
-                .ok_or_else(|| err("Connect first"))?;
-            let db = session.db.as_mut().ok_or_else(|| err("Database busy"))?;
-            let start = Instant::now();
-            let changes = edit.validate(&t.data, db, cx)?;
-            let (data, id, sql) = match db {
-                Database::Local(db) => save(db, &t.data, edit.row, changes),
-                Database::Remote(c) => c.save(&t.data, edit.row, changes),
-            }
-            .map_err(|e| err(&e.to_string()))?;
-            session.record_write(sql, start);
-            Ok((data, id))
-        })();
+        let changes = match self.session().and_then(|s| s.db.as_ref()) {
+            Some(db) => edit.validate(&self.tab().data, db, cx),
+            None => Err((edit.active, "Database unavailable".to_owned())),
+        };
+        let result = changes.and_then(|changes| {
+            self.write_row(RowWrite::Save(edit.row, changes), after, w, cx)
+                .map_err(|e| (edit.active, e.to_string()))
+        });
         match result {
             Err((index, message)) => {
-                edit.error = Some(CellError {
-                    column: index,
-                    message,
-                    value: edit.fields[index].value(cx).map(str::to_owned),
-                });
+                edit.reject(index, message, cx);
                 self.edit = Some(edit);
                 self.focus_cell(index, w, cx);
-                false
             }
-            Ok((data, id)) => {
-                let pos = data
-                    .editable
-                    .as_ref()
-                    .and_then(|source| source.ids.iter().position(|k| *k == id));
-                let target = self.tab().target.clone();
-                self.sync_history(&target, cx);
-                self.invalidate(&target, Some(self.tab().id), cx);
-                let tab = self.tab_mut();
-                tab.log = true;
-                tab.selected = pos.map(|r| (r, edit.active));
-                tab.data = data;
-                if let Some(r) = pos {
-                    self.reveal_cell(r, edit.active);
-                } else {
-                    self.toast(
-                        "Changes saved. This row is outside the current results.",
-                        cx,
-                    );
+            Ok(()) => {
+                if edit.fields[edit.active].input.read(cx).focus.is_focused(w) {
+                    self.focus.focus(w, cx);
                 }
-                self.focus.focus(w, cx);
-                true
+                edit.error = None;
+                self.tab_mut().row_draft = Some(edit);
             }
         }
+        // The navigation that triggered a save must wait for the refreshed rows.
+        false
     }
-    // A click can target a different row just as the previous edit changes
-    // the sort order. Resolve that click by the original database identity.
+
+    // Keep rejected input with its original results until the user returns.
+    pub(super) fn restore_row_draft(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.dialog.is_none()
+            && let Some(draft) = &self.tab().row_draft
+            && draft.error.is_some()
+        {
+            let column = draft.active;
+            self.edit = self.tab_mut().row_draft.take();
+            self.tab_mut().structure = false;
+            self.focus_cell(column, w, cx);
+        }
+    }
+
+    pub(super) fn delete_row(
+        &mut self,
+        row: usize,
+        sql: String,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Result<()> {
+        self.write_row(RowWrite::Delete(row, sql), None, w, cx)
+    }
+
+    fn write_row(
+        &mut self,
+        write: RowWrite,
+        after: Option<AfterSave>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Result<()> {
+        ensure!(self.busy.is_none(), "Wait for the current operation");
+        ensure!(self.profile().online, "Connect first");
+        let tab = self.tab();
+        let tab_id = tab.id;
+        let target = tab.target.clone();
+        let data = tab.data.clone();
+        let deleted_row = match write {
+            RowWrite::Delete(row, _) => Some(row),
+            _ => None,
+        };
+        // A write must use the existing connection, including its open transaction.
+        let mut db = self
+            .sessions
+            .get_mut(&target)
+            .and_then(|s| s.db.take())
+            .context("Database unavailable")?;
+        self.start_operation(Operation::Write {
+            tab_id,
+            label: write.label(),
+        });
+        let task = cx.background_executor().spawn(async move {
+            let start = Instant::now();
+            let result = write.execute(&mut db, &data);
+            (db, result, start)
+        });
+        cx.spawn_in(w, async move |view, cx| {
+            let (db, result, start) = task.await;
+            let _ = view.update_in(cx, |s, w, cx| {
+                s.busy = None;
+                cx.notify();
+                let active = s.tab().id == tab_id;
+                let Some(session) = s.sessions.get_mut(&target) else {
+                    return;
+                };
+                session.db = Some(db);
+                let result = match result {
+                    Ok(done) => done,
+                    Err(e) => {
+                        s.row_write_failed(tab_id, deleted_row, e.to_string(), w, cx);
+                        return;
+                    }
+                };
+                session.record_write(result.sql, start);
+                s.sync_history(&target, cx);
+                s.invalidate(&target, Some(tab_id), cx);
+                let Some(tab) = s
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == tab_id && t.target == target)
+                else {
+                    s.load_active(cx);
+                    return;
+                };
+                tab.log = true;
+                if let Some((data, id)) = result.refreshed {
+                    let column = tab.row_draft.take().expect("pending save draft").active;
+                    let pos = data
+                        .editable
+                        .as_ref()
+                        .and_then(|src| src.ids.iter().position(|k| *k == id));
+                    tab.selected = pos.map(|row| (row, column));
+                    tab.data = Arc::new(data);
+                    if active {
+                        if let Some(row) = pos {
+                            s.reveal_cell(row, column);
+                        } else {
+                            s.toast(
+                                "Changes saved. This row is outside the current results.",
+                                cx,
+                            );
+                        }
+                    }
+                } else {
+                    tab.stale = true;
+                }
+                if !active || s.tab().stale || s.tab().structure {
+                    s.load_active(cx);
+                } else if let Some(action) = after
+                    && s.dialog.is_none()
+                {
+                    s.resume_after_save(action, w, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    fn row_write_failed(
+        &mut self,
+        tab_id: usize,
+        deleted_row: Option<usize>,
+        message: String,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let active = self.tab().id == tab_id;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && let Some(edit) = &mut tab.row_draft
+        {
+            edit.reject(edit.active, message.clone(), cx);
+            if active && self.dialog.is_none() {
+                self.restore_row_draft(w, cx);
+                return;
+            }
+        } else if active
+            && self.dialog.is_none()
+            && let Some(row) = deleted_row
+        {
+            self.panel_action(Delete(row), w, cx);
+            if let Some(d) = &mut self.dialog {
+                d.error = message;
+                return;
+            }
+        }
+        self.toast(message, cx);
+        if !active {
+            self.load_active(cx);
+        }
+    }
+
+    pub(super) fn open_dropdown(
+        &mut self,
+        action: Action,
+        bounds: Bounds<Pixels>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.edit.is_some()
+            && !matches!(action, CellChoices)
+            && !self.commit_before(
+                true,
+                Some(AfterSave::Dropdown(action.clone(), bounds)),
+                w,
+                cx,
+            )
+        {
+            return;
+        }
+        self.action(action, w, cx);
+        if let Some(menu) = &mut self.menu {
+            menu.anchor = menu::MenuAnchor::Control(bounds);
+        }
+    }
+
+    fn resume_after_save(&mut self, after: AfterSave, w: &mut Window, cx: &mut Cx) {
+        let (mut action, clicked) = match after {
+            AfterSave::Dropdown(action, bounds) => {
+                return self.open_dropdown(action, bounds, w, cx);
+            }
+            AfterSave::Action(action, clicked) => (action, clicked),
+        };
+        if let Some(id) = clicked {
+            let Some(index) = self
+                .tab()
+                .data
+                .editable
+                .as_ref()
+                .and_then(|src| src.ids.iter().position(|n| *n == id))
+            else {
+                return;
+            };
+            match &mut action {
+                Inline(r, _) | PickCell(r, _) | Edit(Some(r), _) | Delete(r) => *r = index,
+                _ => {}
+            }
+        }
+        self.action(action, w, cx);
+    }
+
     pub(super) fn before_grid_action(
         &mut self,
-        action: &mut Action,
+        action: &Action,
         w: &mut Window,
         cx: &mut Cx,
     ) -> bool {
         let Some(edit) = &self.edit else {
             return true;
         };
-        let row = match *action {
+        match *action {
             Submit | Cancel => {
                 self.finish_edit(matches!(action, Submit), w, cx);
-                return false;
+                false
             }
-            CellValue(_) | CellChoices | Noop => return true,
+            CellValue(_) | CellChoices | Noop => true,
+            // Switching tabs does not depend on the refreshed page.
+            Switch(_) => self.finish_edit(true, w, cx) || self.row_write().is_some(),
             Inline(r, c) | PickCell(r, c) | Edit(Some(r), c) if edit.row == Some(r) => {
                 if c != edit.active {
                     self.focus_cell(c, w, cx);
                 }
-                return false;
+                false
             }
-            Inline(r, _) | PickCell(r, _) | Edit(Some(r), _) | Delete(r) => Some(r),
-            _ => None,
-        };
-        let id = row.and_then(|r| self.tab().data.editable.as_ref()?.ids.get(r).copied());
-        if !self.finish_edit(true, w, cx) {
-            return false;
-        }
-        if let Some(id) = id {
-            let Some(index) = self
-                .tab()
-                .data
-                .editable
-                .as_ref()
-                .and_then(|s| s.ids.iter().position(|n| *n == id))
-            else {
-                return false;
-            };
-            match action {
-                Inline(r, _) | PickCell(r, _) | Edit(Some(r), _) | Delete(r) => *r = index,
-                _ => {}
+            _ => {
+                // Sorting can move the clicked row while its predecessor is saved.
+                let clicked = match *action {
+                    Inline(r, _) | PickCell(r, _) | Edit(Some(r), _) | Delete(r) => self
+                        .tab()
+                        .data
+                        .editable
+                        .as_ref()
+                        .and_then(|src| src.ids.get(r))
+                        .copied(),
+                    _ => None,
+                };
+                self.commit_before(
+                    true,
+                    Some(AfterSave::Action(action.clone(), clicked)),
+                    w,
+                    cx,
+                )
             }
         }
-        true
     }
 }
