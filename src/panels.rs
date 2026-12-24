@@ -425,7 +425,7 @@ impl Workspace {
                 session.schema = db.catalog()?;
                 self.action(Table(t.clone(), name.into(), false), w, cx)
             }
-            Form::Info(_) => {}
+            Form::Info(_) | Form::Finder(_) => {}
             Form::Prefs(_) => self.save_ai(d, cx)?,
             Form::Profile(..) => bail!("Use the connection form"),
             Form::Database(i) => {

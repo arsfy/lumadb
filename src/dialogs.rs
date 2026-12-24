@@ -692,6 +692,7 @@ impl Workspace {
                     ("New query", "⌘ J"),
                     ("Save query or review changes", "⌘ S"),
                     ("Search objects", "⌘ K"),
+                    ("Quick open", "⌘ P"),
                     ("Preferences", "⌘ ,"),
                     ("Move focused column grip", "⌥ ↑ / ↓"),
                     ("Cancel editing", "Esc"),
@@ -1564,6 +1565,7 @@ impl Workspace {
         let p = self.theme;
         let d = self.dialog.as_ref().unwrap();
         let content = match d.kind {
+            Form::Finder(ref finder) => finder.view(d, self.theme, cx),
             Form::Prefs(_) => self.preferences(d, cx),
             Form::Providers | Form::Profile(..) => self.connection(d, height, cx),
             Form::Info(i) | Form::Database(i) => self.database(d, i, cx),

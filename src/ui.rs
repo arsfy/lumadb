@@ -387,6 +387,10 @@ impl Workspace {
             .child(btn(p, "arrow-down-to-line", label("Import"), Import, cx))
             .child(btn(p, "arrow-up-from-line", label("Export"), Export, cx))
             .child(drag_area())
+            .child(
+                btn(p, "search", label("Quick Open"), QuickOpen, cx)
+                    .debug_selector(|| "quick-open".into()),
+            )
             .child(btn(
                 p,
                 if p.dark { "sun" } else { "moon" },

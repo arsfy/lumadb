@@ -4445,3 +4445,42 @@ fn workspace_restores_drafts_and_table_filters_without_running_sql(root: &mut Te
         assert!(f.value.ends_with("恢复"));
     });
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn quick_open_navigates_columns_views_and_offline_queries(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, _| {
+            let key = s.settings.profiles[1].target(1, "reporting").key();
+            s.settings
+                .saved
+                .entry(key)
+                .or_default()
+                .insert("Monthly totals".into(), "SELECT 42".into());
+        })
+    });
+    cx.simulate_keystrokes("cmd-p");
+    cx.simulate_input("orders.total_amount");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert_eq!(t.table.as_deref(), Some("orders"));
+        assert_eq!(t.selected, Some((0, 2)));
+    });
+    click_control(cx, "quick-open");
+    cx.simulate_input("paid_orders");
+    click_control(cx, "quick-result-0");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().table.as_deref(), Some("paid_orders")));
+    perform(&view, cx, QuickOpen);
+    cx.simulate_input("monthly totals");
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().target.profile, 1);
+        assert_eq!(s.tab().editor.read(cx).value, "SELECT 42");
+        assert!(s.session().is_none());
+    });
+}

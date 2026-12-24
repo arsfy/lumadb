@@ -343,6 +343,7 @@ impl Workspace {
                         }
                     }
                 }
+                s.locate_column(id, cx);
                 if let RunMode::Jump(..) = mode
                     && s.tab().id == id
                     && error.is_none()
@@ -621,6 +622,11 @@ impl Workspace {
         }
         let mut page = out.page.clone();
         match action {
+            QuickOpen => self.quick_open(w, cx),
+            PickObject(i) => self.pick_object(i, w, cx),
+            Submit if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(Form::Finder(_))) => {
+                self.pick_object(self.dialog.as_ref().unwrap().page, w, cx)
+            }
             AskAi(cmd) => self.assistant_action(cmd, w, cx),
             Inline(r, c) => self.begin_edit(Some(r), c, w, cx),
             Edit(r, c) => self.begin_edit(r, c, w, cx),
@@ -1409,8 +1415,15 @@ impl Workspace {
                 "w" if cmd => Close(self.active),
                 _ => return,
             }
-        } else if let Some(dialog) = &self.dialog {
+        } else if let Some(dialog) = &mut self.dialog {
             match k.key.as_str() {
+                "up" | "down" if matches!(dialog.kind, Form::Finder(_)) => {
+                    if let Form::Finder(f) = &dialog.kind {
+                        let n = f.matches.len().max(1);
+                        dialog.page = (dialog.page + if k.key == "up" { n - 1 } else { 1 }) % n;
+                    }
+                    Noop
+                }
                 "escape" => Cancel,
                 "enter" | "s" if k.key == "enter" || cmd => Submit,
                 "tab" => {
@@ -1463,6 +1476,7 @@ impl Workspace {
                 {
                     GoToRow
                 }
+                "p" => QuickOpen,
                 "j" | "t" => NewQuery,
                 "h" if k.modifiers.shift => History,
                 "enter" if self.tab().table.is_none() && !self.tab().history => {

@@ -16,6 +16,7 @@ mod design;
 mod dialogs;
 mod explorer;
 mod filters;
+mod finder;
 mod grid;
 use filters::{FilterJoin, Op, Predicate};
 mod history;
@@ -193,6 +194,7 @@ struct Session {
     history_revision: Option<i64>,
 }
 struct Tab {
+    seek_column: Option<String>,
     resume_grid: Option<recovery::Grid>,
     resume_connection: bool,
     id: usize,
@@ -253,6 +255,7 @@ impl Tab {
             table,
             editor,
             resume_grid: None,
+            seek_column: None,
             resume_connection: false,
             assistant: None,
             history: false,
@@ -351,6 +354,8 @@ enum Drag {
 }
 #[derive(Clone)]
 enum Action {
+    QuickOpen,
+    PickObject(usize),
     AskAi(ai::query::Cmd),
     SchemaEdit(design::Cmd),
     Panel(dialogs::Cmd),
@@ -500,6 +505,7 @@ struct Dialog {
 }
 #[derive(Clone)]
 enum Form {
+    Finder(finder::Finder),
     Members(explorer::Members),
     CloseDraft(usize),
     CloseTabs(Vec<usize>),
