@@ -218,7 +218,12 @@ impl Workspace {
                     ]);
                     s.load_active(cx);
                 }
-                Err(e) => s.toast(format!("Could not reconnect: {e}"), cx),
+                Err(e) => {
+                    s.toast(format!("Could not reconnect: {e}"), cx);
+                    if s.tab().id != tab_id && s.tab().target != target {
+                        s.load_active(cx);
+                    }
+                }
             },
         );
     }

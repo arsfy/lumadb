@@ -474,11 +474,11 @@ impl Workspace {
     }
     pub(super) fn load_active(&mut self, cx: &mut Cx) {
         if self.active_busy().is_none() && self.tab().resume_connection {
-            self.tab_mut().resume_connection = false;
             if self.session().is_none() {
                 self.resume_target(cx);
                 return;
             }
+            self.tab_mut().resume_connection = false;
         }
         if self.active_busy().is_some()
             || self.tab().row_draft.is_some()

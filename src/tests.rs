@@ -4643,3 +4643,46 @@ fn batch_conflict_keeps_edits_and_protects_the_tab(cx: &mut TestAppContext) {
         assert!(t.data.rows[0][4].is_some());
     });
 }
+
+#[gpui::test]
+fn restored_offline_tab_retries_without_replaying_editor(root: &mut TestAppContext) {
+    let clock = root.executor();
+    let (view, cx) = root.add_window_view(|w, cx| {
+        let mut settings = crate::fixtures::settings();
+        let p = &mut settings.profiles[0];
+        p.online = false;
+        p.fixture = false;
+        p.port = "invalid".into();
+        Workspace::from_store((Default::default(), settings), w, cx)
+    });
+    perform(
+        &view,
+        cx,
+        Open("Offline".into(), "DELETE FROM orders".into()),
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.tab_mut().resume_connection = true;
+            s.load_active(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, _| {
+            assert!(s.tab().resume_connection && s.session().is_none());
+            s.settings.profiles[0].fixture = true;
+        })
+    });
+    clock.advance_clock(std::time::Duration::from_secs(31));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.session().unwrap().history.is_empty());
+        assert!(!s.tab().resume_connection);
+        assert_eq!(s.tab().editor.read(cx).value, "DELETE FROM orders");
+    });
+    perform(&view, cx, Connect(0));
+    clock.advance_clock(std::time::Duration::from_secs(31));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(view.read(cx).session().is_none()));
+}

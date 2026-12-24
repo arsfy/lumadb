@@ -40,7 +40,13 @@ impl Workspace {
                     .timer(Duration::from_secs(30))
                     .await;
                 if view
-                    .update(cx, |s, cx| s.check_connections(None, cx))
+                    .update(cx, |s, cx| {
+                        s.check_connections(None, cx);
+                        // A restored tab may have started offline with no socket to probe.
+                        if s.tab().resume_connection && s.profile().kind != "SQLite" {
+                            s.load_active(cx);
+                        }
+                    })
                     .is_err()
                 {
                     break;
