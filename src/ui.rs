@@ -586,6 +586,7 @@ impl Workspace {
     }
     fn querybar(&self, width: f32, cx: &Cx) -> Div {
         let p = self.theme;
+        let run_radius = px(5.);
         let profile = self.profile();
         let t = &self.tab().target;
         let compact = width < 870. || profile.kind == "PostgreSQL" && width < 985.;
@@ -634,7 +635,7 @@ impl Workspace {
             .child(
                 row()
                     .h(px(25.))
-                    .rounded(px(5.))
+                    .rounded(run_radius)
                     .bg(rgb(0x197ef4))
                     .text_color(rgb(0xffffff))
                     .overflow_hidden()
@@ -642,6 +643,7 @@ impl Workspace {
                         row()
                             .id("run-query")
                             .debug_selector(|| "run-query".into())
+                            .rounded_l(run_radius)
                             .h_full()
                             .px(px(12.))
                             .gap(px(6.))
@@ -655,6 +657,7 @@ impl Workspace {
                         row()
                             .id("run-menu")
                             .debug_selector(|| "run-menu".into())
+                            .rounded_r(run_radius)
                             .hover(|s| s.bg(rgb(0x136ee2)))
                             .h_full()
                             .px(px(6.))
@@ -665,18 +668,23 @@ impl Workspace {
                         cx,
                     )),
             )
-            .child(btn(
-                p,
-                "square",
-                "",
-                if self.busy.is_some() && self.row_write().is_none() {
-                    Stop
-                } else {
-                    Noop
-                },
-                cx,
-            ))
-            .child(vline(p))
+            .child(
+                btn(
+                    p,
+                    "square",
+                    "",
+                    if self.busy.is_some() && self.row_write().is_none() {
+                        Stop
+                    } else {
+                        Noop
+                    },
+                    cx,
+                )
+                .debug_selector(|| "stop-query".into())
+                .ml(px(9.))
+                .mr(px(4.)),
+            )
+            .child(vline(p).debug_selector(|| "stop-divider".into()))
             .child(btn(p, "save", label("Save"), Save, cx))
             .child(btn(p, "text-align-start", label("Format"), Format, cx))
             .child(btn(p, "workflow", label("Explain"), Explain, cx))
@@ -768,7 +776,7 @@ impl Workspace {
             .child(div().flex_1().truncate().child(name.to_owned()))
     }
     fn sidebar(&self, width: f32, cx: &Cx) -> Div {
-        use explorer::{Node, context};
+        use explorer::Node;
         let p = self.theme;
         let connecting = self.connecting();
         let filter = self.search.read(cx).value.to_lowercase();
@@ -778,7 +786,7 @@ impl Workspace {
             if !group.is_empty() {
                 let key = format!("group:{group}");
                 let open = self.opened.contains(&key) || search;
-                list = list.child(context(
+                list = list.child(self.node_context(
                     hit(
                         self.tree_node(
                             key.clone(),
@@ -860,7 +868,7 @@ impl Workspace {
                             }
                         }),
                     );
-                list = list.child(context(d, Node::Connection(idx), cx));
+                list = list.child(self.node_context(d, Node::Connection(idx), cx));
                 if !open {
                     continue;
                 }
@@ -899,7 +907,7 @@ impl Workspace {
                                 }
                             }),
                         );
-                    list = list.child(context(folder, Node::Database(t.clone()), cx));
+                    list = list.child(self.node_context(folder, Node::Database(t.clone()), cx));
                     if !opened {
                         continue;
                     }
@@ -948,7 +956,7 @@ impl Workspace {
                                     .text_color(p.dim)
                                     .child(names.len().to_string()),
                             );
-                        list = list.child(context(
+                        list = list.child(self.node_context(
                             hit(d, Toggle(key), cx),
                             Node::Folder(t.clone(), category),
                             cx,
@@ -987,7 +995,7 @@ impl Workspace {
                                             .text_color(p.dim)
                                             .child(names.len().to_string()),
                                     );
-                                list = list.child(context(
+                                list = list.child(self.node_context(
                                     hit(d, Toggle(key), cx),
                                     Node::Group(Some(t.clone()), group.into()),
                                     cx,
@@ -1055,7 +1063,7 @@ impl Workspace {
                                             s.action(action.clone(), w, cx);
                                         }),
                                     );
-                                list = list.child(context(
+                                list = list.child(self.node_context(
                                     d,
                                     Node::Object(t.clone(), category, name.clone()),
                                     cx,
@@ -1112,24 +1120,26 @@ impl Workspace {
                         |d| d.child(div().text_size(px(11.)).text_color(p.dim).child("⌘ K")),
                     ),
             )
-            .child(context(
-                row()
-                    .h(px(28.))
-                    .flex_none()
-                    .pl(px(19.))
-                    .pr(px(12.))
-                    .text_size(px(12.))
-                    .text_color(p.dim)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Connections")
-                    .child(gap())
-                    .child(btn(p, "folder-plus", "", Group, cx).id("new-group"))
-                    .child(btn(p, "chevrons-down-up", "", Collapse, cx).id("collapse-tree"))
-                    .child(btn(p, "plus", "", NewConnection, cx).id("add-connection")),
-                Node::Root,
-                cx,
-            ))
-            .child(context(list, Node::Root, cx))
+            .child(
+                self.node_context(
+                    row()
+                        .h(px(28.))
+                        .flex_none()
+                        .pl(px(19.))
+                        .pr(px(12.))
+                        .text_size(px(12.))
+                        .text_color(p.dim)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Connections")
+                        .child(gap())
+                        .child(btn(p, "folder-plus", "", Group, cx).id("new-group"))
+                        .child(btn(p, "chevrons-down-up", "", Collapse, cx).id("collapse-tree"))
+                        .child(btn(p, "plus", "", NewConnection, cx).id("add-connection")),
+                    Node::Root,
+                    cx,
+                ),
+            )
+            .child(self.node_context(list, Node::Root, cx))
             .child(
                 row()
                     .flex_none()

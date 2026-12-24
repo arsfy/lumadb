@@ -433,14 +433,9 @@ impl Workspace {
     }
     fn preferences(&self, d: &Dialog, cx: &Cx) -> Div {
         let p = self.theme;
-        let categories = [
-            ("Appearance", "palette", 0x8960d9),
-            ("SQL Editor", "square-terminal", 0x2181ee),
-            ("Data Grid", "table-2", 0x13a58d),
-            ("Shortcuts", "keyboard", 0x788190),
-        ];
+        let categories = ["Appearance", "SQL Editor", "Data Grid", "Shortcuts"];
         let mut side = col()
-            .w(px(180.))
+            .w(px(160.))
             .rounded_l(px(16.))
             .h_full()
             .flex_none()
@@ -450,48 +445,58 @@ impl Workspace {
             .px(px(10.))
             .child(drag(
                 row()
-                    .h(px(43.))
+                    .h(px(36.))
+                    .pt(px(6.))
                     .gap(px(8.))
                     .px(px(8.))
-                    .child(hit(dot(rgb(0xff6059), 12.), Cancel, cx))
+                    .child(hit(
+                        dot(rgb(0xff6059), 12.).debug_selector(|| "prefs-close".into()),
+                        Cancel,
+                        cx,
+                    ))
                     .child(dot(p.line, 12.))
                     .child(dot(p.line, 12.)),
                 cx,
-            ))
-            .child(
-                div()
+            ));
+        let groups = [("General", [0, 3]), ("Workspace", [1, 2])];
+        for (index, (group, pages)) in groups.into_iter().enumerate() {
+            side = side.child(
+                row()
+                    .debug_selector(move || format!("prefs-group-{group}"))
+                    .when(index > 0, |r| r.mt(px(12.)))
+                    .h(px(21.))
+                    .px(px(8.))
                     .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.dim)
-                    .mt(px(8.))
-                    .px(px(8.))
-                    .py(px(2.))
-                    .child("Preferences"),
+                    .child(group),
             );
-        for (i, (name, symbol, color)) in categories.iter().enumerate() {
-            side = side.child(hit(
-                row()
-                    .id(("pref", i))
-                    .debug_selector(|| format!("pref-{i}"))
-                    .px(px(8.))
-                    .gap(px(8.))
+            for i in pages {
+                let selected = d.page == i;
+                // Keep adjacent hit areas continuous while separating their highlights.
+                let label = row()
+                    .w_full()
                     .h(px(30.))
+                    .px(px(12.))
                     .rounded(px(7.))
                     .font_weight(FontWeight::MEDIUM)
-                    .when(d.page == i, |r| r.bg(p.selected).text_color(p.blue))
-                    .hover(|s| if d.page == i { s } else { s.bg(p.hover) })
-                    .child(
-                        row()
-                            .size(px(21.))
-                            .justify_center()
-                            .rounded(px(5.))
-                            .bg(rgb(*color))
-                            .child(icon(symbol, 14., rgb(0xffffff))),
+                    .when_else(
+                        selected,
+                        |r| r.bg(p.selected).text_color(p.blue),
+                        |r| r.group_hover("pref-item", move |s| s.bg(p.hover)),
                     )
-                    .child(*name),
-                Panel(Category(i)),
-                cx,
-            ));
+                    .child(categories[i]);
+                side = side.child(hit(
+                    row()
+                        .id(("pref", i))
+                        .debug_selector(|| format!("pref-{i}"))
+                        .group("pref-item")
+                        .py(px(2.))
+                        .child(label),
+                    Panel(Category(i)),
+                    cx,
+                ));
+            }
         }
         let mut body = col().flex_1().p(px(18.)).gap(px(12.));
         let setting = |name: &'static str, control: Stateful<Div>| {
@@ -568,6 +573,7 @@ impl Workspace {
                     mini = mini.child(content);
                     cards = cards.child(hit(
                         col()
+                            .debug_selector(move || format!("scheme-{label}"))
                             .flex_1()
                             .items_center()
                             .gap(px(5.))
@@ -595,29 +601,7 @@ impl Workspace {
                         cx,
                     ));
                 }
-                let system = self.settings.dark.is_none();
-                let toggle = hit(
-                    row()
-                        .id("follow-appearance")
-                        .hover(|d| d.opacity(0.85))
-                        .w(px(31.))
-                        .h(px(18.))
-                        .p(px(2.))
-                        .rounded_full()
-                        .bg(if system { rgb(0x137cff) } else { p.dim })
-                        .when(system, |r| r.justify_end())
-                        .child(dot(rgb(0xffffff), 14.)),
-                    Panel(Appearance(system.then_some(p.dark))),
-                    cx,
-                );
-                body = body
-                    .child("Color scheme")
-                    .child(cards)
-                    .child(setting("Follow system appearance", toggle).mt(px(8.)))
-                    .child(muted(
-                        p,
-                        "System follows the light or dark appearance of your device.",
-                    ));
+                body = body.child("Color scheme").child(cards);
             }
             1 => {
                 body = body
@@ -726,7 +710,7 @@ impl Workspace {
                             .px(px(22.))
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(categories[d.page].0),
+                            .child(categories[d.page]),
                         cx,
                     ))
                     .child(body)

@@ -278,6 +278,7 @@ enum Operation {
         tab_id: usize,
         label: &'static str,
     },
+    RefreshSidebar(explorer::Node),
     Metadata,
 }
 

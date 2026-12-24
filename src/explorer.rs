@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result, ensure};
 use db::DumpMode;
 
 type Entries = Vec<(String, Action)>;
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Node {
     Root,
     Connection(usize),
@@ -18,7 +18,7 @@ pub enum Cmd {
     Index(Target, String),
     Info(Target),
     ConnectIn(String),
-    Refresh(Vec<Target>),
+    Refresh(Node, Vec<Target>),
     CopyDdl(Target, String),
     Dump(Target, Option<Vec<String>>, DumpMode),
     Json(Target, Option<Vec<String>>),
@@ -50,15 +50,28 @@ pub struct Members {
     pub select_only: bool,
 }
 
-pub fn context<E: InteractiveElement>(el: E, node: Node, cx: &Cx) -> E {
-    el.on_mouse_down(
-        MouseButton::Right,
-        cx.listener(move |s, _, w, cx| {
-            cx.stop_propagation();
-            s.open_node(node.clone(), w);
-            cx.notify();
-        }),
-    )
+impl Workspace {
+    pub(super) fn node_context<E: InteractiveElement + ParentElement>(
+        &self,
+        el: E,
+        node: Node,
+        cx: &Cx,
+    ) -> E {
+        let el = match self.busy.as_ref().map(|busy| &busy.operation) {
+            Some(Operation::RefreshSidebar(source)) if source == &node => {
+                el.child(ui::spinner(self.theme).debug_selector(|| "sidebar-refresh".into()))
+            }
+            _ => el,
+        };
+        el.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                s.open_node(node.clone(), w);
+                cx.notify();
+            }),
+        )
+    }
 }
 fn entry(label: &str, a: Action) -> (String, Action) {
     (label.into(), a)
@@ -235,6 +248,7 @@ impl Workspace {
     }
     fn batch_menu(
         &self,
+        source: Node,
         scope: Option<Target>,
         names: Vec<String>,
         group: Option<String>,
@@ -295,7 +309,10 @@ impl Workspace {
                 enabled(active, Explore(Cmd::Json(t.clone(), Some(names.clone())))),
             ));
             entries.push(dump(&t, Some(names.clone())));
-            entries.push(entry("Refresh", Explore(Cmd::Refresh(vec![t.clone()]))));
+            entries.push(entry(
+                "Refresh",
+                Explore(Cmd::Refresh(source, vec![t.clone()])),
+            ));
             if let Some(group) = &group {
                 entries.push(entry(
                     "Remove Group…",
@@ -320,7 +337,7 @@ impl Workspace {
                 .filter(|t| names.contains(&self.settings.profiles[t.profile].name))
                 .cloned()
                 .collect();
-            entries.push(entry("Refresh", Explore(Cmd::Refresh(targets))));
+            entries.push(entry("Refresh", Explore(Cmd::Refresh(source, targets))));
             if let Some(g) = &group {
                 entries.push(entry("Remove Group…", Remove(Removal::Group(g.clone()))));
             }
@@ -331,6 +348,7 @@ impl Workspace {
         entries
     }
     pub(super) fn open_node(&mut self, node: Node, w: &Window) {
+        let source = node.clone();
         let (title, entries) = match node {
             Node::Root => {
                 let mut v = vec![
@@ -366,14 +384,14 @@ impl Workspace {
                         .map(|p| p.name.clone())
                         .collect()
                 };
-                (g.clone(), self.batch_menu(scope, names, Some(g)))
+                (g.clone(), self.batch_menu(source, scope, names, Some(g)))
             }
             Node::Connection(i) => {
                 let p = &self.settings.profiles[i];
                 if self.chosen(None, &p.name) && self.selection.names.len() > 1 {
                     (
                         format!("{} connections", self.selection.names.len()),
-                        self.batch_menu(None, self.selection.names.clone(), None),
+                        self.batch_menu(source, None, self.selection.names.clone(), None),
                     )
                 } else {
                     let target = p.target(i, &p.databases[0]);
@@ -424,6 +442,7 @@ impl Workspace {
                         enabled(
                             p.online,
                             Explore(Cmd::Refresh(
+                                source,
                                 self.sessions
                                     .keys()
                                     .filter(|t| t.profile == i)
@@ -459,7 +478,7 @@ impl Workspace {
                         entry("Export JSON", Explore(Cmd::Json(t.clone(), None))),
                         dump(&t, None),
                         entry("Copy Name", Copy(t.db.clone())),
-                        entry("Refresh", Explore(Cmd::Refresh(vec![t.clone()]))),
+                        entry("Refresh", Explore(Cmd::Refresh(source, vec![t.clone()]))),
                         entry(
                             "Delete Database…",
                             enabled(can_delete, Remove(Removal::Database(t))),
@@ -523,7 +542,7 @@ impl Workspace {
                         TargetQuery(t.clone(), "".into(), "".into()),
                     )),
                 }
-                items.push(entry("Refresh", Explore(Cmd::Refresh(vec![t]))));
+                items.push(entry("Refresh", Explore(Cmd::Refresh(source, vec![t]))));
                 (kind.into(), items)
             }
             Node::Object(t, kind, name) => {
@@ -533,10 +552,10 @@ impl Workspace {
                 {
                     (
                         format!("{} tables", self.selection.names.len()),
-                        self.batch_menu(Some(t), self.selection.names.clone(), None),
+                        self.batch_menu(source, Some(t), self.selection.names.clone(), None),
                     )
                 } else {
-                    let items = self.object_entries(t, kind, &name);
+                    let items = self.object_entries(source, t, kind, &name);
                     (name, items)
                 }
             }
@@ -547,7 +566,7 @@ impl Workspace {
             Submenu(_) if label.starts_with("Dump") => 2,
             Rename(..) | DuplicateTable(..) | Explore(Cmd::Members(..)) => 1,
             Submenu(_) if label == "Move to Group" => 1,
-            Explore(Cmd::Refresh(_) | Cmd::Clear) | Collapse => 4,
+            Explore(Cmd::Refresh(..) | Cmd::Clear) | Collapse => 4,
             _ => 0,
         };
         let groups = entries
@@ -556,7 +575,7 @@ impl Workspace {
             .collect();
         self.grouped_menu(w, title, groups);
     }
-    fn object_entries(&self, t: Target, kind: &str, n: &str) -> Entries {
+    fn object_entries(&self, source: Node, t: Target, kind: &str, n: &str) -> Entries {
         let name = n.to_owned();
         if kind == "Queries" {
             let sql = self.settings.saved[&t.key()][n].clone();
@@ -637,7 +656,10 @@ impl Workspace {
         if table {
             v.push(dump(&t, Some(vec![name.clone()])));
         }
-        v.push(entry("Refresh", Explore(Cmd::Refresh(vec![t.clone()]))));
+        v.push(entry(
+            "Refresh",
+            Explore(Cmd::Refresh(source, vec![t.clone()])),
+        ));
         if table {
             v.push(entry(
                 "Empty Table…",
@@ -658,21 +680,26 @@ impl Workspace {
             .iter()
             .any(|(t, s)| t.profile == profile && db.is_none_or(|n| t.db == n) && s.transaction)
     }
-    fn refresh_targets(&mut self, mut targets: Vec<Target>, cx: &mut Cx) {
+    fn refresh_targets(&mut self, source: Node, mut targets: Vec<Target>, cx: &mut Cx) {
         let Some(t) = targets.pop() else {
             self.load_active(cx);
             self.toast("Refreshed", cx);
             return;
         };
-        self.read_session(
+        self.with_database(
             t.clone(),
+            Operation::RefreshSidebar(source.clone()),
             cx,
-            Database::catalog,
+            |db, cancel| {
+                let schema = db.catalog()?;
+                ensure!(!cancel.load(Ordering::Relaxed), "Refresh cancelled");
+                Ok(schema)
+            },
             move |s, result, cx| match result {
                 Ok(schema) => {
                     s.sessions.get_mut(&t).unwrap().schema = schema;
                     s.invalidate(&t, None, cx);
-                    s.refresh_targets(targets, cx);
+                    s.refresh_targets(source, targets, cx);
                 }
                 Err(e) => {
                     s.toast(e.to_string(), cx);
@@ -744,13 +771,13 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
                 d.info = g;
                 self.show_dialog(d, w, cx);
             }
-            Cmd::Refresh(mut targets) => {
+            Cmd::Refresh(source, mut targets) => {
                 ensure!(self.busy.is_none(), "Wait for the query to finish");
                 if let Some(i) = targets.iter().position(|t| !self.sessions.contains_key(t)) {
                     let t = targets.remove(i);
-                    self.open_session(t, Explore(Cmd::Refresh(targets)), w, cx);
+                    self.open_session(t, Explore(Cmd::Refresh(source, targets)), w, cx);
                 } else {
-                    self.refresh_targets(targets, cx);
+                    self.refresh_targets(source, targets, cx);
                 }
             }
             Cmd::CopyDdl(t, name) => {

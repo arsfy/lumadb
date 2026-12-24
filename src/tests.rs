@@ -66,6 +66,38 @@ fn loading_database_and_first_query(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn sidebar_refresh_marks_the_clicked_row_and_keeps_stop_aligned(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let stop = bounds(cx, "stop-query");
+    assert_eq!(stop.left() - bounds(cx, "run-menu").right(), px(9.));
+    assert_eq!(bounds(cx, "stop-divider").left() - stop.right(), px(9.));
+    for node in ["folder-Tables", "node-Tables-orders"] {
+        right_click(cx, node);
+        let refresh = cx.update(|_, cx| {
+            let menu = view.read(cx).menu.as_ref().unwrap();
+            menu.entries
+                .iter()
+                .find(|(label, _)| label == "Refresh")
+                .unwrap()
+                .1
+                .clone()
+        });
+        draw_pending(&view, cx, refresh);
+        let spinner = bounds(cx, "sidebar-refresh");
+        assert!(bounds(cx, node).contains(&spinner.center()));
+        assert_eq!(bounds(cx, "stop-query"), stop);
+        if node == "node-Tables-orders" {
+            draw_pending(&view, cx, Stop);
+        }
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sidebar-refresh").is_none());
+        assert_eq!(bounds(cx, "stop-query"), stop);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn loading_table_is_scoped_to_the_active_view(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
@@ -725,10 +757,47 @@ fn tab_strips_keep_hover_and_selection_aligned(cx: &mut TestAppContext) {
     check(cx, "result-tab-0", "result-tab-1");
     perform(&view, cx, Preferences);
     let first = bounds(cx, "pref-0");
-    assert_eq!(first.bottom(), bounds(cx, "pref-1").top());
-    click_control(cx, "pref-1");
-    assert_eq!(first, bounds(cx, "pref-0"));
-    perform(&view, cx, Cancel);
+    let general = bounds(cx, "prefs-group-General");
+    let workspace = bounds(cx, "prefs-group-Workspace");
+    let close = bounds(cx, "prefs-close");
+    assert!((px(0.)..=px(10.)).contains(&(general.top() - close.bottom())));
+    assert_eq!(general.bottom(), first.top());
+    assert_eq!(first.bottom(), bounds(cx, "pref-3").top());
+    assert!(bounds(cx, "pref-3").bottom() < workspace.top());
+    assert_eq!(workspace.bottom(), bounds(cx, "pref-1").top());
+    assert_eq!(bounds(cx, "pref-1").bottom(), bounds(cx, "pref-2").top());
+    let theme = cx.update(|_, cx| view.read(cx).theme);
+    for (upper, lower) in [("pref-0", "pref-3"), ("pref-1", "pref-2")] {
+        click_control(cx, upper);
+        let selected = bounds(cx, upper);
+        let next = bounds(cx, lower);
+        let edge = point(next.center().x, next.top() + px(1.));
+        cx.simulate_mouse_move(edge, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(painted_at(cx, selected.center(), theme.selected));
+        assert!(painted_at(cx, next.center(), theme.hover));
+        assert!(!painted_at(cx, edge, theme.hover));
+        assert!(!painted_at(
+            cx,
+            point(edge.x, selected.bottom() - px(1.)),
+            theme.selected
+        ));
+    }
+    for (selector, page) in [("pref-3", 3), ("pref-1", 1), ("pref-2", 2), ("pref-0", 0)] {
+        click_control(cx, selector);
+        assert_eq!(first, bounds(cx, "pref-0"));
+        cx.update(|_, cx| assert_eq!(view.read(cx).dialog.as_ref().unwrap().page, page));
+    }
+    for (selector, theme) in [
+        ("scheme-Light", Some(false)),
+        ("scheme-Dark", Some(true)),
+        ("scheme-System", None),
+    ] {
+        click_control(cx, selector);
+        cx.update(|_, cx| assert_eq!(view.read(cx).settings.dark, theme));
+    }
+    click_control(cx, "prefs-close");
+    cx.update(|_, cx| assert!(view.read(cx).dialog.is_none()));
     perform(&view, cx, NewConnection);
     perform(&view, cx, Provider(1));
     check(cx, "connection-tab-0", "connection-tab-1");
@@ -840,6 +909,37 @@ fn hover_repaints_between_controls_and_stops_inside_them(cx: &mut TestAppContext
         cx.simulate_mouse_move(pos, None, Modifiers::default());
         cx.run_until_parked();
         assert!(painted_at(cx, pos, color), "{id} didn't repaint");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn run_hover_keeps_the_outer_corners_rounded(cx: &mut TestAppContext) {
+    let (_view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let run = bounds(cx, "run-query");
+    let menu = bounds(cx, "run-menu");
+    assert_eq!(run.right(), menu.left());
+    for (button, left, right) in [(run, 5., 0.), (menu, 0., 5.)] {
+        cx.simulate_mouse_move(button.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|w, _| {
+            // GPUI paints a rectangular interior separately from the rounded edges.
+            let corners = w
+                .painted_quads()
+                .iter()
+                .find(|q| {
+                    q.background.as_solid() == Some(gpui::rgb(0x136ee2).into())
+                        && q.corner_radii != Default::default()
+                })
+                .expect("rounded Run hover edge")
+                .corner_radii;
+            let scale = w.scale_factor();
+            assert_eq!(corners.top_left.0, left * scale);
+            assert_eq!(corners.bottom_left.0, left * scale);
+            assert_eq!(corners.top_right.0, right * scale);
+            assert_eq!(corners.bottom_right.0, right * scale);
+        });
     }
 }
 
@@ -2828,7 +2928,10 @@ fn opening_structure_defers_rows_and_preserves_drafts(cx: &mut TestAppContext) {
     perform(
         &view,
         cx,
-        Explore(crate::explorer::Cmd::Refresh(vec![target])),
+        Explore(crate::explorer::Cmd::Refresh(
+            crate::explorer::Node::Database(target.clone()),
+            vec![target],
+        )),
     );
     cx.update(|_, cx| {
         let s = view.read(cx);
