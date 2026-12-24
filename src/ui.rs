@@ -195,7 +195,12 @@ pub(super) fn hit<E: InteractiveElement + Styled + ParentElement>(d: E, a: Actio
             | CellChoices
             | HistoryStatusMenu
             | HistoryClearMenu
-            | Panel(dialogs::Cmd::Options(..) | dialogs::Cmd::FontMenu | dialogs::Cmd::Density)
+            | Panel(
+                dialogs::Cmd::Options(..)
+                    | dialogs::Cmd::FontMenu
+                    | dialogs::Cmd::Density
+                    | dialogs::Cmd::AiModels(_)
+            )
             | SchemaEdit(design::Cmd::Choose(..) | design::Cmd::PairMenu(..))
     ) {
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));

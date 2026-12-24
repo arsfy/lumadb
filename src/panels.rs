@@ -183,6 +183,9 @@ impl Workspace {
                 }
                 if let Some(mut d) = self.dialog.take() {
                     if let Err(e) = self.submit(&d, w, cx) {
+                        if matches!(d.kind, Form::Prefs(_)) {
+                            d.page = ai::PAGE;
+                        }
                         d.error = e.to_string();
                         self.dialog = Some(d)
                     } else if self.dialog.is_none() {
@@ -204,7 +207,7 @@ impl Workspace {
                 }
                 return;
             }
-            Preferences => Dialog::new(Form::Prefs, "Preferences", "Done"),
+            Preferences => self.preferences_dialog(cx),
             NewConnection => Dialog::new(Form::Providers, "New Connection", ""),
             Provider(i) => {
                 let mut p =
@@ -368,7 +371,21 @@ impl Workspace {
         } else {
             self.focus.focus(w, cx)
         }
-        for (_, f) in &dialog.fields {
+        for (i, (_, f)) in dialog.fields.iter().enumerate() {
+            if matches!(dialog.kind, Form::Prefs(_)) {
+                cx.subscribe(f, move |s, field, _: &input::ValueChanged, _| {
+                    if let Some(d) = &mut s.dialog
+                        && let Form::Prefs(models) = &mut d.kind
+                        && d.fields[i].1 == field
+                    {
+                        d.error.clear();
+                        if i == ai::ENDPOINT || i == ai::KEY {
+                            *models = Default::default();
+                        }
+                    }
+                })
+                .detach();
+            }
             cx.observe(f, |s, field, cx| {
                 if let Some(d) = s.dialog.as_mut()
                     && matches!(d.kind, Form::Save)
@@ -383,8 +400,8 @@ impl Workspace {
         self.dialog = Some(dialog)
     }
     fn submit(&mut self, d: &Dialog, w: &mut Window, cx: &mut Cx) -> Result<()> {
-        let vals = d.values(cx);
-        let name = vals.first().map_or("", |v| v.trim());
+        let first = d.fields.first().map(|(_, f)| f.read(cx).value.clone());
+        let name = first.as_deref().unwrap_or_default().trim();
         let target = self.tab().target.clone();
         if matches!(d.kind, Form::Save | Form::Database(_) | Form::Rename(..)) {
             ensure!(!name.is_empty(), "Enter a name")
@@ -408,7 +425,8 @@ impl Workspace {
                 session.schema = db.catalog()?;
                 self.action(Table(t.clone(), name.into(), false), w, cx)
             }
-            Form::Info(_) | Form::Prefs => {}
+            Form::Info(_) => {}
+            Form::Prefs(_) => self.save_ai(d, cx)?,
             Form::Profile(..) => bail!("Use the connection form"),
             Form::Database(i) => {
                 let p = &self.settings.profiles[*i];
@@ -617,6 +635,7 @@ impl Workspace {
         let p = self.theme;
         let child = parent.is_some();
         let heading = match menu.kind {
+            MenuKind::Models => Some("Models"),
             MenuKind::Sort => Some("Sort by"),
             MenuKind::Columns => Some("Visible columns"),
             MenuKind::Plain => menu.title.as_deref(),
@@ -790,6 +809,13 @@ impl Workspace {
                             },
                         ),
                 );
+            if menu.kind == MenuKind::Models
+                && self.dialog.as_ref().is_some_and(|d| {
+                    matches!(d.kind, Form::Prefs(_)) && d.val(ai::MODEL, cx).trim() == label
+                })
+            {
+                item = item.child(icon("check", 14., p.blue));
+            }
             if let Some(descending) = direction {
                 let mut buttons = row().flex_none().gap(px(2.));
                 for (desc, title) in [(false, "ASC"), (true, "DESC")] {

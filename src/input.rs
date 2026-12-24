@@ -1,12 +1,47 @@
 use gpui::prelude::*;
 use gpui::*;
 use regex::Regex;
-use std::{ops::Range, sync::LazyLock};
+use std::{ops::Range, sync::LazyLock, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
 // A CRLF is one line break but occupies two bytes in the stored value.
 pub(super) static CELL_BREAK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\r\n|[\r\n\x85\u{2028}\u{2029}]").unwrap());
+
+pub(super) struct ValueChanged;
+impl EventEmitter<ValueChanged> for Field {}
+
+// Keep the timer in the painted element so it stops when the field loses focus
+// or leaves the screen. Notifying Field itself would retrigger SQL completion.
+struct CaretBlink {
+    visible: bool,
+    _timer: Task<()>,
+}
+
+impl CaretBlink {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let timer = cx.spawn(async move |blink, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                if blink
+                    .update(cx, |state, cx| {
+                        state.visible = !state.visible;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            visible: true,
+            _timer: timer,
+        }
+    }
+}
 
 pub struct Field {
     pub value: String,
@@ -123,10 +158,12 @@ impl Field {
     pub fn set(&mut self, s: String, cx: &mut Context<Self>) {
         self.end_drag();
         self.value = s;
+        cx.emit(ValueChanged);
         self.suggest = false;
         self.cursor = 0;
         self.anchor = 0;
         self.scroll = Point::default();
+        self.reveal = true;
         self.marked = None;
         self.undo.clear();
         self.redo.clear();
@@ -227,6 +264,7 @@ impl Field {
         self.redo.clear();
         self.suggest = self.sql && s.chars().count() <= 1;
         self.value.replace_range(r.clone(), &s);
+        cx.emit(ValueChanged);
         self.cursor = r.start + s.len();
         self.anchor = self.cursor;
         self.reveal = true;
@@ -283,6 +321,7 @@ impl Field {
                 };
                 if let Some((s, i)) = from.pop() {
                     to.push((std::mem::replace(&mut self.value, s), self.cursor));
+                    cx.emit(ValueChanged);
                     self.cursor = i;
                     self.anchor = i;
                     w.notify_text_input_changed(&self.focus);
@@ -379,6 +418,25 @@ impl Field {
         w.notify_text_selection_changed(&self.focus);
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn caret_visible(&self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !w.is_window_active() {
+            return false;
+        }
+        if self.selecting || self.marked.is_some() || cx.reduce_motion() {
+            return true;
+        }
+        w.with_global_id(("caret", cx.entity_id()).into(), |id, w| {
+            w.with_element_state_mut(id, |slot: &mut Option<Entity<CaretBlink>>, _| {
+                if self.reveal {
+                    *slot = None;
+                }
+                slot.get_or_insert_with(|| cx.new(CaretBlink::new))
+                    .read(cx)
+                    .visible
+            })
+        })
     }
 
     fn paint(&mut self, b: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
@@ -547,7 +605,6 @@ impl Field {
             }
             self.layout.push((start, point(b.left() + gutter, y), line));
         }
-        self.reveal = false;
         self.scroll.x = self.scroll.x.clamp(
             px(0.),
             (max_width + gutter + px(6.) - b.size.width).max(px(0.)),
@@ -571,12 +628,14 @@ impl Field {
             }
         }
         let range = self.range();
+        let show_selection = focus && (!range.is_empty() || self.caret_visible(w, cx));
+        self.reveal = false;
         let selection = self.display_index(range.start)..self.display_index(range.end);
         w.with_content_mask(Some(ContentMask { bounds: clip }), |w| {
             for (n, origin, l) in &self.layout {
                 let start = self.display_index(*n);
                 let end = start + l.text.len();
-                if focus && selection.start <= end && selection.end >= start {
+                if show_selection && selection.start <= end && selection.end >= start {
                     let x = origin.x + l.x_for_index(selection.start.clamp(start, end) - start);
                     let right = origin.x + l.x_for_index(selection.end.clamp(start, end) - start);
                     w.paint_quad(fill(
@@ -876,8 +935,9 @@ impl EntityInputHandler for Field {
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         self.marked.clone().map(|r| self.utf16(r))
     }
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked = None
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
     }
     fn replace_text_in_range(
         &mut self,
@@ -978,6 +1038,81 @@ mod tests {
             (s.scroll, s.anchor, s.cursor)
         })
     }
+    fn has_quad(cx: &mut VisualTestContext, color: u32) -> bool {
+        cx.update(|w, _| {
+            w.painted_quads()
+                .iter()
+                .any(|q| q.background.as_solid() == Some(gpui::rgba(color).into()))
+        })
+    }
+
+    #[gpui::test]
+    fn caret_blinks_without_triggering_field_observers(cx: &mut TestAppContext) {
+        let clock = cx.executor();
+        let (f, cx) = field(cx, "SELECT 1", true, false);
+        cx.update(|w, cx| {
+            cx.set_reduce_motion(false);
+            w.activate_window();
+            f.read(cx).focus.clone().focus(w, cx);
+        });
+        cx.run_until_parked();
+        let caret = 0x559cffef;
+        assert!(has_quad(cx, caret));
+        let observe = cx.update(|_, cx| cx.observe(&f, |_, _| panic!("blink notified the editor")));
+        for visible in [false, true, false] {
+            clock.advance_clock(super::Duration::from_millis(510));
+            cx.run_until_parked();
+            assert_eq!(has_quad(cx, caret), visible);
+        }
+        drop(observe);
+        cx.simulate_input("a");
+        assert!(has_quad(cx, caret));
+        clock.advance_clock(super::Duration::from_millis(400));
+        cx.simulate_keystrokes("right");
+        clock.advance_clock(super::Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(has_quad(cx, caret));
+        cx.simulate_keystrokes("shift-right");
+        for _ in 0..2 {
+            clock.advance_clock(super::Duration::from_millis(510));
+            cx.run_until_parked();
+            assert!(has_quad(cx, 0x3985ef77));
+            assert!(!has_quad(cx, caret));
+        }
+        cx.simulate_keystrokes("left");
+        assert!(has_quad(cx, caret));
+        cx.update(|w, cx| w.blur(cx));
+        cx.run_until_parked();
+        assert!(!has_quad(cx, caret));
+    }
+
+    #[gpui::test]
+    fn masked_caret_restarts_on_click_and_respects_reduced_motion(cx: &mut TestAppContext) {
+        let clock = cx.executor();
+        let (_, cx) = field(cx, "secret", false, true);
+        cx.update(|w, cx| {
+            cx.set_reduce_motion(false);
+            w.activate_window();
+        });
+        cx.run_until_parked();
+        let pos = cx.debug_bounds("viewport").unwrap().center();
+        cx.simulate_click(pos, Modifiers::default());
+        assert!(has_quad(cx, 0x559cffef));
+        clock.advance_clock(super::Duration::from_millis(510));
+        cx.run_until_parked();
+        assert!(!has_quad(cx, 0x559cffef));
+        cx.simulate_click(pos, Modifiers::default());
+        assert!(has_quad(cx, 0x559cffef));
+        cx.update(|w, cx| {
+            cx.set_reduce_motion(true);
+            w.refresh();
+        });
+        cx.run_until_parked();
+        clock.advance_clock(super::Duration::from_millis(510));
+        cx.run_until_parked();
+        assert!(has_quad(cx, 0x559cffef));
+    }
+
     #[gpui::test]
     fn drag_outside_keeps_scrolling_then_reverses(cx: &mut TestAppContext) {
         let text = "0123456789".repeat(40);

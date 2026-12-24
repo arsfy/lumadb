@@ -10,6 +10,8 @@ pub(super) enum DuplicateSource {
 #[derive(Clone)]
 pub enum Cmd {
     Category(usize),
+    ToggleAi,
+    AiModels(bool),
     Appearance(Option<bool>),
     FontMenu,
     Density,
@@ -180,6 +182,7 @@ impl Dialog {
                 }
                 order
             }
+            Form::Prefs(_) if self.page != ai::PAGE || !self.option => vec![],
             Form::Info(_) => vec![],
             Form::Database(_) => self
                 .fields
@@ -229,7 +232,8 @@ impl Dialog {
     }
     pub fn input(&self, i: usize, p: Theme, cx: &Cx) -> Div {
         let f = &self.fields[i].1;
-        let password = matches!(self.kind, Form::Profile(..)) && matches!(i, 6 | 15);
+        let password = matches!(self.kind, Form::Profile(..)) && matches!(i, 6 | 15)
+            || matches!(self.kind, Form::Prefs(_)) && i == ai::KEY;
         let box_element = row()
             .h(px(28.))
             .px(px(9.))
@@ -282,6 +286,15 @@ impl Workspace {
                 d.error.clear();
                 self.focus.focus(w, cx);
             }
+            ToggleAi => {
+                if let Form::Prefs(models) = &mut d.kind {
+                    d.option = !d.option;
+                    d.error.clear();
+                    *models = Default::default();
+                    self.focus.focus(w, cx);
+                }
+            }
+            AiModels(reload) => self.ai_models(reload, cx),
             Appearance(a) => {
                 self.settings.dark = a;
                 self.persist(cx);
@@ -438,6 +451,7 @@ impl Workspace {
             ("SQL Editor", "square-terminal"),
             ("Data Grid", "table-2"),
             ("Shortcuts", "keyboard"),
+            ("AI", "zap"),
         ];
         let sidebar_width = px(192.);
         let mut side = col()
@@ -464,7 +478,10 @@ impl Workspace {
                     .child(dot(p.line, 12.)),
                 cx,
             ));
-        let groups = [("General", [0, 3]), ("Workspace", [1, 2])];
+        let groups = [
+            ("General", &[0, 3][..]),
+            ("Workspace", &[1, 2, ai::PAGE][..]),
+        ];
         for (index, (group, pages)) in groups.into_iter().enumerate() {
             side = side.child(
                 row()
@@ -477,7 +494,7 @@ impl Workspace {
                     .text_color(p.ink.opacity(0.62))
                     .child(group),
             );
-            for i in pages {
+            for &i in pages {
                 let (name, symbol) = categories[i];
                 let selected = d.page == i;
                 // Keep adjacent hit areas continuous while separating their highlights.
@@ -667,6 +684,7 @@ impl Workspace {
                     .child("Preview")
                     .child(grid);
             }
+            ai::PAGE => body = self.ai_settings(d, cx),
             _ => {
                 let mut list = box_view(p).bg(p.bg);
                 for (label, key) in [
@@ -731,9 +749,20 @@ impl Workspace {
                             .px(px(22.))
                             .gap(px(8.))
                             .child(icon("settings-2", 14., p.dim))
-                            .child(muted(p, "Changes apply immediately"))
+                            .child(muted(
+                                p,
+                                if d.page == ai::PAGE {
+                                    "Click Done to save AI settings"
+                                } else {
+                                    "Changes apply immediately"
+                                },
+                            ))
                             .child(gap())
-                            .child(primary("Done", Submit, cx).min_w(px(66.))),
+                            .child(
+                                primary("Done", Submit, cx)
+                                    .debug_selector(|| "prefs-done".into())
+                                    .min_w(px(66.)),
+                            ),
                     ),
             )
     }
@@ -1535,7 +1564,7 @@ impl Workspace {
         let p = self.theme;
         let d = self.dialog.as_ref().unwrap();
         let content = match d.kind {
-            Form::Prefs => self.preferences(d, cx),
+            Form::Prefs(_) => self.preferences(d, cx),
             Form::Providers | Form::Profile(..) => self.connection(d, height, cx),
             Form::Info(i) | Form::Database(i) => self.database(d, i, cx),
             Form::Export | Form::Import => self.transfer_view(d, height, cx),

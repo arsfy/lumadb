@@ -43,8 +43,8 @@ impl Menu {
     pub fn panel_bounds(&self, child: bool, width: f32, height: f32) -> Bounds<Pixels> {
         let margin = 8.;
         let gap = 4.;
-        let w =
-            (if self.index_keys() { 312_f32 } else { 232_f32 }).min((width - 2. * margin).max(0.));
+        let wide = self.index_keys() || self.kind == MenuKind::Models;
+        let w = (if wide { 312_f32 } else { 232_f32 }).min((width - 2. * margin).max(0.));
         let mut h = self.panel_height(child, height);
         let (x, y) = match self.anchor {
             MenuAnchor::Point(pos) => (
@@ -157,7 +157,7 @@ impl Menu {
             }
         }
         let item = self.index
-            + usize::from(self.title.is_some())
+            + usize::from(self.title.is_some() || self.kind == MenuKind::Models)
             + self.breaks.iter().filter(|&&i| i <= self.index).count();
         self.scroll.scroll_to_item(item);
     }

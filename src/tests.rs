@@ -245,7 +245,7 @@ fn welcome_first_connection_and_shortcuts(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         assert!(matches!(
             view.read(cx).dialog.as_ref().unwrap().kind,
-            crate::Form::Prefs
+            crate::Form::Prefs(_)
         ))
     });
     perform(&view, cx, Cancel);
@@ -827,6 +827,7 @@ fn preferences_sidebar_keeps_rows_aligned_across_themes(cx: &mut TestAppContext)
         ("pref-3", "pref-icon-3", 3),
         ("pref-1", "pref-icon-1", 1),
         ("pref-2", "pref-icon-2", 2),
+        ("pref-4", "pref-icon-4", 4),
         ("pref-0", "pref-icon-0", 0),
     ] {
         let icon = bounds(cx, glyph);
@@ -840,6 +841,126 @@ fn preferences_sidebar_keeps_rows_aligned_across_themes(cx: &mut TestAppContext)
     cx.update(|_, cx| assert_eq!(view.read(cx).settings.dark, None));
     click_control(cx, "prefs-close");
     cx.update(|_, cx| assert!(view.read(cx).dialog.is_none()));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn ai_settings_validate_and_save_manual_model(cx: &mut TestAppContext) {
+    use crate::{ai::*, dialogs::Cmd::Set};
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Preferences);
+    click_control(cx, "pref-4");
+    assert!(cx.debug_bounds("ai-key").is_none());
+    click_control(cx, "ai-enabled");
+    assert!(bounds(cx, "ai-endpoint").bottom() < bounds(cx, "ai-key").top());
+    assert!(bounds(cx, "ai-key").bottom() < bounds(cx, "ai-model").top());
+    assert!(bounds(cx, "ai-model").right() < bounds(cx, "ai-models").left());
+    cx.update(|_, cx| {
+        let d = view.read(cx).dialog.as_ref().unwrap();
+        assert!(d.fields[KEY].1.read(cx).masked);
+        assert_eq!(d.tab_order(), [ENDPOINT, KEY, MODEL]);
+    });
+    for (i, value) in [
+        (ENDPOINT, "https://example.org/v1"),
+        (KEY, "test-token"),
+        (MODEL, "manual"),
+    ] {
+        click_control(cx, "prefs-done");
+        assert!(bounds(cx, "ai-error").bottom() < bounds(cx, "prefs-done").top());
+        perform(&view, cx, Panel(Set(i, value.into())));
+        assert!(cx.debug_bounds("ai-error").is_none());
+    }
+    click_control(cx, "prefs-done");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.dialog.is_none());
+        assert!(s.settings.ai.enabled);
+        assert_eq!(s.settings.ai.model, "manual");
+    });
+    for button in ["prefs-close", "prefs-done"] {
+        perform(&view, cx, Preferences);
+        click_control(cx, "pref-4");
+        click_control(cx, "ai-enabled");
+        assert!(cx.debug_bounds("ai-key").is_none());
+        click_control(cx, button);
+        cx.update(|_, cx| assert_eq!(view.read(cx).settings.ai.enabled, button == "prefs-close"));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn ai_model_dropdown_fetches_and_invalidates(cx: &mut TestAppContext) {
+    use crate::{ai::*, dialogs::Cmd::Set};
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (status, body) in [
+            (
+                "200 OK",
+                r#"{"data":[{"id":"z-model"},{"id":"a-model"},{"id":"z-model"}]}"#,
+            ),
+            ("401 Unauthorized", "Invalid key test-token"),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let headers = BufReader::new(&socket)
+                .lines()
+                .map(|l| l.unwrap())
+                .take_while(|l| !l.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(headers[0], "GET /v1/models HTTP/1.1");
+            assert!(
+                headers
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case("authorization: Bearer test-token"))
+            );
+            write!(
+            socket,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+        }
+    });
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Preferences);
+    click_control(cx, "pref-4");
+    click_control(cx, "ai-enabled");
+    perform(&view, cx, Panel(Set(ENDPOINT, endpoint)));
+    perform(&view, cx, Panel(Set(KEY, "test-token".into())));
+    click_control(cx, "ai-models");
+    let menu = bounds(cx, "menu-panel");
+    let trigger = bounds(cx, "ai-models");
+    assert!(menu.top() >= trigger.bottom() || menu.bottom() <= trigger.top());
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let crate::Form::Prefs(models) = &s.dialog.as_ref().unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(models.names, ["a-model", "z-model"]);
+    });
+    click_control(cx, "menu-label-a-model");
+    click_control(cx, "ai-models");
+    assert_eq!(bounds(cx, "menu-panel").size, menu.size);
+    click_control(cx, "menu-label-z-model");
+    click_control(cx, "ai-reload");
+    bounds(cx, "ai-error");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let d = s.dialog.as_ref().unwrap();
+        assert!(s.menu.is_none());
+        assert!(d.error.contains("Access denied") && !d.error.contains("test-token"));
+        assert_eq!(d.val(MODEL, cx), "z-model");
+    });
+    server.join().unwrap();
+    perform(&view, cx, Panel(Set(KEY, "new-token".into())));
+    assert!(cx.debug_bounds("ai-reload").is_none());
+    click_control(cx, "prefs-done");
+    cx.update(|_, cx| assert_eq!(view.read(cx).settings.ai.model, "z-model"));
 }
 
 #[cfg(debug_assertions)]

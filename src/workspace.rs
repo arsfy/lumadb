@@ -1318,7 +1318,7 @@ impl Workspace {
             };
             let n = menu.entries.len();
             match k.key.as_str() {
-                "home" | "end" if menu.kind == MenuKind::Plain => {
+                "home" | "end" if matches!(menu.kind, MenuKind::Plain | MenuKind::Models) => {
                     let home = k.key == "home";
                     menu.index = if home { n - 1 } else { 0 };
                     menu.step(home);

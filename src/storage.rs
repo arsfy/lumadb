@@ -153,7 +153,10 @@ impl Store {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS query_history(
             endpoint TEXT NOT NULL, db TEXT NOT NULL, namespace TEXT NOT NULL,
-            revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(endpoint,db,namespace))",
+            revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(endpoint,db,namespace));
+            CREATE TABLE IF NOT EXISTS ai_settings(
+            id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,
+            endpoint TEXT NOT NULL,api_key TEXT NOT NULL,model TEXT NOT NULL)",
         )?;
         let revision = db.query_row(
             "SELECT coalesce(max(revision),0) FROM preferences",
@@ -233,6 +236,10 @@ impl Store {
         tx.execute(
             "INSERT OR REPLACE INTO preferences VALUES(1,?,?,?,?,?,?)",
             params![s.dark, s.dense, s.font, s.sidebar, s.limit, revision + 1],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO ai_settings(id,enabled,endpoint,api_key,model) VALUES(1,?,?,?,?)",
+            params![s.ai.enabled, s.ai.endpoint, s.ai.key, s.ai.model],
         )?;
         if let Some(bytes) = legacy {
             tx.execute("INSERT INTO legacy VALUES(?)", [bytes])?;
@@ -316,6 +323,21 @@ impl Store {
                 })
             },
         )?;
+        s.ai = db
+            .query_row(
+                "SELECT enabled,endpoint,api_key,model FROM ai_settings WHERE id=1",
+                [],
+                |r| {
+                    Ok(crate::ai::Config {
+                        enabled: r.get(0)?,
+                        endpoint: r.get(1)?,
+                        key: r.get(2)?,
+                        model: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
         let mut profiles = db.prepare(
             "SELECT id,name,engine,host,port,username,password,group_name FROM profiles ORDER BY id"
         )?;
@@ -524,6 +546,13 @@ mod tests {
         p.ssh.enabled = true;
         p.ssh.user = "ssh-user".into();
         p.ssh.password = "ssh-secret-example".into();
+        loaded.ai = crate::ai::Config {
+            enabled: true,
+            endpoint: "https://example.com/v1".into(),
+            key: "ai-private-key".into(),
+            model: "demo".into(),
+        };
+        assert!(!serde_json::to_string(&loaded)?.contains("ai-private-key"));
         let mut stale = Store::open(&path, &[1; 32])?;
         store.save(&loaded)?;
         assert!(stale.save(&s).is_err());
@@ -535,6 +564,7 @@ mod tests {
             "db-secret-example",
             "private-name",
             "ssh-secret-example",
+            "ai-private-key",
             "secret-value",
         ] {
             assert!(!bytes.windows(value.len()).any(|w| w == value.as_bytes()));
@@ -542,6 +572,7 @@ mod tests {
         assert!(Store::open(&path, &[2; 32]).is_err());
         assert_eq!(fs::read(&path)?, bytes);
         let reopened = Store::open(&path, &[1; 32])?.read()?;
+        assert!(reopened.ai == loaded.ai);
         let p = &reopened.profiles[0];
         assert!(!p.online);
         assert_eq!(p.password, "db-secret-example");

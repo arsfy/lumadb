@@ -11,6 +11,7 @@ tempfile = "3"
 libc = "0.2"
 csv = "1.4"
 regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls"] }
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher", "column_decltype", "hooks", "limits"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

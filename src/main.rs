@@ -1,3 +1,4 @@
+mod ai;
 mod assist;
 mod db;
 mod driver;
@@ -127,6 +128,8 @@ impl Profile {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    #[serde(skip)]
+    ai: ai::Config,
     profiles: Vec<Profile>,
     groups: Vec<String>,
     table_groups: HashMap<String, std::collections::BTreeMap<String, Vec<String>>>,
@@ -154,6 +157,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            ai: Default::default(),
             profiles: vec![],
             groups: vec![],
             table_groups: Default::default(),
@@ -447,6 +451,7 @@ use crate::Action::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuKind {
     Plain,
+    Models,
     Sort,
     Columns,
 }
@@ -484,7 +489,7 @@ enum Form {
     Providers,
     Profile(Option<usize>, String),
     Database(usize),
-    Prefs,
+    Prefs(ai::Models),
     Save,
     Confirm(usize, String),
     Remove(Removal),
