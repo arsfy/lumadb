@@ -4686,3 +4686,37 @@ fn restored_offline_tab_retries_without_replaying_editor(root: &mut TestAppConte
     cx.run_until_parked();
     cx.update(|_, cx| assert!(view.read(cx).session().is_none()));
 }
+
+#[gpui::test]
+fn parallel_tabs_never_fork_an_in_memory_sqlite_database(root: &mut TestAppContext) {
+    let (view, cx) = root.add_window_view(|w, cx| {
+        let mut p = crate::Profile::new(2, "scratch", &["main"]);
+        p.options.insert("Database file".into(), ":memory:".into());
+        let settings = crate::Settings {
+            profiles: vec![p],
+            ..Default::default()
+        };
+        Workspace::from_store((Default::default(), settings), w, cx)
+    });
+    perform(&view, cx, Connect(0));
+    cx.update(|w, cx| {
+        view.update(cx, |s, cx| {
+            s.action(
+                Open(
+                    "create".into(),
+                    "CREATE TABLE notes AS SELECT 42 AS value".into(),
+                ),
+                w,
+                cx,
+            );
+            s.action(Run, w, cx);
+            s.action(Open("read".into(), "SELECT value FROM notes".into()), w, cx);
+            s.action(Run, w, cx);
+            assert_eq!(s.queries.len(), 1);
+            assert!(s.notice.contains("in-memory"));
+        })
+    });
+    cx.run_until_parked();
+    perform(&view, cx, Run);
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "42"));
+}

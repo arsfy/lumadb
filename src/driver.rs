@@ -296,6 +296,15 @@ impl Workspace {
                 || self.sessions.get(&target).is_some_and(|s| {
                     s.transaction && s.transaction_owner.is_some() && s.transaction_owner != query
                 }));
+        // A second :memory: connection would silently address a different database.
+        let settings = &self.settings.profiles[target.profile];
+        if private && settings.kind == "SQLite" && settings.opt("Database file", "") == ":memory:" {
+            self.toast(
+                "Finish the current query or transaction on this in-memory database first",
+                cx,
+            );
+            return;
+        }
         let db = if private {
             self.tab_mut().private_db.take()
         } else {
