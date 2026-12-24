@@ -53,6 +53,14 @@ use ui::{Theme, btn, col, dot, field_box, gap, hit, icon, primary, row, vline};
 type Cx<'a> = Context<'a, Workspace>;
 type Input = Entity<Field>;
 
+static IO: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+});
+
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
 struct Target {
     profile: usize,
@@ -190,6 +198,7 @@ struct Tab {
     saved_name: Option<String>,
     table: Option<String>,
     editor: Input,
+    assistant: Option<ai::query::Assistant>,
     history: bool,
     history_status: Option<bool>,
     history_selection: Option<usize>,
@@ -240,6 +249,7 @@ impl Tab {
             saved_name: None,
             table,
             editor,
+            assistant: None,
             history: false,
             history_status: None,
             history_selection: None,
@@ -335,6 +345,7 @@ enum Drag {
 }
 #[derive(Clone)]
 enum Action {
+    AskAi(ai::query::Cmd),
     SchemaEdit(design::Cmd),
     Panel(dialogs::Cmd),
     TargetQuery(Target, String, String),

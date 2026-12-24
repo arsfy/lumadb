@@ -52,9 +52,9 @@ impl Server {
         let mut s = Schema::default();
         // Collect completion metadata as part of the catalog request, never per keypress.
         let aggregate = if self.dialect == Postgres {
-            "json_agg(column_name ORDER BY ordinal_position)"
+            "json_agg(json_build_array(column_name,data_type) ORDER BY ordinal_position)"
         } else {
-            "JSON_ARRAYAGG(column_name)"
+            "JSON_ARRAYAGG(JSON_ARRAY(column_name,data_type))"
         };
         let visible = if self.dialect == Postgres {
             "AND schema_name NOT LIKE 'pg_toast%' AND schema_name NOT LIKE 'pg_temp_%' AND has_schema_privilege(schema_name,'USAGE')"
@@ -82,8 +82,10 @@ impl Server {
                 );
                 continue;
             }
-            if let Ok(names) = serde_json::from_str(field(&r, 2)) {
+            if let Ok(fields) = serde_json::from_str::<Vec<(String, String)>>(field(&r, 2)) {
+                let (names, types) = fields.into_iter().unzip();
                 s.columns.insert(name.clone(), names);
+                s.column_types.insert(name.clone(), types);
             }
             if field(&r, 1) == "VIEW" {
                 s.views.push(name)

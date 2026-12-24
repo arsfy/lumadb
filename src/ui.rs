@@ -594,7 +594,7 @@ impl Workspace {
         let run_radius = px(5.);
         let profile = self.profile();
         let t = &self.tab().target;
-        let compact = width < 870. || profile.kind == "PostgreSQL" && width < 985.;
+        let compact = width < 920. || profile.kind == "PostgreSQL" && width < 1040.;
         let label = |s: &'static str| if compact { "" } else { s };
         let pick = |id: &'static str, glyph: AnyElement, title: &str, value: &str, a| {
             hit(
@@ -693,6 +693,17 @@ impl Workspace {
             .child(btn(p, "save", label("Save"), Save, cx))
             .child(btn(p, "text-align-start", label("Format"), Format, cx))
             .child(btn(p, "workflow", label("Explain"), Explain, cx))
+            .child(
+                toggle_btn(
+                    p,
+                    "zap",
+                    "AI",
+                    AskAi(ai::query::Cmd::Toggle),
+                    self.tab().assistant.is_some(),
+                    cx,
+                )
+                .debug_selector(|| "query-ai".into()),
+            )
             .child(vline(p))
             .child(self.transaction(compact, cx))
             .child(gap())
@@ -1281,6 +1292,7 @@ impl Render for Workspace {
             .text_size(px(FONT_SIZE))
             .line_height(px(16.))
             .whitespace_nowrap()
+            .capture_key_down(cx.listener(Self::assistant_key))
             .capture_key_down(cx.listener(Self::completion_key))
             .when_else(
                 self.menu.is_some(),
@@ -1378,6 +1390,12 @@ impl Render for Workspace {
                         }),
                     ),
             );
+        }
+        if sql
+            && !tab.expanded
+            && let Some(panel) = &tab.assistant
+        {
+            view = view.child(self.assistant_panel(panel, side, editor_top, avail, height, cx));
         }
         if self.editor_focused(w, cx)
             && let Some(panel) = self.completion_view(width, height, cx)

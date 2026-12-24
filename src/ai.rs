@@ -3,6 +3,9 @@ use anyhow::{Context as _, Result, bail, ensure};
 use reqwest::{StatusCode, Url, blocking::Client, redirect::Policy};
 use std::{io::Read, time::Duration};
 
+mod agent;
+pub(super) mod query;
+
 pub(super) const PAGE: usize = 4;
 pub(super) const ENDPOINT: usize = 0;
 pub(super) const KEY: usize = 1;
@@ -35,6 +38,10 @@ impl Models {
 }
 
 fn models_url(endpoint: &str, key: &str) -> Result<Url> {
+    api_url(endpoint, key, "models")
+}
+
+fn api_url(endpoint: &str, key: &str, resource: &str) -> Result<Url> {
     let mut url = Url::parse(endpoint).context("Enter a valid API endpoint.")?;
     ensure!(
         matches!(url.scheme(), "https" | "http") && url.has_host(),
@@ -52,14 +59,11 @@ fn models_url(endpoint: &str, key: &str) -> Result<Url> {
         "Enter a valid API key."
     );
     let path = url.path().trim_end_matches('/');
-    let models = if path.is_empty() {
-        "/v1/models".into()
-    } else if path.ends_with("/models") {
-        path.to_owned()
-    } else {
-        format!("{path}/models")
-    };
-    url.set_path(&models);
+    let base = path
+        .strip_suffix("/models")
+        .or_else(|| path.strip_suffix("/chat/completions"))
+        .unwrap_or(if path.is_empty() { "/v1" } else { path });
+    url.set_path(&format!("{base}/{resource}"));
     Ok(url)
 }
 
@@ -156,6 +160,9 @@ impl Workspace {
         if let Err(e) = self.store.save(&self.settings) {
             self.settings.ai = old;
             return Err(e);
+        }
+        for tab in &mut self.tabs {
+            tab.assistant = None;
         }
         Ok(())
     }

@@ -4140,3 +4140,246 @@ fn structure_inline_postgres_index_method(cx: &mut TestAppContext) {
     click_control(cx, "design-0-Method");
     cx.update(|_, cx| assert!(view.read(cx).menu.is_none()));
 }
+
+#[cfg(debug_assertions)]
+fn check_assistant_input(cx: &mut VisualTestContext, action: &'static str) {
+    let panel = bounds(cx, "assistant-panel");
+    let prompt = bounds(cx, "assistant-prompt");
+    let input = bounds(cx, "assistant-input");
+    let button = bounds(cx, action);
+    assert!(bounds(cx, "assistant-close").top() - panel.top() <= px(8.));
+    assert!((px(8.)..=px(12.)).contains(&(panel.bottom() - prompt.bottom())));
+    assert!(input.size.height >= px(86.) && input.right() < button.left());
+    assert!((px(6.)..=px(9.)).contains(&(prompt.bottom() - button.bottom())));
+    assert!((px(6.)..=px(9.)).contains(&(prompt.right() - button.right())));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn query_assistant_setup_and_focus(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(gpui::size(px(800.), px(510.)));
+    cx.run_until_parked();
+    click_control(cx, "query-ai");
+    let panel = bounds(cx, "assistant-panel");
+    assert!(panel.top() > bounds(cx, "query-ai").bottom() && panel.right() <= px(800.));
+    click_control(cx, "assistant-setup");
+    bounds(cx, "ai-enabled");
+    click_control(cx, "prefs-close");
+    click_control(cx, "assistant-close");
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.settings.ai.enabled = true;
+            cx.notify();
+        })
+    });
+    click_control(cx, "query-ai");
+    check_assistant_input(cx, "assistant-send");
+    cx.simulate_input("第一行");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("第二行");
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("assistant-panel").is_none());
+    cx.update(|w, cx| {
+        let f = view.read(cx).tab().editor.read(cx);
+        assert!(f.focus.is_focused(w));
+        assert_eq!(f.value, crate::fixtures::RECENT.trim());
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn query_assistant_uses_read_only_tools_and_previews_before_applying(cx: &mut TestAppContext) {
+    // The real HTTP transport wakes the test dispatcher from a Tokio worker.
+    cx.executor().allow_parking();
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        time::{Duration, Instant},
+    };
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let call = |id: &str, name: &str, args: Value| json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
+        let mut history = Vec::new();
+        for message in [
+            json!({"role":"assistant","content":null,"tool_calls":[call("a","get_query",json!({})),call("b","list_tables",json!({"search":"orders"}))]}),
+            json!({"role":"assistant","content":null,"tool_calls":[call("c","describe_table",json!({"name":"orders"})),call("d","execute_sql",json!({"sql":"DELETE FROM orders"}))]}),
+            json!({"role":"assistant","content":"Corrected column.\n```sql\nSELECT total_amount FROM orders\n```"}),
+            json!({"role":"assistant","content":"只返回前五笔订单的金额。\n```sql\nSELECT total_amount FROM orders LIMIT 5;\n```"}),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut input = BufReader::new(&socket);
+            let headers = input
+                .by_ref()
+                .lines()
+                .map(|l| l.unwrap())
+                .take_while(|l| !l.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(headers[0], "POST /v1/chat/completions HTTP/1.1");
+            assert!(
+                headers
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("authorization: Bearer mock-key"))
+            );
+            let len = headers
+                .iter()
+                .find_map(|h| {
+                    h.to_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap();
+            let mut bytes = vec![0; len];
+            input.read_exact(&mut bytes).unwrap();
+            history.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+            let body = json!({"choices":[{"message":message}]}).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        }
+        history
+    });
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(800.), px(510.)));
+    cx.run_until_parked();
+    let original = "SELECT oops FROM orders;\nSELECT 'other-private-statement';";
+    let (editor, count) = cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.settings.ai = crate::ai::Config {
+                enabled: true,
+                endpoint,
+                key: "mock-key".into(),
+                model: "demo".into(),
+            };
+            let t = s.tab_mut();
+            t.editor.update(cx, |f, cx| f.set(original.into(), cx));
+            t.error = "no such column: oops".into();
+            t.error_sql = "SELECT oops FROM orders;".into();
+            (t.editor.clone(), s.session().unwrap().history.len())
+        })
+    });
+    let wait_for_reply = |cx: &mut VisualTestContext| {
+        let start = Instant::now();
+        while cx.debug_bounds("assistant-stop").is_some() {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+        bounds(cx, "assistant-preview");
+    };
+    click_control(cx, "query-ai");
+    cx.simulate_input("Fix the error");
+    cx.simulate_keystrokes("enter");
+    wait_for_reply(cx);
+    assert!(bounds(cx, "assistant-panel").bottom() <= px(510.));
+    check_assistant_input(cx, "assistant-send");
+    cx.update(|_, cx| {
+        assert_eq!(editor.read(cx).value, original);
+        assert_eq!(view.read(cx).session().unwrap().history.len(), count);
+    });
+    cx.simulate_input("只取五条");
+    click_control(cx, "assistant-send");
+    wait_for_reply(cx);
+    let history = server.join().unwrap();
+    for request in &history {
+        let system = &request["messages"][0];
+        assert_eq!(system["role"], "system");
+        let instructions = system["content"].as_str().unwrap();
+        assert!(instructions.is_ascii());
+        assert!(instructions.contains("exactly one concise sentence"));
+        assert!(instructions.contains("language of the user's latest question"));
+    }
+    assert_eq!(history[3]["messages"][3]["content"], "只取五条");
+    assert_eq!(history[0]["model"], "demo");
+    assert_eq!(history[0]["tools"].as_array().unwrap().len(), 3);
+    let transcript = history[2]["messages"].to_string();
+    for wanted in [
+        "SELECT oops FROM orders",
+        "no such column: oops",
+        "total_amount",
+        "DECIMAL(10,2)",
+        "Unknown tool",
+    ] {
+        assert!(transcript.contains(wanted), "{wanted}");
+    }
+    for private in [
+        "mock-key",
+        "other-private-statement",
+        "@example.com",
+        "@comment:",
+        "CREATE TABLE orders",
+    ] {
+        assert!(!transcript.contains(private), "{private}");
+    }
+    assert!(
+        history[3]["messages"]
+            .to_string()
+            .contains("Corrected column")
+    );
+    cx.update(|_, cx| editor.update(cx, |f, cx| f.set("SELECT 42".into(), cx)));
+    cx.run_until_parked();
+    click_control(cx, "assistant-apply");
+    bounds(cx, "assistant-error");
+    cx.update(|_, cx| {
+        assert_eq!(editor.read(cx).value, "SELECT 42");
+        editor.update(cx, |f, cx| f.set(original.into(), cx));
+    });
+    cx.run_until_parked();
+    click_control(cx, "assistant-apply");
+    cx.update(|_, cx| {
+        assert_eq!(
+            editor.read(cx).value,
+            "SELECT total_amount FROM orders LIMIT 5;\nSELECT 'other-private-statement';"
+        );
+        assert_eq!(view.read(cx).session().unwrap().history.len(), count);
+    });
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| assert_eq!(editor.read(cx).value, original));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn query_assistant_stop_is_local_to_the_request(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    // Hold the HTTP request open without responding.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let count = cx.update(|_, cx| {
+        view.update(cx, |s, _| {
+            s.settings.ai = crate::ai::Config {
+                enabled: true,
+                endpoint: format!("http://{}", listener.local_addr().unwrap()),
+                key: "test".into(),
+                model: "test".into(),
+            };
+            s.session().unwrap().history.len()
+        })
+    });
+    click_control(cx, "query-ai");
+    cx.simulate_input("Write a query");
+    cx.simulate_keystrokes("cmd-enter");
+    check_assistant_input(cx, "assistant-stop");
+    perform(&view, cx, NewQuery);
+    assert!(cx.debug_bounds("assistant-panel").is_none());
+    perform(&view, cx, Switch(0));
+    click_control(cx, "assistant-stop");
+    bounds(cx, "assistant-send");
+    drop(listener);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("assistant-error").is_none());
+    assert!(cx.debug_bounds("assistant-preview").is_none());
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.busy.is_none());
+        assert_eq!(s.session().unwrap().history.len(), count);
+        assert_eq!(
+            s.tab().editor.read(cx).value,
+            crate::fixtures::RECENT.trim()
+        );
+    });
+}

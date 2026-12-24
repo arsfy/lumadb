@@ -601,6 +601,7 @@ impl Workspace {
         }
         let mut page = out.page.clone();
         match action {
+            AskAi(cmd) => self.assistant_action(cmd, w, cx),
             Inline(r, c) => self.begin_edit(Some(r), c, w, cx),
             Edit(r, c) => self.begin_edit(r, c, w, cx),
             CellChoices => self.cell_choices(),
@@ -796,6 +797,7 @@ impl Workspace {
                     let tab = self.tab_mut();
                     if tab.target != t {
                         tab.saved_name = None;
+                        tab.assistant = None;
                     }
                     tab.target = t;
                     tab.log = false;

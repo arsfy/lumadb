@@ -23,14 +23,6 @@ mod rows;
 pub(crate) use rows::GridMetadata;
 pub use rows::delete_sql;
 
-static IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-});
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dialect {
     MySql,

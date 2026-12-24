@@ -187,6 +187,9 @@ pub fn statements(sql: &str, d: Dialect) -> Vec<Range<usize>> {
 }
 
 pub fn current(sql: &str, cursor: usize, d: Dialect) -> Option<&str> {
+    Some(&sql[current_range(sql, cursor, d)?])
+}
+pub fn current_range(sql: &str, cursor: usize, d: Dialect) -> Option<Range<usize>> {
     let ranges = statements(sql, d);
     let cursor = sql.floor_char_boundary(cursor);
     let range = ranges
@@ -200,7 +203,9 @@ pub fn current(sql: &str, cursor: usize, d: Dialect) -> Option<&str> {
                     && sql[cursor..].starts_with(char::is_whitespace))
         })
         .or_else(|| ranges.last().filter(|r| sql[r.end..].trim().is_empty()))?;
-    Some(sql[range.clone()].trim())
+    let text = &sql[range.clone()];
+    let start = range.end - text.trim_start().len();
+    Some(start..start + text.trim().len())
 }
 
 pub struct Suggestion {

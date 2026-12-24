@@ -134,7 +134,7 @@ impl Field {
         self.focus.focus(w, cx);
         w.notify_text_selection_changed(&self.focus);
     }
-    fn range(&self) -> Range<usize> {
+    pub(super) fn range(&self) -> Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
     }
     pub fn select_all(&mut self) {
@@ -143,6 +143,20 @@ impl Field {
     }
     pub fn selection(&self) -> &str {
         &self.value[self.range()]
+    }
+    pub(super) fn composing(&self) -> bool {
+        self.marked.is_some()
+    }
+    pub(super) fn replace_sql(
+        &mut self,
+        range: Range<usize>,
+        sql: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit(Some(self.utf16(range)), sql, w, cx);
+        self.suggest = false;
+        self.focus.focus(w, cx);
     }
     pub fn replace_all(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
         if self.value != text {

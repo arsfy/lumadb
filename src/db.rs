@@ -78,6 +78,7 @@ impl Reference {
 pub struct Schema {
     pub namespaces: std::collections::BTreeMap<String, Arc<crate::server::Namespace>>,
     pub columns: std::collections::HashMap<String, Vec<String>>,
+    pub column_types: std::collections::HashMap<String, Vec<String>>,
     pub primary_keys: std::collections::HashMap<String, Vec<String>>,
     pub references: std::collections::HashMap<String, Vec<Reference>>,
     pub tables: Vec<String>,
@@ -626,28 +627,34 @@ pub fn catalog(db: &Connection) -> Result<Schema> {
         out.ddl.insert(name, r.get(2)?);
     }
     // Broken views must not prevent the rest of the database from opening.
-    let mut columns =
-        db.prepare("SELECT name,pk FROM pragma_table_xinfo(?1,?2) WHERE hidden<>1 ORDER BY cid")?;
+    let mut columns = db.prepare(
+        "SELECT name,pk,type FROM pragma_table_xinfo(?1,?2) WHERE hidden<>1 ORDER BY cid",
+    )?;
     for name in out.tables.iter().chain(&out.views) {
         if let Ok(rows) = columns.query_map([name.as_str(), "main"], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, usize>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         }) {
             let mut keys = Vec::new();
-            let fields = rows
+            let (fields, types) = rows
                 .flatten()
-                .map(|(field, pos)| {
+                .map(|(field, pos, ty)| {
                     if pos > 0 {
                         keys.push((pos, field.clone()));
                     }
-                    field
+                    (field, ty)
                 })
-                .collect();
+                .unzip();
             if !keys.is_empty() {
                 keys.sort_by_key(|(pos, _)| *pos);
                 out.primary_keys
                     .insert(name.clone(), keys.into_iter().map(|(_, n)| n).collect());
             }
             out.columns.insert(name.clone(), fields);
+            out.column_types.insert(name.clone(), types);
         }
     }
     // Attached databases share the connection. Read their metadata as part
