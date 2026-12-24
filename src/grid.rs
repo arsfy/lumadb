@@ -269,15 +269,19 @@ impl Workspace {
             hit(
                 row()
                     .id(name)
-                    .hover(|s| if selected { s } else { s.bg(p.hover) })
+                    .debug_selector(|| format!("query-tab-{name}"))
+                    .hover(|s| s.bg(p.hover))
                     .h_full()
-                    .px(px(4.))
-                    .mx(px(5.))
+                    .flex_none()
+                    .px(px(9.))
                     .gap(px(6.))
                     .text_color(c)
-                    .when(selected, |d| d.border_b_2().border_color(c))
-                    .child(icon(icon_name, 15., c))
-                    .child(name.to_string()),
+                    .border_b_2()
+                    .border_color(if selected { c } else { rgba(0) })
+                    .child(
+                        icon(icon_name, 15., c).debug_selector(|| format!("query-tab-icon-{name}")),
+                    )
+                    .child(name),
                 a,
                 cx,
             )

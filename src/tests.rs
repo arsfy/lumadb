@@ -496,6 +496,38 @@ fn painted_at(
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn query_tabs_share_hover_boundary_and_stay_aligned(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let theme = cx.update(|_, cx| view.read(cx).theme);
+    let results = bounds(cx, "query-tab-Results");
+    let messages = bounds(cx, "query-tab-Messages");
+    assert_eq!(results.right(), messages.left());
+    let icons = |cx: &mut VisualTestContext| {
+        [
+            bounds(cx, "query-tab-icon-Results"),
+            bounds(cx, "query-tab-icon-Messages"),
+        ]
+    };
+    let initial = icons(cx);
+    assert_eq!(initial[0].top(), initial[1].top());
+    for (tab, other, show_messages) in [(messages, results, true), (results, messages, false)] {
+        let dx = if show_messages { 1. } else { -1. };
+        let pos = point(results.right() + px(dx), tab.center().y);
+        cx.simulate_mouse_move(pos, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(painted_at(cx, pos, theme.hover));
+        assert!(!painted_at(cx, other.center(), theme.hover));
+        cx.simulate_click(pos, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).tab().messages, show_messages));
+        assert_eq!(icons(cx), initial);
+        assert!(painted_at(cx, pos, theme.hover));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn hover_repaints_between_controls_and_stops_inside_them(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
