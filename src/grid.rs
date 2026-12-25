@@ -3,6 +3,7 @@ use super::*;
 const GUTTER: f32 = 46.;
 const PADDING: f32 = 12.;
 const HEADER_HEIGHT: f32 = 38.;
+const HORIZONTAL_RAIL: f32 = 10.;
 
 fn refresh_track(p: Theme, width: f32, reduced_motion: bool) -> Div {
     let track = row()
@@ -42,8 +43,8 @@ fn scroll_thumb(origin: Point<Pixels>, size: Size<Pixels>) -> PaintQuad {
     fill(Bounds::new(origin, size), rgba(0x8891a576)).corner_radii(px(3.))
 }
 
-fn thumb_size(track: f32, content: f32) -> Option<f32> {
-    (content > track && track > 16.).then(|| (track * track / content).max(16.))
+fn thumb_size(track: f32, viewport: f32, content: f32) -> Option<f32> {
+    (content > viewport && track > 16.).then(|| (track * viewport / content).max(16.))
 }
 
 // Read GPUI's actual range after layout so wheel, keyboard and pointer scrolling
@@ -51,7 +52,11 @@ fn thumb_size(track: f32, content: f32) -> Option<f32> {
 fn horizontal_thumb(scroll: &ScrollHandle) -> Option<(Pixels, Pixels)> {
     let track = scroll.bounds().size.width;
     let max = scroll.max_offset().x;
-    let width = px(thumb_size(track.into(), (track + max).into())?);
+    let width = px(thumb_size(
+        track.into(),
+        track.into(),
+        (track + max).into(),
+    )?);
     let left = (track - width) * (-scroll.offset().x / max).clamp(0., 1.);
     Some((left, width))
 }
@@ -678,9 +683,11 @@ impl Workspace {
             div()
                 .id("horizontal-scrollbar")
                 .debug_selector(|| "horizontal-scrollbar".into())
+                .absolute()
+                .bottom_0()
+                .left_0()
                 .w_full()
-                .h(px(10.))
-                .flex_none()
+                .h(px(HORIZONTAL_RAIL))
                 .on_scroll(cx.listener(move |_, e: &ScrollEvent, w, cx| {
                     let delta = e.delta.pixel_delta(w.line_height());
                     let dx = if delta.x == px(0.) { delta.y } else { delta.x };
@@ -692,26 +699,27 @@ impl Workspace {
                     }
                     cx.stop_propagation();
                 }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        let Some((left, width)) = horizontal_thumb(&handle) else {
-                            return;
-                        };
-                        let x = e.position.x - handle.bounds().left() - left;
-                        // Preserve the grip point on the thumb. Track clicks center it.
-                        let grip = if x >= px(0.) && x <= width {
-                            x
-                        } else {
-                            let center = width / 2.;
-                            drag_horizontal(&handle, e.position.x, center);
-                            center
-                        };
-                        s.drag = Some(Drag::Horizontal(handle.clone(), grip));
-                        cx.notify();
-                    }),
-                )
+                // Keep the workspace's drag and release listeners reachable over the rail.
+                .on_any_mouse_down(cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if e.button != MouseButton::Left {
+                        return;
+                    }
+                    let Some((left, width)) = horizontal_thumb(&handle) else {
+                        return;
+                    };
+                    let x = e.position.x - handle.bounds().left() - left;
+                    // Preserve the grip point on the thumb. Track clicks center it.
+                    let grip = if x >= px(0.) && x <= width {
+                        x
+                    } else {
+                        let center = width / 2.;
+                        drag_horizontal(&handle, e.position.x, center);
+                        center
+                    };
+                    s.drag = Some(Drag::Horizontal(handle.clone(), grip));
+                    cx.notify();
+                }))
                 .child(
                     canvas(
                         |_, _, _| (),
@@ -730,18 +738,22 @@ impl Workspace {
         )
     }
 
-    pub(super) fn scroll_rows(&self, y: Pixels) {
+    pub(super) fn scroll_rows(&self, y: Pixels, inset: f32) {
         let tab = self.tab();
         let scroll = &tab.scroll.0.borrow().base_handle;
         let bounds = scroll.bounds();
-        let track = f32::from(bounds.size.height);
+        let viewport = f32::from(bounds.size.height);
+        let track = viewport - inset;
         let content = self.grid_row_count() as f32 * self.settings.row_height();
-        let Some(thumb) = thumb_size(track, content) else {
+        let Some(thumb) = thumb_size(track, viewport, content) else {
             return;
         };
         // A viewport can end partway through a row. Keep the offset in pixels.
         let fraction = ((f32::from(y - bounds.top()) - thumb / 2.) / (track - thumb)).clamp(0., 1.);
-        scroll.set_offset(point(scroll.offset().x, px(-fraction * (content - track))));
+        scroll.set_offset(point(
+            scroll.offset().x,
+            px(-fraction * (content - viewport)),
+        ));
     }
     fn grid_row_count(&self) -> usize {
         self.tab().data.rows.len()
@@ -1053,18 +1065,25 @@ impl Workspace {
         let scroll = tab.scroll.clone();
         let count = row_count as f32;
         let rh = self.settings.row_height();
+        let horizontal = self.horizontal_scrollbar(&tab.horizontal, total, width, cx);
+        // Only shorten the vertical track. The rows extend behind both scrollbars.
+        let inset = if horizontal.is_some() {
+            HORIZONTAL_RAIL
+        } else {
+            0.
+        };
         let rail = div()
             .debug_selector(|| "grid-scrollbar".into())
             .absolute()
             .top(px(HEADER_HEIGHT))
-            .bottom_0()
+            .bottom(px(inset))
             .right_0()
             .w(px(11.))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                    s.drag = Some(Drag::Rows);
-                    s.scroll_rows(e.position.y);
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    s.drag = Some(Drag::Rows(inset));
+                    s.scroll_rows(e.position.y, inset);
                     cx.notify()
                 }),
             )
@@ -1073,12 +1092,13 @@ impl Workspace {
                     |_, _, _| (),
                     move |b, _, w, _| {
                         let h = f32::from(b.size.height);
+                        let viewport = h + inset;
                         let full = rh * count;
-                        let Some(thumb) = thumb_size(h, full) else {
+                        let Some(thumb) = thumb_size(h, viewport, full) else {
                             return;
                         };
                         let offset = -f32::from(scroll.0.borrow().base_handle.offset().y);
-                        let y = (offset / (full - h)).clamp(0., 1.) * (h - thumb);
+                        let y = (offset / (full - viewport)).clamp(0., 1.) * (h - thumb);
                         w.paint_quad(scroll_thumb(
                             point(b.left() + px(3.), b.top() + px(y)),
                             size(px(6.), px(thumb)),
@@ -1088,10 +1108,8 @@ impl Workspace {
                 .size_full(),
             );
         let refresh = self.refresh_indicator(HEADER_HEIGHT, width, cx);
-        let viewport = div()
+        col()
             .flex_1()
-            .min_h_0()
-            .w_full()
             .relative()
             .child(
                 div()
@@ -1125,11 +1143,8 @@ impl Workspace {
                     ),
             )
             .child(rail)
-            .children(refresh);
-        col()
-            .flex_1()
-            .child(viewport)
-            .children(self.horizontal_scrollbar(&tab.horizontal, total, width, cx))
+            .children(horizontal)
+            .children(refresh)
     }
 
     fn record(

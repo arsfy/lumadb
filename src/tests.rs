@@ -3785,6 +3785,7 @@ fn horizontal_scrollbar_tracks_wheel_drag_and_resize(cx: &mut TestAppContext) {
         assert_eq!(bounds(cx, "grid-scrollbar").bottom(), rail.top());
         let handle = cx.update(|_, cx| view.read(cx).tab().horizontal.clone());
         assert_eq!(handle.bounds().size.width, rail.size.width);
+        assert_eq!(handle.bounds().bottom(), rail.bottom());
         let left = point(rail.left() + px(4.), rail.center().y);
         let right = point(rail.right() - px(4.), rail.center().y);
         let theme = cx.update(|_, cx| view.read(cx).theme);
@@ -3866,15 +3867,54 @@ fn horizontal_scrollbar_tracks_wheel_drag_and_resize(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn horizontal_scrollbar_overlays_the_last_row_without_selecting_it(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(800.), px(780.)));
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, Limit(100));
+    for _ in 0..2 {
+        let vertical = bounds(cx, "grid-scrollbar");
+        let horizontal = bounds(cx, "horizontal-scrollbar");
+        cx.simulate_click(
+            point(vertical.center().x, vertical.bottom() - px(1.)),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        let last = bounds(cx, "row-99");
+        assert_eq!(last.bottom(), horizontal.bottom());
+        assert!(last.contains(&horizontal.center()));
+        let selected = cx.update(|_, cx| view.read(cx).tab().selected);
+        cx.simulate_click(
+            point(horizontal.right() - px(2.), horizontal.center().y),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let t = view.read(cx).tab();
+            assert_eq!(t.selected, selected);
+            assert_eq!(t.horizontal.offset().x, -t.horizontal.max_offset().x);
+        });
+        assert_eq!(bounds(cx, "row-99").bottom(), last.bottom());
+        perform(&view, cx, Dense);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn horizontal_scrollbar_in_structure_and_history(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
     cx.simulate_resize(gpui::size(px(780.), px(720.)));
     perform(&view, cx, Switch(1));
-    for (action, row) in [(Design(true), "design-row-0"), (History, "history-row-0")] {
+    for (action, row, table) in [
+        (Design(true), "design-row-0", "design-grid"),
+        (History, "history-row-0", "history-table"),
+    ] {
         perform(&view, cx, action);
         let rail = bounds(cx, "horizontal-scrollbar");
         let before = bounds(cx, row);
+        assert_eq!(bounds(cx, table).bottom(), rail.bottom());
         assert!(before.right() > rail.right());
         cx.simulate_click(
             point(rail.right() - px(1.), rail.center().y),

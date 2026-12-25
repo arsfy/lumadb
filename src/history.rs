@@ -360,21 +360,22 @@ impl Workspace {
                     }),
             );
         }
-        let mut root = col()
+        let table = div()
             .flex_1()
-            .text_size(px(12.))
-            .child(tools)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .id(("history-table", tab.id))
-                    .track_scroll(&tab.horizontal)
-                    .restrict_scroll_to_axis()
-                    .overflow_x_scroll()
-                    .child(col().w(px(total)).h_full().child(header).child(rows)),
-            )
-            .children(self.horizontal_scrollbar(&tab.horizontal, total, width, cx));
+            .min_h_0()
+            .id(("history-table", tab.id))
+            .debug_selector(|| "history-table".into())
+            .track_scroll(&tab.horizontal)
+            .restrict_scroll_to_axis()
+            .overflow_x_scroll()
+            .child(col().w(px(total)).h_full().child(header).child(rows));
+        let mut root = col().flex_1().text_size(px(12.)).child(tools).child(
+            col()
+                .flex_1()
+                .relative()
+                .child(table)
+                .children(self.horizontal_scrollbar(&tab.horizontal, total, width, cx)),
+        );
         if let Some(entry) = current {
             let preview = if tab.preview_executed {
                 entry.statement()

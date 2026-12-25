@@ -1404,7 +1404,7 @@ impl Render for Workspace {
                         Drag::DesignerWidth(..) | Drag::DesignerRow(..) => {
                             s.drag_design(e.position)
                         }
-                        Drag::Rows => s.scroll_rows(e.position.y),
+                        Drag::Rows(inset) => s.scroll_rows(e.position.y, *inset),
                         Drag::Horizontal(scroll, grip) => {
                             if !grid::drag_horizontal(scroll, e.position.x, *grip) {
                                 return;

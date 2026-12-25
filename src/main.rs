@@ -356,7 +356,7 @@ struct Workspace {
 enum Drag {
     Sidebar,
     Split,
-    Rows,
+    Rows(f32),
     Horizontal(ScrollHandle, Pixels),
     DesignerWidth(usize, f32, f32),
     DesignerRow(usize, f32),

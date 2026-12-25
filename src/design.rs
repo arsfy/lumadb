@@ -1107,6 +1107,7 @@ impl Workspace {
             let mut grid = col()
                 .flex_1()
                 .id(("design-grid", section))
+                .debug_selector(|| "design-grid".into())
                 .overflow_y_scroll()
                 .overflow_x_scroll()
                 .track_scroll(&d.scroll);
@@ -1421,9 +1422,13 @@ impl Workspace {
                     hit(div().flex_1().w_full(), SchemaEdit(Select(None)), cx).cursor_default(),
                 );
             }
-            root = root
-                .child(grid)
-                .children(self.horizontal_scrollbar(&d.scroll, total, width, cx));
+            root = root.child(
+                col()
+                    .flex_1()
+                    .relative()
+                    .child(grid)
+                    .children(self.horizontal_scrollbar(&d.scroll, total, width, cx)),
+            );
             if let Some(i) = d.selected
                 && editable
                 && section == COL
