@@ -4489,6 +4489,110 @@ fn workspace_restores_drafts_and_table_filters_without_running_sql(root: &mut Te
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn interrupted_workspace_waits_for_consent_before_reconnecting(root: &mut TestAppContext) {
+    use crate::{Form, storage::Store};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = root.executor();
+    let mut store = Store::isolated(&dir.path().join("live.sqlite")).unwrap().0;
+    let settings = crate::fixtures::settings();
+    store.save(&settings).unwrap();
+    let (view, cx) =
+        root.add_window_view(move |w, cx| Workspace::from_store((store, settings), w, cx));
+    let shop = Target::new(0, "shop_db");
+    let staging = Target::new(0, "staging");
+    perform(&view, cx, Table(shop.clone(), "orders".into(), false));
+    perform(&view, cx, Open("Draft".into(), "DELETE FROM orders".into()));
+    perform(&view, cx, Table(staging.clone(), "orders".into(), false));
+    perform(&view, cx, Switch(0));
+    clock.advance_clock(Duration::from_millis(700));
+    cx.run_until_parked();
+    // Capture the last autosave before either clean shutdown hook runs.
+    let payload = cx.update(|_, cx| view.read(cx).store.tabs().unwrap().unwrap().0);
+    cx.update(|w, _| w.remove_window());
+    for decision in ["dialog-cancel", "escape", "dialog-submit"] {
+        let path = dir.path().join(decision);
+        let mut store = Store::isolated(&path).unwrap().0;
+        let mut settings = crate::fixtures::settings();
+        settings.profiles[0].online = false;
+        store.save(&settings).unwrap();
+        let payload = if decision == "escape" {
+            // A pre-upgrade workspace has no shutdown marker.
+            let mut old: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            old.as_object_mut().unwrap().remove("clean_exit");
+            old.to_string()
+        } else {
+            payload.clone()
+        };
+        store.save_tabs(&payload, None).unwrap();
+        let (view, cx) =
+            root.add_window_view(move |w, cx| Workspace::from_store((store, settings), w, cx));
+        cx.run_until_parked();
+        clock.advance_clock(Duration::from_secs(31));
+        cx.run_until_parked();
+        bounds(cx, "reconnect-prompt");
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            let Form::Reconnect(targets) = &s.dialog.as_ref().unwrap().kind else {
+                panic!()
+            };
+            assert_eq!(targets, &[shop.clone(), staging.clone()]);
+            assert!(s.sessions.is_empty() && s.busy.is_none());
+            assert!(s.tabs.iter().all(|t| !t.resume_connection));
+            assert_eq!(s.tabs[1].editor.read(cx).value, "DELETE FROM orders");
+            assert_eq!(s.store.tabs().unwrap().unwrap().0, payload);
+        });
+        if decision == "escape" {
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        } else {
+            click_control(cx, decision);
+        }
+        let approved = decision == "dialog-submit";
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            assert!(s.dialog.is_none());
+            assert_eq!(s.sessions.contains_key(&shop), approved);
+            assert_eq!(s.tab().data.total, if approved { 2256 } else { 0 });
+            assert!(!s.sessions.contains_key(&staging));
+        });
+        perform(&view, cx, Switch(2));
+        perform(&view, cx, Switch(1));
+        clock.advance_clock(Duration::from_secs(31));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let s = view.read(cx);
+            assert_eq!(s.sessions.len(), if approved { 2 } else { 0 });
+            assert_eq!(s.tab().editor.read(cx).value, "DELETE FROM orders");
+            assert!(
+                s.sessions
+                    .values()
+                    .flat_map(|s| &s.history)
+                    .all(|h| !h.sql.contains("DELETE"))
+            );
+            w.remove_window();
+        });
+        let (store, mut settings) = Store::isolated(&path).unwrap();
+        settings.profiles[0].fixture = true;
+        let (view, cx) =
+            root.add_window_view(move |w, cx| Workspace::from_store((store, settings), w, cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let s = view.read(cx);
+            assert!(s.dialog.is_none());
+            assert_eq!(s.session().is_some(), approved);
+            let saved = s.store.tabs().unwrap().unwrap().0;
+            let snapshot: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(snapshot["clean_exit"], false);
+            assert_eq!(s.tab().editor.read(cx).value, "DELETE FROM orders");
+            w.remove_window();
+        });
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn toolbar_utilities_share_spacing_and_quick_open_shows_shortcut(root: &mut TestAppContext) {
     let clock = root.executor();
     let (_view, cx) = root.add_window_view(Workspace::with_fixtures);
