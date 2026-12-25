@@ -78,7 +78,14 @@ impl Workspace {
         app
     }
     fn from_settings(settings: Settings, w: &mut Window, cx: &mut Cx) -> Self {
-        cx.observe_window_bounds(w, |s, _, cx| {
+        // GPUI also reports bounds when a window becomes active, even if it hasn't moved.
+        let mut last_bounds = w.bounds();
+        cx.observe_window_bounds(w, move |s, w, cx| {
+            let bounds = w.bounds();
+            if bounds == last_bounds {
+                return;
+            }
+            last_bounds = bounds;
             if s.menu.take().is_some() {
                 cx.notify();
             }

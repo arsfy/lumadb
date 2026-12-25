@@ -594,10 +594,13 @@ impl Workspace {
                     cx.notify()
                 }),
             )
-            .on_scroll(cx.listener(|s, _, _, cx| {
-                s.menu = None;
+            .on_scroll(cx.listener(|s, e: &ScrollEvent, w, cx| {
                 cx.stop_propagation();
-                cx.notify()
+                // A two-finger click can start or end a scroll gesture without scrolling.
+                if e.delta.pixel_delta(w.line_height()) != Point::default() {
+                    s.menu = None;
+                    cx.notify();
+                }
             }))
             .child(self.menu_panel(menu, None, width, height, cx))
             .when_some(menu.child.as_deref(), |d, m| {
@@ -678,8 +681,9 @@ impl Workspace {
             })
             .occlude()
             .track_scroll(&menu.scroll)
-            .on_scroll(cx.listener(move |s, _, _, cx| {
+            .on_scroll(cx.listener(move |s, e: &ScrollEvent, w, cx| {
                 if !child
+                    && e.delta.pixel_delta(w.line_height()) != Point::default()
                     && let Some(m) = &mut s.menu
                     && m.child.take().is_some()
                 {

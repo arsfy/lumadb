@@ -2137,6 +2137,59 @@ fn click_outside_edit_saves_before_navigation(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn sidebar_menu_survives_stationary_pointer(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, TouchPhase};
+
+    let clock = cx.executor();
+    let (_view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let node = "node-Tables-orders";
+    let position = bounds(cx, node).center();
+    cx.simulate_mouse_move(position, None, Modifiers::default());
+    right_click(cx, node);
+    let panel = bounds(cx, "menu-panel");
+    assert!(!panel.contains(&position));
+    cx.simulate_mouse_move(position, None, Modifiers::default());
+    clock.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(bounds(cx, "menu-panel"), panel);
+
+    for touch_phase in [TouchPhase::Started, TouchPhase::Ended] {
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(0.))),
+            touch_phase,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(bounds(cx, "menu-panel"), panel);
+    }
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., -1.)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("menu-panel").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_menu_only_closes_when_window_bounds_actually_change(cx: &mut TestAppContext) {
+    let (_view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    right_click(cx, "node-Tables-orders");
+    let panel = bounds(cx, "menu-panel");
+    cx.update(|w, cx| w.bounds_changed(cx));
+    cx.run_until_parked();
+    assert_eq!(bounds(cx, "menu-panel"), panel);
+    cx.simulate_resize(gpui::size(px(940.), px(640.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("menu-panel").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn sidebar_context_submenus_and_multiselect(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
@@ -2149,6 +2202,12 @@ fn sidebar_context_submenus_and_multiselect(cx: &mut TestAppContext) {
     right_click(cx, "node-Tables-orders");
     let copy = bounds(cx, "menu-Copy");
     cx.simulate_mouse_move(copy.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: copy.center(),
+        touch_phase: gpui::TouchPhase::Ended,
+        ..Default::default()
+    });
     cx.run_until_parked();
     assert!(bounds(cx, "menu-Copy DDL").left() > copy.center().x);
     bounds(cx, "menu-icon-Copy Name");
