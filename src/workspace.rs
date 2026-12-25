@@ -62,7 +62,7 @@ impl Workspace {
     ) -> Self {
         let mut app = Self::from_settings(settings, w, cx);
         app.store = store;
-        app.restore_workspace(cx);
+        app.restore_workspace(w, cx);
         app.monitor_connections(cx);
         app
     }
@@ -1509,7 +1509,8 @@ impl Workspace {
                     Noop
                 }
                 "escape" => Cancel,
-                "enter" | "s" if k.key == "enter" || cmd => Submit,
+                "enter" => Submit,
+                "s" if cmd && !matches!(dialog.kind, Form::Reconnect(_)) => Submit,
                 "tab" => {
                     let order = dialog.tab_order();
                     let n = order.len();

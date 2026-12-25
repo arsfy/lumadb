@@ -407,6 +407,7 @@ impl Workspace {
             ensure!(!name.is_empty(), "Enter a name")
         }
         match &d.kind {
+            Form::Reconnect(targets) => self.resume_connections(targets, cx),
             Form::BatchValue(_) => self.stage_value(d, cx)?,
             Form::BatchDelete => self.apply_batch(w, cx)?,
             Form::Members(form) => self.save_members(form, name, cx)?,

@@ -516,6 +516,7 @@ struct Dialog {
 }
 #[derive(Clone)]
 enum Form {
+    Reconnect(Vec<Target>),
     BatchValue(Vec<String>),
     BatchDelete,
     Finder(finder::Finder),

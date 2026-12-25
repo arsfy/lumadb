@@ -6,6 +6,8 @@ use anyhow::Result;
 #[derive(Default)]
 pub(super) struct Autosave {
     timer: Option<Task<()>>,
+    _close: Option<Subscription>,
+    closed: bool,
     revision: Option<i64>,
     last: String,
     failed: bool,
@@ -13,6 +15,9 @@ pub(super) struct Autosave {
 
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
+    // Older snapshots cannot prove that the previous session ended normally.
+    #[serde(default)]
+    clean_exit: bool,
     active: usize,
     query_number: usize,
     tabs: Vec<Saved>,
@@ -70,7 +75,7 @@ impl Grid {
 }
 
 impl Workspace {
-    fn snapshot(&self, cx: &App) -> Snapshot {
+    fn snapshot(&self, clean_exit: bool, cx: &App) -> Snapshot {
         let mut active = 0;
         let mut tabs = vec![];
         for (i, t) in self.tabs.iter().enumerate() {
@@ -123,20 +128,23 @@ impl Workspace {
             });
         }
         Snapshot {
+            clean_exit,
             active,
             query_number: self.query_number,
             tabs,
         }
     }
 
-    pub(super) fn save_workspace(&mut self, cx: &App) -> Result<()> {
+    fn save_workspace(&mut self, clean_exit: bool, cx: &App) -> Result<()> {
         if self.recovery.failed
             || self.store.error.is_some()
+            // Keep the interrupted snapshot intact until the user makes a choice.
+            || matches!(self.dialog.as_ref().map(|d| &d.kind), Some(Form::Reconnect(_)))
             || self.tabs.is_empty() && self.recovery.last.is_empty()
         {
             return Ok(());
         }
-        let json = serde_json::to_string(&self.snapshot(cx))?;
+        let json = serde_json::to_string(&self.snapshot(clean_exit, cx))?;
         if json != self.recovery.last {
             self.recovery.revision = self.store.save_tabs(&json, self.recovery.revision)?;
             self.recovery.last = json;
@@ -152,6 +160,7 @@ impl Workspace {
         self.recovery.revision = Some(revision);
         self.recovery.last = json;
         self.query_number = snapshot.query_number;
+        let mut pending = Vec::new();
         for (i, saved) in snapshot.tabs.into_iter().enumerate() {
             let profile = saved.target.profile;
             if self
@@ -184,18 +193,47 @@ impl Workspace {
             t.saved_name = saved.saved_name;
             t.structure = saved.structure;
             t.resume_grid = saved.grid;
-            t.resume_connection = saved.connected;
+            if saved.connected {
+                if snapshot.clean_exit {
+                    t.resume_connection = true;
+                } else if !pending.contains(&t.target) {
+                    pending.push(t.target.clone());
+                }
+            }
             self.tabs.push(t);
         }
         if !self.tabs.is_empty() {
             self.idle.target = self.tab().target.clone();
             self.tab_scroll.scroll_to_item(self.active);
+            if !pending.is_empty() {
+                self.dialog = Some(Dialog::new(
+                    Form::Reconnect(pending),
+                    "Reconnect to Databases?",
+                    "Reconnect",
+                ));
+                return Ok(());
+            }
+            // Mark the session as running before even the first connection attempt.
+            // A crash during startup must lead back to the prompt.
+            if let Err(e) = self.save_workspace(false, cx) {
+                for tab in &mut self.tabs {
+                    tab.resume_connection = false;
+                }
+                return Err(e);
+            }
             let view = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = view.update(cx, |s, cx| s.load_active(cx));
             });
         }
         Ok(())
+    }
+
+    pub(super) fn resume_connections(&mut self, targets: &[Target], cx: &mut Cx) {
+        for tab in &mut self.tabs {
+            tab.resume_connection = targets.contains(&tab.target);
+        }
+        self.load_active(cx);
     }
 
     pub(super) fn resume_target(&mut self, cx: &mut Cx) {
@@ -228,14 +266,21 @@ impl Workspace {
         );
     }
 
-    pub(super) fn restore_workspace(&mut self, cx: &mut Cx) {
+    fn finish_workspace(&mut self, cx: &App) {
+        self.recovery.timer = None;
+        if !self.recovery.closed {
+            self.recovery.closed = self.save_workspace(true, cx).is_ok();
+        }
+    }
+
+    pub(super) fn restore_workspace(&mut self, w: &Window, cx: &mut Cx) {
         if let Err(e) = self.load_snapshot(cx) {
             self.notice = format!("Cannot restore tabs: {e}");
             self.recovery.failed = true;
             return;
         }
         cx.observe_self(|s, cx| {
-            if s.recovery.timer.is_some() || s.recovery.failed {
+            if s.recovery.timer.is_some() || s.recovery.failed || s.recovery.closed {
                 return;
             }
             s.recovery.timer = Some(cx.spawn(async move |view, cx| {
@@ -244,7 +289,7 @@ impl Workspace {
                     .await;
                 let _ = view.update(cx, |s, cx| {
                     s.recovery.timer = None;
-                    if let Err(e) = s.save_workspace(cx) {
+                    if let Err(e) = s.save_workspace(false, cx) {
                         s.recovery.failed = true;
                         s.toast(e.to_string(), cx);
                     }
@@ -252,13 +297,17 @@ impl Workspace {
             }));
         })
         .detach();
+        // The view can outlive its window. Record a normal close immediately.
+        let window = w.window_handle().window_id();
+        let view = cx.weak_entity();
+        self.recovery._close = Some(cx.on_window_closed(move |cx, id| {
+            if id == window {
+                let _ = view.update(cx, |s, cx| s.finish_workspace(cx));
+            }
+        }));
         cx.on_app_quit(|s, cx| {
-            let _ = s.save_workspace(cx);
+            s.finish_workspace(cx);
             async {}
-        })
-        .detach();
-        cx.on_release(|s, cx| {
-            let _ = s.save_workspace(cx);
         })
         .detach();
     }

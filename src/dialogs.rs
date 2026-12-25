@@ -1384,6 +1384,7 @@ impl Workspace {
             .flex_none();
         let danger;
         let mut button = d.button.clone();
+        let mut cancel = "Cancel";
         let preview = |sql: &str| {
             box_view(p).bg(p.head).p(px(10.)).child(
                 col()
@@ -1395,6 +1396,31 @@ impl Workspace {
             )
         };
         match &d.kind {
+            Form::Reconnect(targets) => {
+                danger = false;
+                cancel = "Stay Offline";
+                let mut list = box_view(p).flex_none().p(px(10.)).gap(px(8.));
+                for target in targets {
+                    let profile = &self.settings.profiles[target.profile];
+                    let mut path = format!("{} / {}", profile.name, target.db);
+                    if !target.schema.is_empty() {
+                        path.push_str(&format!(" / {}", target.schema));
+                    }
+                    list = list.child(
+                        row()
+                            .gap(px(8.))
+                            .child(icon("database", 14., p.dim))
+                            .child(div().truncate().child(path)),
+                    );
+                }
+                body = body
+                    .debug_selector(|| "reconnect-prompt".into())
+                    .child(div().whitespace_normal().child(
+                        "The previous session may have ended unexpectedly. Reconnect to these databases when you open their tabs?",
+                    ))
+                    .child(list)
+                    .child(muted(p, "Your drafts are available offline. SQL in the editor won’t run automatically."));
+            }
             Form::Members(m) => {
                 danger = false;
                 if !m.select_only {
@@ -1571,9 +1597,12 @@ impl Workspace {
                     .pt(px(12.))
                     .pb(px(24.))
                     .justify_end()
-                    .child(secondary(p, "Cancel", Cancel, cx))
+                    .child(
+                        secondary(p, cancel, Cancel, cx).debug_selector(|| "dialog-cancel".into()),
+                    )
                     .child(
                         ui::submit_button(&button, Submit, danger, cx)
+                            .debug_selector(|| "dialog-submit".into())
                             .when(matches!(d.kind, Form::DuplicateTable(_, _, None)), |b| {
                                 b.opacity(0.45).cursor_default()
                             })
