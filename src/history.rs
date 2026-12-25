@@ -301,7 +301,6 @@ impl Workspace {
                     .when(selected, |d| {
                         d.child(div().absolute().left_0().h_full().w(px(3.)).bg(p.blue))
                     })
-                    .hover(|s| if selected { s } else { s.bg(p.hover) })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, e: &MouseDownEvent, w, cx| {

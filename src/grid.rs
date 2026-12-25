@@ -1206,13 +1206,6 @@ impl Workspace {
                 p.alt
             } else {
                 p.bg
-            })
-            .hover(|s| {
-                if current || deleting {
-                    s
-                } else {
-                    s.bg(color(0x29354a, 0xeef6ff))
-                }
             });
         let mut gutter = row()
             .relative()

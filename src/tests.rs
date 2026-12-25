@@ -713,6 +713,26 @@ fn painted_at(
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn table_rows_keep_their_background_on_hover(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    for (action, row) in [
+        (Switch(1), "row-1"),
+        (Design(true), "design-row-1"),
+        (History, "history-row-1"),
+    ] {
+        perform(&view, cx, action);
+        let pos = bounds(cx, row).center();
+        let alt = cx.update(|_, cx| view.read(cx).theme.alt);
+        assert!(painted_at(cx, pos, alt), "{row}");
+        cx.simulate_mouse_move(pos, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(painted_at(cx, pos, alt), "{row}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn tab_strips_keep_hover_and_selection_aligned(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.update(|_, cx| cx.set_reduce_motion(true));

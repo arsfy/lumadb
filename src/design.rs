@@ -1233,7 +1233,6 @@ impl Workspace {
                     } else {
                         p.alt
                     })
-                    .hover(|s| if active || modified { s } else { s.bg(p.hover) })
                     .border_b_1()
                     .border_color(p.grid)
                     .on_mouse_down(
