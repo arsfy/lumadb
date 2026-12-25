@@ -48,6 +48,26 @@ impl Theme {
         }
     }
 }
+pub(super) struct Tooltip(pub Theme, pub &'static str);
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let Self(p, label) = *self;
+        div()
+            .debug_selector(move || format!("tooltip-{label}"))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.bar)
+            .text_color(p.ink)
+            .text_size(px(FONT_SIZE))
+            .shadow_md()
+            .child(label)
+    }
+}
+
 pub(super) fn row() -> Div {
     div().flex().flex_row().items_center()
 }

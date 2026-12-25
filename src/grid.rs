@@ -489,6 +489,15 @@ impl Workspace {
                     b.opacity(0.4)
                 });
             }
+            let hint = if self.edit.is_some() {
+                "Finish editing to inspect a row"
+            } else if out.rows.is_empty() {
+                "No rows to inspect"
+            } else if t.inspect {
+                "Hide Row Inspector"
+            } else {
+                "Show Row Inspector"
+            };
             footer = footer.child(vline(p)).child(
                 button(
                     "table-properties",
@@ -499,6 +508,7 @@ impl Workspace {
                     },
                 )
                 .debug_selector(|| "inspect-toggle".into())
+                .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(p, hint)).into())
                 .when(t.inspect, |b| b.bg(p.selected)),
             );
             if t.can_batch() && self.edit.is_none() && !loading {

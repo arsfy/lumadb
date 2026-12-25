@@ -3123,6 +3123,27 @@ fn structure_error_does_not_retry_on_render(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn inspector_tooltip_tracks_visibility(root: &mut TestAppContext) {
+    let clock = root.executor();
+    let (view, cx) = root.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    let button = bounds(cx, "inspect-toggle").center();
+    for label in ["tooltip-Show Row Inspector", "tooltip-Hide Row Inspector"] {
+        cx.simulate_mouse_move(button, None, Modifiers::default());
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        bounds(cx, label);
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(label).is_none());
+        click_control(cx, "inspect-toggle");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn inspector_keeps_grid_at_full_height(root: &mut TestAppContext) {
     let (view, cx) = root.add_window_view(Workspace::with_fixtures);
     cx.simulate_resize(gpui::size(px(1326.), px(802.)));
