@@ -3123,6 +3123,26 @@ fn structure_error_does_not_retry_on_render(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn inspector_keeps_grid_at_full_height(root: &mut TestAppContext) {
+    let (view, cx) = root.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(1326.), px(802.)));
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    click_control(cx, "inspect-toggle");
+    for action in [Log, ExpandLog, Log] {
+        perform(&view, cx, action);
+        let pane = bounds(cx, "row-inspector");
+        assert_eq!(bounds(cx, "header-0").top(), pane.top());
+        assert_eq!(bounds(cx, "horizontal-scrollbar").bottom(), pane.bottom());
+        assert!(bounds(cx, "row-2").bottom() <= pane.bottom());
+    }
+    click_control(cx, "inspect-toggle");
+    assert!(cx.debug_bounds("row-inspector").is_none());
+    bounds(cx, "row-2");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn inspector_and_jump_controls_cross_pages(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
