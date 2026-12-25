@@ -295,24 +295,52 @@ impl Workspace {
         let error = !t.error.is_empty();
         let by_column = t.filter.as_ref().is_some_and(|f| f.field.is_some());
         let group = || row().flex_none().gap(px(4.));
+        let filter_hint = if by_column {
+            "Clear filters"
+        } else {
+            "Filter by column"
+        };
         let actions = group()
             .when(
                 t.table.is_some() || (!t.messages && !out.cols.is_empty()),
                 |r| {
                     r.child(
                         ui::toggle_btn(p, "search", "", ToggleSearch, t.filter.is_some(), cx)
-                            .debug_selector(|| "search-trigger".into()),
+                            .debug_selector(|| "search-trigger".into())
+                            .tooltip(ui::tip(
+                                p,
+                                if t.filter.is_some() {
+                                    "Clear filters"
+                                } else {
+                                    "Search all columns"
+                                },
+                            )),
                     )
                     .when(t.table.is_none(), |r| {
                         r.child(
                             ui::toggle_btn(p, "list-filter", "", ToggleFilter, by_column, cx)
-                                .debug_selector(|| "filter-trigger".into()),
+                                .debug_selector(|| "filter-trigger".into())
+                                .tooltip(ui::tip(p, filter_hint)),
                         )
                     })
-                    .child(btn(p, "download", "", Export, cx))
+                    .child(
+                        ui::icon_btn(p, "download", "Export results", Export, cx)
+                            .debug_selector(|| "export-results".into()),
+                    )
                 },
             )
-            .child(ui::toggle_btn(p, "scroll-text", "", Log, t.log, cx));
+            .child(
+                ui::toggle_btn(p, "scroll-text", "", Log, t.log, cx)
+                    .debug_selector(|| "log-toggle".into())
+                    .tooltip(ui::tip(
+                        p,
+                        if t.log {
+                            "Hide executed SQL"
+                        } else {
+                            "Show executed SQL"
+                        },
+                    )),
+            );
         let section = |name: &'static str, icon_name: &str, selected: bool, a: Action| {
             let c = if selected { p.blue } else { p.dim };
             hit(
@@ -338,7 +366,7 @@ impl Workspace {
             let compact = width < 845.;
             let label = |s: &'static str| if compact { "" } else { s };
             let open = self.menu.as_ref().map(|m| m.kind);
-            let tool = |symbol: &'static str, name, action, active| {
+            let tool = |symbol: &'static str, name, hint, action, active| {
                 ui::toggle_btn(
                     p,
                     symbol,
@@ -349,6 +377,7 @@ impl Workspace {
                 )
                 // The icon-only layout moves the hit targets without a mouse leave.
                 .id((symbol, usize::from(compact)))
+                .when(compact, |d| d.tooltip(ui::tip(p, hint)))
             };
             return self
                 .table_toolbar(width)
@@ -357,13 +386,20 @@ impl Workspace {
                 .child(
                     group()
                         .child(
-                            tool("list-filter", "Filter", ToggleFilter, by_column)
-                                .debug_selector(|| "filter-trigger".into()),
+                            tool(
+                                "list-filter",
+                                "Filter",
+                                filter_hint,
+                                ToggleFilter,
+                                by_column,
+                            )
+                            .debug_selector(|| "filter-trigger".into()),
                         )
                         .child(
                             tool(
                                 "arrow-down-wide-narrow",
                                 "Sort",
+                                "Sort rows",
                                 SortMenu,
                                 !out.page.sort.is_empty() || open == Some(MenuKind::Sort),
                             )
@@ -373,6 +409,7 @@ impl Workspace {
                             tool(
                                 "columns-3",
                                 "Columns",
+                                "Show or hide columns",
                                 Columns,
                                 !t.hidden.is_empty() || open == Some(MenuKind::Columns),
                             )
@@ -381,7 +418,10 @@ impl Workspace {
                 )
                 .child(vline(p))
                 .child(self.transaction(compact, cx))
-                .child(btn(p, "square-terminal", label("View SQL"), ViewSql, cx))
+                .child(
+                    btn(p, "square-terminal", label("View SQL"), ViewSql, cx)
+                        .when(compact, |d| d.tooltip(ui::tip(p, "View SQL"))),
+                )
                 .child(gap())
                 .child(actions);
         }
@@ -426,13 +466,23 @@ impl Workspace {
             .child(gap())
             .child(actions)
             .child(vline(p))
-            .child(btn(
-                p,
-                if t.expanded { "minimize" } else { "maximize" },
-                "",
-                Full,
-                cx,
-            ))
+            .child(
+                btn(
+                    p,
+                    if t.expanded { "minimize" } else { "maximize" },
+                    "",
+                    Full,
+                    cx,
+                )
+                .tooltip(ui::tip(
+                    p,
+                    if t.expanded {
+                        "Restore editor and results"
+                    } else {
+                        "Maximize results"
+                    },
+                )),
+            )
     }
 
     fn footer(&self, loading: bool, cx: &Cx) -> Div {
@@ -447,7 +497,12 @@ impl Workspace {
         let last = first + out.rows.len();
         let left = page.index > 0 && self.active_busy().is_none();
         let right = page.index + 1 < count && self.active_busy().is_none();
-        let button = |name: &'static str, action| btn(p, name, "", action, cx).id(name).px(px(5.));
+        let button = |name: &'static str, hint: &'static str, action| {
+            ui::icon_btn(p, name, hint, action, cx)
+                .id(name)
+                .debug_selector(|| format!("grid-{name}"))
+                .px(px(5.))
+        };
         let mut footer = row()
             .h(px(32.))
             .flex_none()
@@ -466,11 +521,19 @@ impl Workspace {
             let add = out.editable.as_ref().is_some_and(|s| s.insert)
                 && self.active_busy().is_none()
                 && self.edit.as_ref().is_none_or(|d| d.row.is_some());
-            for (i, (symbol, enabled, action, fg, bg)) in [
-                ("plus", add, Edit(None, 0), p.blue, rgba(0)),
-                ("check", dirty != 0, Submit, rgb(0xffffff), rgb(0x168857)),
+            for (i, (symbol, hint, enabled, action, fg, bg)) in [
+                ("plus", "Add row", add, Edit(None, 0), p.blue, rgba(0)),
+                (
+                    "check",
+                    "Save row changes",
+                    dirty != 0,
+                    Submit,
+                    rgb(0xffffff),
+                    rgb(0x168857),
+                ),
                 (
                     "x",
+                    "Cancel row edit",
                     self.edit.is_some(),
                     Cancel,
                     if p.dark { rgb(0xff9795) } else { rgb(0xd54041) },
@@ -482,6 +545,8 @@ impl Workspace {
             {
                 let b = row()
                     .id(("row-action", i))
+                    .debug_selector(|| format!("row-action-{i}"))
+                    .tooltip(ui::tip(p, hint))
                     .w(px(25.))
                     .h(px(24.))
                     .justify_center()
@@ -511,6 +576,7 @@ impl Workspace {
             footer = footer.child(vline(p)).child(
                 button(
                     "table-properties",
+                    hint,
                     if out.rows.is_empty() || self.edit.is_some() {
                         Noop
                     } else {
@@ -518,7 +584,6 @@ impl Workspace {
                     },
                 )
                 .debug_selector(|| "inspect-toggle".into())
-                .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(p, hint)).into())
                 .when(t.inspect, |b| b.bg(p.selected)),
             );
             if t.can_batch() && self.edit.is_none() && !loading {
@@ -535,6 +600,7 @@ impl Workspace {
                 |d| {
                     d.child(button(
                         "refresh-cw",
+                        "Refresh data",
                         if self.active_busy().is_some() || !t.can_refresh() {
                             Noop
                         } else {
@@ -626,8 +692,16 @@ impl Workspace {
                                     .flex_none()
                                     .h(px(26.)),
                             )
-                            .child(button("check", ApplyLimit))
-                            .child(button("x", CancelLimit)),
+                            .child(button(
+                                "check",
+                                if matches!(kind, NumberKind::Row) {
+                                    "Go to row"
+                                } else {
+                                    "Apply page size"
+                                },
+                                ApplyLimit,
+                            ))
+                            .child(button("x", "Cancel", CancelLimit)),
                     )
                 } else {
                     d.child(
@@ -638,9 +712,14 @@ impl Workspace {
                 }
             })
             .child(vline(p))
-            .child(button("chevrons-left", if left { Page(0) } else { Noop }))
+            .child(button(
+                "chevrons-left",
+                "First page",
+                if left { Page(0) } else { Noop },
+            ))
             .child(button(
                 "chevron-left",
+                "Previous page",
                 if left { Page(page.index - 1) } else { Noop },
             ))
             .child(
@@ -660,10 +739,12 @@ impl Workspace {
             )
             .child(button(
                 "chevron-right",
+                "Next page",
                 if right { Page(page.index + 1) } else { Noop },
             ))
             .child(button(
                 "chevrons-right",
+                "Last page",
                 if right { Page(count - 1) } else { Noop },
             ))
     }
@@ -930,7 +1011,18 @@ impl Workspace {
                     .border_color(p.grid)
                     .when_some(tab.batch.as_ref(), |g, b| {
                         hit(
-                            g.child(ui::checkbox(p, b.selected.len() == out.rows.len(), false)),
+                            g.child(
+                                ui::checkbox(p, b.selected.len() == out.rows.len(), false)
+                                    .id("batch-all")
+                                    .tooltip(ui::tip(
+                                        p,
+                                        if b.selected.len() == out.rows.len() {
+                                            "Deselect all rows on this page"
+                                        } else {
+                                            "Select all rows on this page"
+                                        },
+                                    )),
+                            ),
                             Batch(batch::Cmd::All),
                             cx,
                         )
@@ -1243,7 +1335,18 @@ impl Workspace {
             });
         if tab.batch.is_some() {
             gutter = gutter
-                .child(ui::checkbox(p, checked, false))
+                .child(
+                    ui::checkbox(p, checked, false)
+                        .id(("batch-check", index))
+                        .tooltip(ui::tip(
+                            p,
+                            if checked {
+                                "Deselect row"
+                            } else {
+                                "Select row"
+                            },
+                        )),
+                )
                 .debug_selector(|| format!("batch-row-{index}"))
                 .cursor_pointer()
                 .on_mouse_down(
@@ -1392,24 +1495,24 @@ impl Workspace {
                     );
                 }
                 if can_null {
+                    let (symbol, hint) = if f.value(cx).is_some() {
+                        ("circle-slash", "Set to NULL")
+                    } else if f.dirty(cx) {
+                        ("undo-2", "Restore original value")
+                    } else {
+                        ("undo-2", "Use empty value")
+                    };
                     cell = cell.child(hit(
                         row()
                             .absolute()
                             .id("cell-null")
+                            .tooltip(ui::tip(p, hint))
                             .right(px(if options { 21. } else { 4. }))
                             .size(px(19.))
                             .rounded(px(4.))
                             .justify_center()
                             .hover(move |r| r.bg(p.hover))
-                            .child(icon(
-                                if f.value(cx).is_none() {
-                                    "undo-2"
-                                } else {
-                                    "circle-slash"
-                                },
-                                13.,
-                                p.dim,
-                            )),
+                            .child(icon(symbol, 13., p.dim)),
                         CellValue(None),
                         cx,
                     ));
@@ -1419,6 +1522,7 @@ impl Workspace {
                         row()
                             .absolute()
                             .id("cell-enum")
+                            .tooltip(ui::tip(p, "Choose a value"))
                             .hover(move |d| d.bg(p.hover))
                             .debug_selector(|| format!("enum-picker-{i}"))
                             .right(px(3.))
@@ -1581,7 +1685,8 @@ impl Workspace {
                     },
                     cx,
                 )
-                .debug_selector(|| "inspect-prev".into()),
+                .debug_selector(|| "inspect-prev".into())
+                .tooltip(ui::tip(p, "Previous row")),
             )
             .child(
                 btn(
@@ -1595,9 +1700,10 @@ impl Workspace {
                     },
                     cx,
                 )
-                .debug_selector(|| "inspect-next".into()),
+                .debug_selector(|| "inspect-next".into())
+                .tooltip(ui::tip(p, "Next row")),
             )
-            .child(btn(p, "x", "", InspectRow, cx));
+            .child(ui::icon_btn(p, "x", "Close Row Inspector", InspectRow, cx));
         let mut fields = col()
             .flex_1()
             .id(("inspector-fields", t.id))
@@ -1637,7 +1743,7 @@ impl Workspace {
                                 .child(column.ty.clone()),
                         )
                         .child(
-                            btn(p, "copy", "", CopyInspected(r, i), cx)
+                            ui::icon_btn(p, "copy", "Copy value", CopyInspected(r, i), cx)
                                 .id(("copy-inspected", i))
                                 .h(px(22.))
                                 .debug_selector(|| format!("inspect-copy-{i}")),
@@ -1740,6 +1846,7 @@ impl Workspace {
                         row()
                             .flex_none()
                             .id(("filter-chip", i))
+                            .tooltip(ui::tip(p, "Remove filter"))
                             .debug_selector(|| format!("filter-chip-{i}"))
                             .rounded(px(5.))
                             .h(px(24.))
@@ -1805,7 +1912,7 @@ impl Workspace {
                             .debug_selector(|| "filter-apply".into())
                             .when(!can_apply, |d| d.opacity(0.45).cursor_default()),
                     )
-                    .child(btn(p, "x", "", ClearFilter, cx)),
+                    .child(ui::icon_btn(p, "x", "Clear filters", ClearFilter, cx)),
             );
         }
         let empty = tab.error.is_empty() && out.executed.is_empty();
@@ -1969,9 +2076,15 @@ impl Workspace {
                     entry.time.split_whitespace().last().unwrap_or(""),
                     entry.ms
                 )));
-            let copy = btn(p, "copy", "", Copy(entry.statement().into()), cx)
-                .id(("log-copy", entry.id))
-                .debug_selector(|| format!("copy-log-{}", entry.id));
+            let copy = ui::icon_btn(
+                p,
+                "copy",
+                "Copy executed SQL",
+                Copy(entry.statement().into()),
+                cx,
+            )
+            .id(("log-copy", entry.id))
+            .debug_selector(|| format!("copy-log-{}", entry.id));
             if expanded {
                 list = list.child(
                     row()
@@ -2019,18 +2132,28 @@ impl Workspace {
             .child(
                 header.child(
                     row()
-                        .child(btn(
-                            p,
-                            if expanded {
-                                "chevron-down"
-                            } else {
-                                "chevron-up"
-                            },
-                            "",
-                            ExpandLog,
-                            cx,
-                        ))
-                        .child(btn(p, "x", "", Log, cx)),
+                        .child(
+                            btn(
+                                p,
+                                if expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-up"
+                                },
+                                "",
+                                ExpandLog,
+                                cx,
+                            )
+                            .tooltip(ui::tip(
+                                p,
+                                if expanded {
+                                    "Collapse SQL log"
+                                } else {
+                                    "Expand SQL log"
+                                },
+                            )),
+                        )
+                        .child(ui::icon_btn(p, "x", "Close SQL log", Log, cx)),
                 ),
             )
             .child(list)

@@ -879,6 +879,7 @@ impl Workspace {
             switch = switch.child(hit(
                 ui::segment(p, label, active)
                     .debug_selector(|| format!("view-{label}"))
+                    .when(compact, |d| d.tooltip(ui::tip(p, label)))
                     .h_full()
                     .w(px(if compact { 26. } else { size }))
                     .gap(px(6.))
@@ -971,25 +972,37 @@ impl Workspace {
                     act(editable, Add),
                     cx,
                 ))
-                .child(btn(
-                    p,
-                    "trash",
-                    if compact { "" } else { "Remove" },
-                    act(
-                        editable
-                            && d.selected.is_some()
-                            && (section != COL || d.rows[COL].len() > 1),
-                        Remove,
-                    ),
-                    cx,
-                ))
-                .child(btn(p, "move-horizontal", "", SchemaEdit(Reset), cx));
+                .child(
+                    btn(
+                        p,
+                        "trash",
+                        if compact { "" } else { "Remove" },
+                        act(
+                            editable
+                                && d.selected.is_some()
+                                && (section != COL || d.rows[COL].len() > 1),
+                            Remove,
+                        ),
+                        cx,
+                    )
+                    .when(compact, |d| d.tooltip(ui::tip(p, format!("Remove {one}")))),
+                )
+                .child(
+                    ui::icon_btn(
+                        p,
+                        "move-horizontal",
+                        "Reset column widths",
+                        SchemaEdit(Reset),
+                        cx,
+                    )
+                    .debug_selector(|| "structure-reset-widths".into()),
+                );
         }
         if !creating {
-            bar = bar.child(btn(
+            bar = bar.child(ui::icon_btn(
                 p,
                 "refresh-cw",
-                "",
+                "Reload table structure",
                 act(!dirty && self.active_busy().is_none(), Reload),
                 cx,
             ));
@@ -1254,32 +1267,54 @@ impl Workspace {
                         .border_color(p.grid);
                     if section == COL && editable {
                         cell = match j {
-                            4 => hit(
-                                cell.justify_center().child(ui::checkbox(
-                                    p,
-                                    r.required,
-                                    r.key != 0,
-                                )),
-                                SchemaEdit(Required(i)),
-                                cx,
-                            ),
-                            5 => hit(
-                                cell.justify_center().when(r.key > 0, |c| {
-                                    c.child(icon("key-round", 15., rgb(0xffb800))).when(
-                                        keys.len() > 1,
-                                        |c| {
-                                            c.child(
-                                                div()
-                                                    .mt(px(10.))
-                                                    .text_size(px(10.))
-                                                    .child(r.key.to_string()),
+                            4 => {
+                                let hint = if r.key != 0 {
+                                    "Primary keys cannot be NULL"
+                                } else if r.required {
+                                    "Allow NULL"
+                                } else {
+                                    "Require a value"
+                                };
+                                line = line.child(hit(
+                                    cell.id("required")
+                                        .justify_center()
+                                        .tooltip(ui::tip(p, hint))
+                                        .child(ui::checkbox(p, r.required, r.key != 0)),
+                                    SchemaEdit(Required(i)),
+                                    cx,
+                                ));
+                                continue;
+                            }
+                            5 => {
+                                let hint = if value(r, Generated, cx) != "None" {
+                                    "Primary key selection unavailable for generated columns"
+                                } else if r.key > 0 {
+                                    "Remove from primary key"
+                                } else {
+                                    "Add to primary key"
+                                };
+                                line = line.child(hit(
+                                    cell.id("primary-key")
+                                        .justify_center()
+                                        .tooltip(ui::tip(p, hint))
+                                        .when(r.key > 0, |c| {
+                                            c.child(icon("key-round", 15., rgb(0xffb800))).when(
+                                                keys.len() > 1,
+                                                |c| {
+                                                    c.child(
+                                                        div()
+                                                            .mt(px(10.))
+                                                            .text_size(px(10.))
+                                                            .child(r.key.to_string()),
+                                                    )
+                                                },
                                             )
-                                        },
-                                    )
-                                }),
-                                SchemaEdit(Primary(i)),
-                                cx,
-                            ),
+                                        }),
+                                    SchemaEdit(Primary(i)),
+                                    cx,
+                                ));
+                                continue;
+                            }
                             1 => hit(
                                 cell.px(px(14.))
                                     .text_color(p.blue)
@@ -1336,6 +1371,8 @@ impl Workspace {
                                             .h_full()
                                             .justify_center()
                                             .cursor(CursorStyle::OpenHand)
+                                            .id("drag-column")
+                                            .tooltip(ui::tip(p, "Drag to reorder columns"))
                                             .child(icon("grip-vertical", 13., p.dim))
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -1571,7 +1608,13 @@ impl Designer {
                             },
                         ))
                         .child(gap())
-                        .child(btn(p, "x", "", SchemaEdit(Select(None)), cx)),
+                        .child(ui::icon_btn(
+                            p,
+                            "x",
+                            "Close column details",
+                            SchemaEdit(Select(None)),
+                            cx,
+                        )),
                 );
         let generated = v(Generated) != "None";
         let auto = r.key == 1
@@ -1698,11 +1741,21 @@ impl Designer {
                     .min_h_0()
                     .child(field.debug_selector(|| format!("pair-{i}-{k:?}-{index}")));
                 if k == RefColumns {
-                    let button = |symbol, remove| {
-                        btn(p, symbol, "", SchemaEdit(PairCount(i, remove)), cx)
-                            .id((symbol, index))
-                            .px(px(4.))
-                            .debug_selector(|| format!("pair-{i}-{index}-{symbol}"))
+                    let button = |symbol, remove: Option<usize>| {
+                        ui::icon_btn(
+                            p,
+                            symbol,
+                            if remove.is_some() {
+                                "Remove column pair"
+                            } else {
+                                "Add column pair"
+                            },
+                            SchemaEdit(PairCount(i, remove)),
+                            cx,
+                        )
+                        .id((symbol, index))
+                        .px(px(4.))
+                        .debug_selector(|| format!("pair-{i}-{index}-{symbol}"))
                     };
                     if count > 1 {
                         pair = pair.child(button("x", Some(index)));

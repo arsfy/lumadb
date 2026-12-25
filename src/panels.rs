@@ -740,6 +740,14 @@ impl Workspace {
                             .rounded(px(5.))
                             .justify_center()
                             .id(("sort-option", j))
+                            .tooltip(ui::tip(
+                                p,
+                                if j == i {
+                                    "Sort ascending"
+                                } else {
+                                    "Sort descending"
+                                },
+                            ))
                             .debug_selector(|| format!("sort-{j}"))
                             .when(j == menu.index, |d| d.bg(p.hover))
                             .when(active, |d| d.bg(p.selected))

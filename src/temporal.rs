@@ -192,13 +192,14 @@ impl Workspace {
                 .unwrap_or(parts.date)
                 .with_day(1)
                 .unwrap();
-            let nav = |name: &'static str, month: Option<NaiveDate>| {
+            let nav = |name: &'static str, hint: &'static str, month: Option<NaiveDate>| {
                 row()
                     .size(px(24.))
                     .rounded(px(5.))
                     .justify_center()
                     .id(name)
                     .debug_selector(|| format!("month-{name}"))
+                    .tooltip(ui::tip(p, hint))
                     .hover(move |r| r.bg(p.hover))
                     .cursor_pointer()
                     .child(icon(name, 14., p.dim))
@@ -218,6 +219,7 @@ impl Workspace {
                     row()
                         .child(nav(
                             "chevron-left",
+                            "Previous month",
                             start.checked_sub_months(Months::new(1)),
                         ))
                         .child(
@@ -228,6 +230,7 @@ impl Workspace {
                         )
                         .child(nav(
                             "chevron-right",
+                            "Next month",
                             start.checked_add_months(Months::new(1)),
                         )),
                 )
@@ -292,6 +295,14 @@ impl Workspace {
                             .rounded(px(4.))
                             .id((name, i))
                             .debug_selector(|| format!("clock-{i}-{name}"))
+                            .tooltip(ui::tip(
+                                p,
+                                if direction > 0 {
+                                    ["Increase hour", "Increase minute", "Increase second"][i]
+                                } else {
+                                    ["Decrease hour", "Decrease minute", "Decrease second"][i]
+                                },
+                            ))
                             .hover(move |r| r.bg(p.hover))
                             .child(icon(name, 13., p.dim)),
                         &parts.step(i, direction),

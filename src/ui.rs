@@ -48,11 +48,20 @@ impl Theme {
         }
     }
 }
-pub(super) struct Tooltip(pub Theme, pub &'static str);
+struct Tooltip(Theme, SharedString);
+
+pub(super) fn tip(
+    p: Theme,
+    label: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let label = label.into();
+    move |_, cx| cx.new(|_| Tooltip(p, label.clone())).into()
+}
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let Self(p, label) = *self;
+        let p = self.0;
+        let label = self.1.clone();
         div()
             .debug_selector(move || format!("tooltip-{label}"))
             .px(px(8.))
@@ -64,7 +73,7 @@ impl Render for Tooltip {
             .text_color(p.ink)
             .text_size(px(FONT_SIZE))
             .shadow_md()
-            .child(label)
+            .child(self.1.clone())
     }
 }
 
@@ -260,6 +269,17 @@ use menu::{TargetMenu, context};
 // GPUI only subscribes identified elements to hover transitions. A call site
 // identifies a single button. Repeated buttons supply their item ID via .id().
 #[track_caller]
+pub(super) fn icon_btn(
+    p: Theme,
+    name: &str,
+    hint: &'static str,
+    action: Action,
+    cx: &Cx,
+) -> Stateful<Div> {
+    btn(p, name, "", action, cx).tooltip(tip(p, hint))
+}
+
+#[track_caller]
 pub(super) fn btn(p: Theme, name: &str, label: &str, a: Action, cx: &Cx) -> Stateful<Div> {
     toggle_btn(p, name, label, a, false, cx)
 }
@@ -389,12 +409,19 @@ fn drag_area() -> Div {
 impl Workspace {
     fn toolbar(&self, width: f32, cx: &Cx) -> Div {
         let p = self.theme;
-        let label = |s: &'static str| if width >= 760. { s } else { "" };
         let tool = |id: &'static str, glyph, action, hint| {
-            btn(p, glyph, "", action, cx)
+            icon_btn(p, glyph, hint, action, cx)
                 .id(id)
                 .debug_selector(move || id.into())
-                .tooltip(move |_, cx| cx.new(|_| Tooltip(p, hint)).into())
+        };
+        let command = |id: &'static str, glyph, name: &'static str, action| {
+            if width < 760. {
+                tool(id, glyph, action, name)
+            } else {
+                btn(p, glyph, name, action, cx)
+                    .id(id)
+                    .debug_selector(move || id.into())
+            }
         };
         let mac = cfg!(target_os = "macos");
         row()
@@ -407,16 +434,33 @@ impl Workspace {
             .gap(px(3.))
             .when(!self.sidebar, |d| {
                 d.when(cfg!(target_os = "macos"), |d| d.pl(px(86.)))
-                    .child(btn(p, "panel-left", "", Sidebar, cx))
+                    .child(tool("show-sidebar", "panel-left", Sidebar, "Show sidebar"))
             })
-            .child(
-                btn(p, "square-pen", label("New Query"), NewQuery, cx)
-                    .debug_selector(|| "new-query-button".into()),
-            )
-            .child(btn(p, "table-2", label("New Table"), NewTable, cx))
+            .child(command(
+                "new-query-button",
+                "square-pen",
+                "New Query",
+                NewQuery,
+            ))
+            .child(command(
+                "new-table-button",
+                "table-2",
+                "New Table",
+                NewTable,
+            ))
             .child(vline(p))
-            .child(btn(p, "arrow-down-to-line", label("Import"), Import, cx))
-            .child(btn(p, "arrow-up-from-line", label("Export"), Export, cx))
+            .child(command(
+                "import-button",
+                "arrow-down-to-line",
+                "Import",
+                Import,
+            ))
+            .child(command(
+                "export-button",
+                "arrow-up-from-line",
+                "Export",
+                Export,
+            ))
             .child(drag_area())
             .when(self.updates.has_offer(), |r| {
                 r.child(
@@ -634,6 +678,7 @@ impl Workspace {
                 .child(hit(
                     row()
                         .id("tab-close")
+                        .tooltip(tip(p, "Close tab"))
                         .debug_selector(|| format!("close-tab-{i}"))
                         .flex_none()
                         .size(px(17.))
@@ -657,7 +702,7 @@ impl Workspace {
         }
         div().w_full().flex_none().child(
             strip.child(
-                btn(p, "plus", "", NewQuery, cx)
+                icon_btn(p, "plus", "New query tab", NewQuery, cx)
                     .mx(px(4.))
                     .debug_selector(|| "new-query-tab".into()),
             ),
@@ -666,6 +711,7 @@ impl Workspace {
     fn querybar(&self, width: f32, cx: &Cx) -> Div {
         let p = self.theme;
         let run_radius = px(5.);
+        let mac = cfg!(target_os = "macos");
         let profile = self.profile();
         let t = &self.tab().target;
         let compact = width < 980. || profile.kind == "PostgreSQL" && width < 1100.;
@@ -722,6 +768,14 @@ impl Workspace {
                         row()
                             .id("run-query")
                             .debug_selector(|| "run-query".into())
+                            .tooltip(tip(
+                                p,
+                                if mac {
+                                    "Run query  ⌘Enter"
+                                } else {
+                                    "Run query  Ctrl+Enter"
+                                },
+                            ))
                             .rounded_l(run_radius)
                             .h_full()
                             .px(px(12.))
@@ -736,6 +790,7 @@ impl Workspace {
                         row()
                             .id("run-menu")
                             .debug_selector(|| "run-menu".into())
+                            .tooltip(tip(p, "Run options"))
                             .rounded_r(run_radius)
                             .hover(|s| s.bg(rgb(0x136ee2)))
                             .h_full()
@@ -762,13 +817,33 @@ impl Workspace {
                     cx,
                 )
                 .debug_selector(|| "stop-query".into())
+                .tooltip(tip(p, "Stop query"))
                 .ml(px(9.))
                 .mr(px(4.)),
             )
             .child(vline(p).debug_selector(|| "stop-divider".into()))
-            .child(btn(p, "save", label("Save"), Save, cx))
-            .child(btn(p, "text-align-start", label("Format"), Format, cx))
-            .child(btn(p, "workflow", label("Explain"), Explain, cx))
+            .child(
+                btn(p, "save", label("Save"), Save, cx)
+                    .debug_selector(|| "query-save".into())
+                    .tooltip(tip(
+                        p,
+                        if mac {
+                            "Save query  ⌘S"
+                        } else {
+                            "Save query  Ctrl+S"
+                        },
+                    )),
+            )
+            .child(
+                btn(p, "text-align-start", label("Format"), Format, cx)
+                    .debug_selector(|| "query-format".into())
+                    .tooltip(tip(p, "Format SQL")),
+            )
+            .child(
+                btn(p, "workflow", label("Explain"), Explain, cx)
+                    .debug_selector(|| "query-explain".into())
+                    .tooltip(tip(p, "Show query execution plan")),
+            )
             .child(
                 toggle_btn(
                     p,
@@ -779,12 +854,24 @@ impl Workspace {
                     cx,
                 )
                 .debug_selector(|| "sql-find".into())
-                .tooltip(move |_, cx| cx.new(|_| Tooltip(p, "Find in SQL")).into()),
+                .tooltip(tip(
+                    p,
+                    if mac {
+                        "Find in SQL  ⌘F"
+                    } else {
+                        "Find in SQL  Ctrl+F"
+                    },
+                )),
             )
             .child(
-                btn(p, "file-braces", "", SqlEdit(editor::Cmd::Snippets), cx)
-                    .debug_selector(|| "sql-snippets".into())
-                    .tooltip(move |_, cx| cx.new(|_| Tooltip(p, "SQL snippets")).into()),
+                icon_btn(
+                    p,
+                    "file-braces",
+                    "SQL snippets",
+                    SqlEdit(editor::Cmd::Snippets),
+                    cx,
+                )
+                .debug_selector(|| "sql-snippets".into()),
             )
             .child(
                 toggle_btn(
@@ -795,7 +882,8 @@ impl Workspace {
                     self.tab().assistant.is_some(),
                     cx,
                 )
-                .debug_selector(|| "query-ai".into()),
+                .debug_selector(|| "query-ai".into())
+                .tooltip(tip(p, "SQL Assistant")),
             )
             .child(vline(p))
             .child(self.transaction(compact, cx))
@@ -827,6 +915,7 @@ impl Workspace {
     }
     pub(super) fn transaction(&self, compact: bool, cx: &Cx) -> Stateful<Div> {
         let tx = self.tab_in_transaction(self.tab());
+        let p = self.theme;
         btn(
             self.theme,
             "git-branch",
@@ -841,6 +930,14 @@ impl Workspace {
             cx,
         )
         .debug_selector(|| "transaction-trigger".into())
+        .tooltip(tip(
+            p,
+            if tx {
+                "Commit or roll back transaction"
+            } else {
+                "Transaction options"
+            },
+        ))
         .when(tx, |d| d.text_color(rgb(0xf7b64c)))
         .child(icon("chevron-down", 12., self.theme.dim))
     }
@@ -1219,7 +1316,11 @@ impl Workspace {
                     .flex_none()
                     .pr(px(12.))
                     .child(drag_area())
-                    .child(btn(p, "panel-left", "", Sidebar, cx).id("hide-sidebar")),
+                    .child(
+                        icon_btn(p, "panel-left", "Hide sidebar", Sidebar, cx)
+                            .id("hide-sidebar")
+                            .debug_selector(|| "hide-sidebar".into()),
+                    ),
             )
             .child(
                 row()
@@ -1238,7 +1339,12 @@ impl Workspace {
                     .child(gap().h_full().child(self.search.clone()))
                     .when_else(
                         search,
-                        |d| d.child(btn(p, "x", "", ClearSearch, cx).id("clear-search")),
+                        |d| {
+                            d.child(
+                                icon_btn(p, "x", "Clear search", ClearSearch, cx)
+                                    .id("clear-search"),
+                            )
+                        },
                         |d| d.child(div().text_size(px(11.)).text_color(p.dim).child("⌘ K")),
                     ),
             )
@@ -1254,9 +1360,21 @@ impl Workspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Connections")
                         .child(gap())
-                        .child(btn(p, "folder-plus", "", Group, cx).id("new-group"))
-                        .child(btn(p, "chevrons-down-up", "", Collapse, cx).id("collapse-tree"))
-                        .child(btn(p, "plus", "", NewConnection, cx).id("add-connection")),
+                        .child(
+                            icon_btn(p, "folder-plus", "New connection group", Group, cx)
+                                .id("new-group")
+                                .debug_selector(|| "new-group".into()),
+                        )
+                        .child(
+                            icon_btn(p, "chevrons-down-up", "Collapse all", Collapse, cx)
+                                .id("collapse-tree")
+                                .debug_selector(|| "collapse-tree".into()),
+                        )
+                        .child(
+                            icon_btn(p, "plus", "New connection", NewConnection, cx)
+                                .id("add-connection")
+                                .debug_selector(|| "add-connection".into()),
+                        ),
                     Node::Root,
                     cx,
                 ),
@@ -1285,9 +1403,15 @@ impl Workspace {
                     ))
                     .child(gap().truncate().child(status))
                     .child(
-                        btn(p, "settings-2", "", Info(self.tab().target.profile), cx)
-                            .id("connection-info")
-                            .debug_selector(|| "connection-info".into()),
+                        icon_btn(
+                            p,
+                            "settings-2",
+                            "Connection info",
+                            Info(self.tab().target.profile),
+                            cx,
+                        )
+                        .id("connection-info")
+                        .debug_selector(|| "connection-info".into()),
                     ),
             )
     }

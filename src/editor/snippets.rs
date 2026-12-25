@@ -130,12 +130,24 @@ impl Workspace {
                                 .id(("insert-snippet", i)),
                         )
                         .child(
-                            btn(p, "pencil", "", SqlEdit(EditSnippet(Some(key.clone()))), cx)
-                                .id(("edit-snippet", i)),
+                            ui::icon_btn(
+                                p,
+                                "pencil",
+                                "Edit snippet",
+                                SqlEdit(EditSnippet(Some(key.clone()))),
+                                cx,
+                            )
+                            .id(("edit-snippet", i)),
                         )
                         .child(
-                            btn(p, "trash", "", SqlEdit(DeleteSnippet(key.clone())), cx)
-                                .id(("delete-snippet", i)),
+                            ui::icon_btn(
+                                p,
+                                "trash",
+                                "Delete snippet",
+                                SqlEdit(DeleteSnippet(key.clone())),
+                                cx,
+                            )
+                            .id(("delete-snippet", i)),
                         ),
                 );
             }

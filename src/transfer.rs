@@ -678,11 +678,20 @@ impl Workspace {
                         .border_t_1()
                         .border_color(p.grid)
                         .child(hit(
-                            row().w(px(65.)).h_full().pl(px(17.)).child(ui::checkbox(
-                                p,
-                                !t.skip.contains(&i),
-                                false,
-                            )),
+                            row()
+                                .id(("include-column", i))
+                                .w(px(65.))
+                                .h_full()
+                                .pl(px(17.))
+                                .tooltip(ui::tip(
+                                    p,
+                                    if t.skip.contains(&i) {
+                                        "Include column"
+                                    } else {
+                                        "Exclude column"
+                                    },
+                                ))
+                                .child(ui::checkbox(p, !t.skip.contains(&i), false)),
                             Panel(Include(Some(i))),
                             cx,
                         ))

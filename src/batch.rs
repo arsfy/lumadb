@@ -218,10 +218,10 @@ impl Workspace {
                     .debug_selector(|| "batch-edit".into()),
             )
             .child(btn(p, "trash", "Delete", action(Cmd::Delete), cx))
-            .child(btn(
+            .child(ui::icon_btn(
                 p,
                 "undo-2",
-                "",
+                "Undo changes to selected rows",
                 if b.selected.iter().any(|r| b.pending.contains_key(r)) {
                     Batch(Cmd::Undo)
                 } else {

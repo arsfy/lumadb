@@ -5369,3 +5369,174 @@ fn sql_editor_multi_cursor_composition(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-z");
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).value, "x, x"));
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sql_find_first_row_stays_in_place(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Open("Test".into(), "SELECT 1;\n".repeat(12)));
+    for width in [900., 1380.] {
+        cx.simulate_resize(gpui::size(px(width), px(802.)));
+        cx.run_until_parked();
+        let bottom = bounds(cx, "sql-editor").bottom();
+        click_control(cx, "sql-find");
+        let input = bounds(cx, "find-input");
+        let toggle = bounds(cx, "find-toggle-replace");
+        for _ in 0..2 {
+            click_control(cx, "find-toggle-replace");
+            assert_eq!(bounds(cx, "find-input"), input);
+            assert_eq!(bounds(cx, "find-toggle-replace"), toggle);
+            assert_eq!(bounds(cx, "replace-input").left(), input.left());
+            assert_eq!(bounds(cx, "sql-editor").bottom(), bottom);
+            click_control(cx, "find-toggle-replace");
+            assert_eq!(bounds(cx, "find-input"), input);
+            assert!(cx.debug_bounds("replace-input").is_none());
+        }
+        cx.simulate_input("SELECT");
+        assert_eq!(bounds(cx, "find-input"), input);
+        perform(&view, cx, SqlEdit(crate::editor::Cmd::Regex));
+        cx.simulate_input("(");
+        assert_eq!(bounds(cx, "find-input"), input);
+        cx.simulate_keystrokes("escape");
+    }
+}
+
+#[cfg(debug_assertions)]
+fn assert_button_tip(cx: &mut VisualTestContext, id: &'static str, tip: &'static str) {
+    let button = bounds(cx, id);
+    cx.simulate_mouse_move(button.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    bounds(cx, tip);
+    assert_eq!(bounds(cx, id), button);
+    cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(tip).is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sql_toolbar_buttons_show_tips_in_compact_and_full_layouts(root: &mut TestAppContext) {
+    let (_view, cx) = root.add_window_view(Workspace::with_fixtures);
+    let mac = cfg!(target_os = "macos");
+    for width in [900., 1380.] {
+        cx.simulate_resize(gpui::size(px(width), px(802.)));
+        cx.run_until_parked();
+        for (id, tip) in [
+            (
+                "run-query",
+                if mac {
+                    "tooltip-Run query  ⌘Enter"
+                } else {
+                    "tooltip-Run query  Ctrl+Enter"
+                },
+            ),
+            ("run-menu", "tooltip-Run options"),
+            ("stop-query", "tooltip-Stop query"),
+            (
+                "query-save",
+                if mac {
+                    "tooltip-Save query  ⌘S"
+                } else {
+                    "tooltip-Save query  Ctrl+S"
+                },
+            ),
+            ("query-format", "tooltip-Format SQL"),
+            ("query-explain", "tooltip-Show query execution plan"),
+            (
+                "sql-find",
+                if mac {
+                    "tooltip-Find in SQL  ⌘F"
+                } else {
+                    "tooltip-Find in SQL  Ctrl+F"
+                },
+            ),
+            ("sql-snippets", "tooltip-SQL snippets"),
+            ("query-ai", "tooltip-SQL Assistant"),
+            ("transaction-trigger", "tooltip-Transaction options"),
+        ] {
+            assert_button_tip(cx, id, tip);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn workspace_and_table_icon_tips(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(830.), px(760.)));
+    cx.run_until_parked();
+    for (id, tip) in [
+        ("new-table-button", "tooltip-New Table"),
+        ("hide-sidebar", "tooltip-Hide sidebar"),
+        ("new-group", "tooltip-New connection group"),
+        ("collapse-tree", "tooltip-Collapse all"),
+        ("add-connection", "tooltip-New connection"),
+        ("connection-info", "tooltip-Connection info"),
+        ("close-tab-0", "tooltip-Close tab"),
+    ] {
+        assert_button_tip(cx, id, tip);
+    }
+    perform(&view, cx, Switch(1));
+    for (id, tip) in [
+        ("view-Structure", "tooltip-Structure"),
+        ("filter-trigger", "tooltip-Filter by column"),
+        ("sort-trigger", "tooltip-Sort rows"),
+        ("columns-trigger", "tooltip-Show or hide columns"),
+        ("search-trigger", "tooltip-Search all columns"),
+        ("export-results", "tooltip-Export results"),
+        ("log-toggle", "tooltip-Show executed SQL"),
+    ] {
+        assert_button_tip(cx, id, tip);
+    }
+    click_control(cx, "sort-trigger");
+    assert_button_tip(cx, "sort-0", "tooltip-Sort ascending");
+    assert_button_tip(cx, "sort-1", "tooltip-Sort descending");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    click_control(cx, "search-trigger");
+    assert_button_tip(cx, "search-trigger", "tooltip-Clear filters");
+    click_control(cx, "search-trigger");
+    click_control(cx, "log-toggle");
+    assert_button_tip(cx, "log-toggle", "tooltip-Hide executed SQL");
+    click_control(cx, "view-Structure");
+    assert_button_tip(cx, "structure-reset-widths", "tooltip-Reset column widths");
+    click_control(cx, "view-Data");
+    cx.simulate_resize(gpui::size(px(1326.), px(802.)));
+    cx.run_until_parked();
+    for (id, tip) in [
+        ("row-action-0", "tooltip-Add row"),
+        ("row-action-1", "tooltip-Save row changes"),
+        ("grid-refresh-cw", "tooltip-Refresh data"),
+        ("grid-chevrons-left", "tooltip-First page"),
+        ("grid-chevron-right", "tooltip-Next page"),
+    ] {
+        assert_button_tip(cx, id, tip);
+    }
+    click_control(cx, "inspect-toggle");
+    assert_button_tip(cx, "inspect-next", "tooltip-Next row");
+    assert_button_tip(cx, "inspect-copy-0", "tooltip-Copy value");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn picker_and_settings_icon_tips(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    perform(&view, cx, Inline(0, 5));
+    perform(&view, cx, CellValue(Some("2024-01-31 12:59:35.020".into())));
+    assert_button_tip(cx, "month-chevron-right", "tooltip-Next month");
+    assert_button_tip(cx, "clock-1-chevron-up", "tooltip-Increase minute");
+    perform(&view, cx, Cancel);
+    perform(&view, cx, Preferences);
+    assert_button_tip(cx, "prefs-close", "tooltip-Close settings");
+    click_control(cx, "pref-4");
+    click_control(cx, "ai-enabled");
+    assert_button_tip(cx, "toggle-secret-1", "tooltip-Show API key");
+    click_control(cx, "toggle-secret-1");
+    assert_button_tip(cx, "toggle-secret-1", "tooltip-Hide API key");
+}

@@ -263,13 +263,23 @@ impl Dialog {
             })
             .child(gap().h_full().child(f.clone()))
             .when(password, |r| {
-                r.child(btn(
-                    p,
-                    if f.read(cx).masked { "eye" } else { "eye-off" },
-                    "",
-                    Panel(Password(i)),
-                    cx,
-                ))
+                let masked = f.read(cx).masked;
+                let hint = match (matches!(self.kind, Form::Prefs(_)), masked) {
+                    (true, true) => "Show API key",
+                    (true, false) => "Hide API key",
+                    (false, true) => "Show password",
+                    (false, false) => "Hide password",
+                };
+                r.child(
+                    ui::icon_btn(
+                        p,
+                        if masked { "eye" } else { "eye-off" },
+                        hint,
+                        Panel(Password(i)),
+                        cx,
+                    )
+                    .debug_selector(|| format!("toggle-secret-{i}")),
+                )
             });
         self.labeled(i, div().child(box_element))
     }
@@ -481,7 +491,10 @@ impl Workspace {
                     .gap(px(8.))
                     .px(px(8.))
                     .child(hit(
-                        dot(rgb(0xff6059), 12.).debug_selector(|| "prefs-close".into()),
+                        dot(rgb(0xff6059), 12.)
+                            .id("prefs-close")
+                            .tooltip(ui::tip(p, "Close settings"))
+                            .debug_selector(|| "prefs-close".into()),
                         Cancel,
                         cx,
                     ))
@@ -835,8 +848,14 @@ impl Workspace {
                     ),
             )
             .child(
-                btn(p, "copy", "", Copy(d.error.clone()), cx)
-                    .debug_selector(|| "copy-connection-error".into()),
+                ui::icon_btn(
+                    p,
+                    "copy",
+                    "Copy connection error",
+                    Copy(d.error.clone()),
+                    cx,
+                )
+                .debug_selector(|| "copy-connection-error".into()),
             )
     }
     fn connection(&self, d: &Dialog, height: f32, cx: &Cx) -> Div {
@@ -875,7 +894,7 @@ impl Workspace {
                     ))
                     .child(vline(p))
                 })
-                .child(btn(p, "x", "", Cancel, cx)),
+                .child(ui::icon_btn(p, "x", "Close", Cancel, cx)),
             cx,
         );
         let mut footer = row()
@@ -956,10 +975,14 @@ impl Workspace {
                             )
                         })
                         .child(
-                            btn(
+                            ui::icon_btn(
                                 p,
                                 if adding { "x" } else { "folder-plus" },
-                                "",
+                                if adding {
+                                    "Cancel new group"
+                                } else {
+                                    "New connection group"
+                                },
                                 Panel(GroupInput),
                                 cx,
                             )
@@ -1744,6 +1767,11 @@ impl Workspace {
     }
 }
 pub fn heading(p: Theme, d: &Dialog, cx: &Cx) -> Div {
+    let close_hint = if matches!(d.kind, Form::RestoreWorkspace { .. }) {
+        "Start fresh and discard unsaved drafts"
+    } else {
+        "Close"
+    };
     drag(
         row()
             .flex_none()
@@ -1757,7 +1785,7 @@ pub fn heading(p: Theme, d: &Dialog, cx: &Cx) -> Div {
                     .child(d.title.clone()),
             )
             .child(gap())
-            .child(btn(p, "x", "", Cancel, cx)),
+            .child(ui::icon_btn(p, "x", close_hint, Cancel, cx)),
         cx,
     )
 }

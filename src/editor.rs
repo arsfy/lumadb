@@ -215,17 +215,20 @@ impl Workspace {
                     cx.notify()
                 });
             }
-            Regex | Case | ToggleReplace => {
+            ToggleReplace => {
+                if let Some(b) = self.tab_mut().find.as_mut() {
+                    b.replace = !b.replace;
+                    b.needle.read(cx).focus.clone().focus(w, cx);
+                }
+            }
+            Regex | Case => {
                 let Some(b) = self.tab_mut().find.as_mut() else {
                     return;
                 };
-                match cmd {
-                    ToggleReplace => {
-                        b.replace = !b.replace;
-                        b.needle.read(cx).focus.clone().focus(w, cx);
-                    }
-                    Case => b.case = !b.case,
-                    _ => b.regex = !b.regex,
+                if matches!(cmd, Case) {
+                    b.case = !b.case;
+                } else {
+                    b.regex = !b.regex;
                 }
                 self.tab_mut().rescan(true, cx);
             }
@@ -288,60 +291,90 @@ impl Workspace {
             .filter(|&i| f.matches[i] == f.range())
             .map_or(0, |i| i + 1);
         let enable = |cmd| if n == 0 { Noop } else { SqlEdit(cmd) };
+        let line = || row().flex_none().h(px(28.)).gap(px(4.));
         col()
             .flex_none()
             .h(px(b.height()))
             .bg(p.bar)
             .px(px(12.))
-            .gap(px(6.))
-            .justify_center()
+            .pt(px(6.))
+            .gap(px(8.))
             .border_b_1()
             .border_color(p.line)
             .child(
-                row()
-                    .gap(px(4.))
-                    .child(btn(
-                        p,
-                        if b.replace {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        "",
-                        SqlEdit(ToggleReplace),
-                        cx,
-                    ))
-                    .child(field_box(p, &b.needle))
+                line()
+                    .child(
+                        btn(
+                            p,
+                            if b.replace {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            "",
+                            SqlEdit(ToggleReplace),
+                            cx,
+                        )
+                        .debug_selector(|| "find-toggle-replace".into())
+                        .tooltip(ui::tip(
+                            p,
+                            if b.replace {
+                                "Hide replace"
+                            } else {
+                                "Show replace"
+                            },
+                        )),
+                    )
+                    .child(field_box(p, &b.needle).debug_selector(|| "find-input".into()))
                     .child(
                         ui::toggle_btn(p, "", "Aa", SqlEdit(Case), b.case, cx)
-                            .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(p, "Match case")).into()),
+                            .tooltip(ui::tip(p, "Match case")),
                     )
                     .child(
-                        ui::toggle_btn(p, "", ".*", SqlEdit(Regex), b.regex, cx).tooltip(
-                            move |_, cx| cx.new(|_| ui::Tooltip(p, "Regular expression")).into(),
-                        ),
+                        ui::toggle_btn(p, "", ".*", SqlEdit(Regex), b.regex, cx)
+                            .tooltip(ui::tip(p, "Regular expression")),
                     )
                     .child(
                         div()
+                            .id("find-status")
+                            .flex_none()
+                            .w(px(86.))
+                            .text_center()
+                            .truncate()
+                            .when_some(b.error.as_ref(), |d, error| {
+                                d.tooltip(ui::tip(p, error.clone()))
+                            })
                             .text_color(if b.error.is_some() {
                                 rgb(0xe34853)
                             } else {
                                 p.dim
                             })
-                            .max_w(px(200.))
-                            .truncate()
-                            .child(b.error.clone().unwrap_or_else(|| format!("{index} / {n}"))),
+                            .child(if b.error.is_some() {
+                                "Invalid regex".to_owned()
+                            } else {
+                                format!("{index} / {n}")
+                            }),
                     )
-                    .child(btn(p, "arrow-up", "", enable(Step(true)), cx))
-                    .child(btn(p, "arrow-down", "", enable(Step(false)), cx))
-                    .child(btn(p, "x", "", SqlEdit(CloseFind), cx)),
+                    .child(
+                        btn(p, "arrow-up", "", enable(Step(true)), cx)
+                            .tooltip(ui::tip(p, "Previous match  Shift+Enter")),
+                    )
+                    .child(
+                        btn(p, "arrow-down", "", enable(Step(false)), cx)
+                            .tooltip(ui::tip(p, "Next match  Enter")),
+                    )
+                    .child(
+                        btn(p, "x", "", SqlEdit(CloseFind), cx)
+                            .tooltip(ui::tip(p, "Close search  Esc")),
+                    ),
             )
             .when(b.replace, |d| {
                 d.child(
-                    row()
-                        .gap(px(4.))
+                    line()
                         .pl(px(28.))
-                        .child(field_box(p, &b.replacement))
+                        .child(
+                            field_box(p, &b.replacement).debug_selector(|| "replace-input".into()),
+                        )
                         .child(btn(p, "", "Replace", enable(Replace(false)), cx))
                         .child(btn(p, "", "Replace All", enable(Replace(true)), cx)),
                 )

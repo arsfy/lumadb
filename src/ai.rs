@@ -335,10 +335,10 @@ impl Workspace {
                         )
                         .when(cached, |r| {
                             r.child(
-                                btn(
+                                ui::icon_btn(
                                     p,
                                     "refresh-cw",
-                                    "",
+                                    "Refresh model list",
                                     if loading { Noop } else { Panel(AiModels(true)) },
                                     cx,
                                 )

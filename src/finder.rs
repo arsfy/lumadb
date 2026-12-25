@@ -49,7 +49,7 @@ impl Finder {
                     .gap(px(9.))
                     .child(icon("search", 17., p.dim))
                     .child(gap().h_full().child(d.fields[0].1.clone()))
-                    .child(btn(p, "x", "", Cancel, cx)),
+                    .child(ui::icon_btn(p, "x", "Close Quick Open", Cancel, cx)),
             )
             .child(div().h(px(1.)).bg(p.line).my(px(4.)));
         let start = d

@@ -274,11 +274,12 @@ impl Workspace {
                 String::new()
             }))
             .child(
-                btn(p, "settings-2", "", AskAi(Cmd::Configure), cx)
+                ui::icon_btn(p, "settings-2", "AI settings", AskAi(Cmd::Configure), cx)
                     .debug_selector(|| "assistant-settings".into()),
             )
             .child(
-                btn(p, "x", "", AskAi(Cmd::Toggle), cx).debug_selector(|| "assistant-close".into()),
+                ui::icon_btn(p, "x", "Close SQL Assistant", AskAi(Cmd::Toggle), cx)
+                    .debug_selector(|| "assistant-close".into()),
             );
         let mut body = col()
             .absolute()
