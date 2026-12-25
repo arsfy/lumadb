@@ -1838,7 +1838,16 @@ impl Workspace {
             );
         } else if tab.messages || out.cols.is_empty() {
             let (message, sql, color) = if !tab.error.is_empty() {
-                (tab.error.clone(), tab.error_sql.as_str(), rgb(0xe75463))
+                let editor = tab.editor.read(cx);
+                let message = if let Some(r) = &editor.diagnostic {
+                    let before = &editor.value[..r.start];
+                    let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                    format!("Line {line}, column {column} · {}", tab.error)
+                } else {
+                    tab.error.clone()
+                };
+                (message, tab.error_sql.as_str(), rgb(0xe75463))
             } else {
                 (
                     format!("Query completed. {} in {:.1} ms", out.info, out.elapsed),

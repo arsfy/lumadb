@@ -702,6 +702,12 @@ impl Workspace {
                 for (label, key) in [
                     ("Run query", "⌘ Enter"),
                     ("New query", "⌘ J"),
+                    ("Find / Replace in SQL", "⌘ F / ⌥ ⌘ F"),
+                    ("Next / Previous match", "Enter / ⇧ Enter"),
+                    ("Add next occurrence", "⌘ D"),
+                    ("Add or remove cursor", "⌥ Click"),
+                    ("Jump to matching bracket", "⇧ ⌘ \\"),
+                    ("Expand SQL snippet", "Tab"),
                     ("Save query or review changes", "⌘ S"),
                     ("Search objects", "⌘ K"),
                     ("Quick open", "⌘ P"),
@@ -729,7 +735,12 @@ impl Workspace {
                             ),
                     );
                 }
-                body = body.child(list);
+                body = body.min_h_0().child(
+                    col()
+                        .id("shortcut-scroll")
+                        .overflow_y_scroll()
+                        .child(list.flex_none()),
+                );
             }
         }
         row()
@@ -1406,6 +1417,10 @@ impl Workspace {
             )
         };
         match &d.kind {
+            Form::DeleteSnippet(name) => {
+                danger = true;
+                body = body.child(format!("Delete snippet “{name}”?"));
+            }
             Form::Reconnect(targets) => {
                 danger = false;
                 cancel = "Stay Offline";
@@ -1649,6 +1664,7 @@ impl Workspace {
         let closing = self.dialog.is_none();
         let opacity = d.opacity.clone();
         let content = match d.kind {
+            Form::Snippets | Form::Snippet(_) => self.snippet_view(d, cx),
             Form::Finder(ref finder) => finder.view(d, self.theme, cx),
             Form::Prefs(_) => self.preferences(d, cx),
             Form::SoftwareUpdate => self.update_dialog(d, cx),

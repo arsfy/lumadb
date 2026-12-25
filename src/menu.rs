@@ -329,6 +329,9 @@ impl Workspace {
                             entry("Explain", enabled(ready, Explain)),
                         ],
                         vec![
+                            entry("Find…", SqlEdit(editor::Cmd::Find(false))),
+                            entry("Replace…", SqlEdit(editor::Cmd::Find(true))),
+                            entry("SQL Snippets…", SqlEdit(editor::Cmd::Snippets)),
                             entry("Complete SQL", CompleteSql),
                             entry("Format SQL", enabled(!f.value.trim().is_empty(), Format)),
                             entry("Save Query…", Save),

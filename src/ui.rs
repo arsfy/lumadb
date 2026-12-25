@@ -668,7 +668,7 @@ impl Workspace {
         let run_radius = px(5.);
         let profile = self.profile();
         let t = &self.tab().target;
-        let compact = width < 920. || profile.kind == "PostgreSQL" && width < 1040.;
+        let compact = width < 980. || profile.kind == "PostgreSQL" && width < 1100.;
         let label = |s: &'static str| if compact { "" } else { s };
         let pick = |id: &'static str, glyph: AnyElement, title: &str, value: &str, a| {
             hit(
@@ -769,6 +769,23 @@ impl Workspace {
             .child(btn(p, "save", label("Save"), Save, cx))
             .child(btn(p, "text-align-start", label("Format"), Format, cx))
             .child(btn(p, "workflow", label("Explain"), Explain, cx))
+            .child(
+                toggle_btn(
+                    p,
+                    "search",
+                    "",
+                    SqlEdit(editor::Cmd::Find(false)),
+                    self.tab().find.is_some(),
+                    cx,
+                )
+                .debug_selector(|| "sql-find".into())
+                .tooltip(move |_, cx| cx.new(|_| Tooltip(p, "Find in SQL")).into()),
+            )
+            .child(
+                btn(p, "file-braces", "", SqlEdit(editor::Cmd::Snippets), cx)
+                    .debug_selector(|| "sql-snippets".into())
+                    .tooltip(move |_, cx| cx.new(|_| Tooltip(p, "SQL snippets")).into()),
+            )
             .child(
                 toggle_btn(
                     p,
@@ -1321,18 +1338,24 @@ impl Render for Workspace {
         } else {
             if sql && !tab.expanded {
                 let editor = tab.editor.clone();
-                if editor.read(cx).size != self.settings.font {
+                let dialect = sql::Dialect::for_engine(&self.profile().kind);
+                if editor.read(cx).size != self.settings.font || editor.read(cx).dialect != dialect
+                {
                     editor.update(cx, |f, cx| {
                         f.size = self.settings.font;
+                        f.set_dialect(dialect);
                         cx.notify()
                     })
                 }
                 main = main
                     .child(self.querybar(avail, cx))
+                    .when_some(tab.find.as_ref(), |d, b| d.child(self.find_view(b, cx)))
                     .child(context(
                         div()
                             .debug_selector(|| "sql-editor".into())
-                            .h(px(editor_height))
+                            .h(px((editor_height
+                                - tab.find.as_ref().map_or(0., editor::FindBar::height))
+                            .max(54.)))
                             .w_full()
                             .flex_none()
                             .child(editor),
@@ -1383,6 +1406,7 @@ impl Render for Workspace {
             .line_height(px(16.))
             .whitespace_nowrap()
             .capture_key_down(cx.listener(Self::assistant_key))
+            .capture_key_down(cx.listener(Self::editor_key))
             .capture_key_down(cx.listener(Self::completion_key))
             .when_else(
                 self.menu.is_some(),

@@ -47,6 +47,12 @@ fn exercise(provider: usize) -> Result<()> {
         .with_context(|| sql.to_string())
     };
     assert!(db.catalog()?.tables.is_empty());
+    let invalid = "SELECT '水',\n FROM nowhere";
+    let err = exec(&db, invalid).err().expect("incomplete projection");
+    let dialect = crate::sql::Dialect::for_engine(&p.kind);
+    let marked = crate::sql::diagnostic::range(&err, invalid, dialect)
+        .unwrap_or_else(|| panic!("missing error position {err:?}"));
+    assert_eq!(&invalid[marked], "FROM");
     if pg {
         use schema::{COL, Prop::*};
         db.write(

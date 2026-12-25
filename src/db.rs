@@ -383,7 +383,7 @@ pub fn statement_start(mut text: &str) -> &str {
 pub type Row = Vec<Option<String>>;
 pub struct BatchFailure {
     pub completed: Vec<Output>,
-    cause: anyhow::Error,
+    pub(crate) cause: anyhow::Error,
 }
 impl std::fmt::Display for BatchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

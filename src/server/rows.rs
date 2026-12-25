@@ -221,7 +221,12 @@ impl Server {
                 }
             }
             count_sql.push_str(&format!("SELECT count(*) {source}"));
-            let result = self.run(&count_sql, &cancel)?;
+            let result = self.run(&count_sql, &cancel).map_err(|e| {
+                let offset = e.downcast_ref::<WireFailure>().and_then(|f| {
+                    sql::diagnostic::remote_offset(&f.cause, &count_sql, sql, f.completed.len())
+                });
+                sql::diagnostic::located(e, offset)
+            })?;
             let n: usize = result.first()?.parse()?;
             let mut parts = result.previous.into_iter();
             if let Some(fields) = parts.next() {
@@ -274,10 +279,19 @@ impl Server {
             Err(error) => {
                 return Err(match error.downcast::<WireFailure>() {
                     Ok(failure) => {
+                        let offset = sql::diagnostic::remote_offset(
+                            &failure.cause,
+                            &executed,
+                            sql,
+                            failure.completed.len(),
+                        );
                         let spans = sql::statements(sql, dialect);
                         let outputs =
                             self.completed_results(failure.completed, sql, &spans, &page, false);
-                        db::batch_error(failure.cause.into(), outputs)
+                        sql::diagnostic::located(
+                            db::batch_error(failure.cause.into(), outputs),
+                            offset,
+                        )
                     }
                     Err(e) => e,
                 });

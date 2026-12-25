@@ -419,6 +419,8 @@ impl Workspace {
             ensure!(!name.is_empty(), "Enter a name")
         }
         match &d.kind {
+            Form::Snippets => self.editor_action(editor::Cmd::EditSnippet(None), w, cx),
+            Form::Snippet(_) | Form::DeleteSnippet(_) => self.save_snippet(d, w, cx)?,
             Form::Reconnect(targets) => self.resume_connections(targets, cx),
             Form::BatchValue(_) => self.stage_value(d, cx)?,
             Form::BatchDelete => self.apply_batch(w, cx)?,

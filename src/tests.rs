@@ -5102,3 +5102,216 @@ fn parallel_tabs_never_fork_an_in_memory_sqlite_database(root: &mut TestAppConte
     perform(&view, cx, Run);
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().data.visible(0, 0), "42"));
 }
+
+#[gpui::test]
+fn sql_editor_regex_replace_and_undo(cx: &mut TestAppContext) {
+    use crate::editor::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, NewQuery);
+    let sql = "select 水1, 水2, 水3";
+    cx.simulate_input(sql);
+    cx.simulate_keystrokes("ctrl-h");
+    perform(&view, cx, SqlEdit(Cmd::Regex));
+    cx.simulate_input("水(");
+    cx.update(|_, cx| assert!(view.read(cx).tab().editor.read(cx).matches.is_empty()));
+    cx.simulate_input("[0-9])");
+    cx.update(|_, cx| {
+        let f = view.read(cx).tab().editor.read(cx);
+        assert_eq!(f.matches.len(), 3);
+        assert_eq!(f.selection(), "水1");
+    });
+    cx.simulate_keystrokes("enter tab");
+    cx.simulate_input("col_$1");
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, cx| {
+        let f = view.read(cx).tab().editor.read(cx);
+        assert_eq!(f.value, "select 水1, col_2, 水3");
+        assert_eq!(f.selection(), "水3");
+    });
+    cx.simulate_keystrokes("ctrl-enter escape");
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).tab().editor.read(cx).value,
+            "select col_1, col_2, col_3"
+        )
+    });
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).value, sql));
+}
+
+#[gpui::test]
+fn sql_editor_multi_cursor_and_graphemes(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, NewQuery);
+    cx.simulate_input("水 + 水 + 水");
+    cx.simulate_keystrokes("ctrl-home ctrl-d ctrl-d ctrl-d");
+    cx.simulate_input("新值");
+    let value = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.read(cx).tab().editor.read(cx).value.clone())
+    };
+    assert_eq!(value(cx), "新值 + 新值 + 新值");
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(value(cx), "新 + 新 + 新");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(value(cx), "新值 + 新值 + 新值");
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    assert_eq!(value(cx), "水 + 水 + 水");
+    cx.simulate_input("id");
+    assert_eq!(value(cx), "id + id + id");
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input("3");
+    assert_eq!(value(cx), "id + id + id3");
+}
+
+#[gpui::test]
+fn sql_editor_snippets_library_and_expansion(cx: &mut TestAppContext) {
+    use crate::editor::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, NewQuery);
+    perform(&view, cx, SqlEdit(Cmd::Snippets));
+    perform(&view, cx, Submit);
+    cx.simulate_input("qq");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("SELECT 42");
+    cx.simulate_keystrokes("ctrl-s");
+    cx.update(|_, cx| assert_eq!(view.read(cx).settings.snippets["qq"], "SELECT 42"));
+    perform(&view, cx, SqlEdit(Cmd::InsertSnippet("qq".into())));
+    cx.simulate_keystrokes("ctrl-a q q tab");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).value, "SELECT 42"));
+    cx.simulate_keystrokes("ctrl-z");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).value, "qq"));
+    perform(&view, cx, SqlEdit(Cmd::DeleteSnippet("qq".into())));
+    perform(&view, cx, Submit);
+    cx.update(|_, cx| assert!(view.read(cx).settings.snippets.is_empty()));
+}
+
+#[gpui::test]
+fn sql_editor_error_marks_and_clears(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, NewQuery);
+    let sql = "SELECT '水';\nSELECT 1 FRM abc;";
+    cx.simulate_input(sql);
+    for action in [RunCurrent, RunAll] {
+        perform(&view, cx, action);
+        cx.update(|_, cx| {
+            let t = view.read(cx).tab();
+            let f = t.editor.read(cx);
+            assert!(!t.error.is_empty());
+            let r = f
+                .diagnostic
+                .clone()
+                .unwrap_or_else(|| panic!("{}", t.error));
+            assert_eq!(r.start, sql.find("abc").unwrap());
+            assert_eq!(&sql[r], "abc");
+        });
+    }
+    cx.simulate_input("a");
+    cx.update(|_, cx| assert!(view.read(cx).tab().editor.read(cx).diagnostic.is_none()));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sql_editor_mouse_cursors_fold_and_find(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, NewQuery);
+    cx.simulate_input("SELECT (\n42\n);\nSELECT 1;");
+    cx.run_until_parked();
+    let b = bounds(cx, "sql-editor");
+    let gutter = point(b.left() + px(45.), b.top() + px(16.));
+    let second = point(b.left() + px(55.), b.top() + px(36.));
+    cx.simulate_click(gutter, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_click(second, Modifiers::default());
+    cx.update(|_, cx| {
+        let f = view.read(cx).tab().editor.read(cx);
+        assert_eq!(&f.value[f.cursor..], "SELECT 1;");
+    });
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("42");
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).selection(), "42"));
+    cx.simulate_click(second, Modifiers::default());
+    cx.simulate_click(
+        point(second.x, b.top() + px(16.)),
+        Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+    );
+    cx.simulate_input("x");
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).tab().editor.read(cx).value,
+            "xSELECT (\nx42\n);\nSELECT 1;"
+        )
+    });
+}
+
+#[gpui::test]
+fn sql_editor_zero_width_and_literal_replacements(cx: &mut TestAppContext) {
+    use crate::editor::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, NewQuery);
+    cx.simulate_input("A.\na.");
+    cx.simulate_keystrokes("ctrl-h");
+    cx.simulate_input("a.");
+    perform(&view, cx, SqlEdit(Cmd::Case));
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("$1");
+    cx.simulate_keystrokes("ctrl-enter escape");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).value, "A.\n$1"));
+    cx.simulate_keystrokes("ctrl-home ctrl-h");
+    perform(&view, cx, SqlEdit(Cmd::Regex));
+    cx.simulate_input("^");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("--");
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, cx| {
+        let f = view.read(cx).tab().editor.read(cx);
+        assert_eq!(f.value, "--A.\n$1");
+        assert_eq!(f.cursor, 5);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).value, "--A.\n--$1"));
+}
+
+#[gpui::test]
+fn sql_editor_bracket_navigation(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, NewQuery);
+    let sql = "(SELECT ')', (2))";
+    cx.simulate_input(sql);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-home ctrl-shift-\\");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).cursor, sql.len() - 1));
+}
+
+#[gpui::test]
+fn sql_editor_multi_cursor_composition(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, NewQuery);
+    cx.simulate_input("x, x");
+    cx.simulate_keystrokes("ctrl-home ctrl-d ctrl-d");
+    cx.update(|w, cx| {
+        let field = view.read(cx).tab().editor.clone();
+        field.update(cx, |f, cx| {
+            f.replace_and_mark_text_in_range(None, "s", Some(1..1), w, cx);
+            f.replace_and_mark_text_in_range(None, "shui", Some(4..4), w, cx);
+            assert_eq!(f.value, "shui, shui");
+            assert_eq!(f.marked_text_range(w, cx), Some(6..10));
+            f.replace_text_in_range(Some(6..10), "水", w, cx);
+            assert_eq!(f.value, "水, 水");
+        });
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).value, "x, x"));
+}

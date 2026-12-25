@@ -1,6 +1,8 @@
 //! Lex only for editor boundaries and suggestions. Run All passes the original
 //! script to the driver's native batch implementation.
+pub mod diagnostic;
 mod scope;
+pub mod structure;
 #[cfg(test)]
 mod tests;
 use std::ops::Range;
@@ -129,6 +131,10 @@ fn dollar_tag(text: &str) -> Option<&str> {
 }
 
 pub fn statements(sql: &str, d: Dialect) -> Vec<Range<usize>> {
+    statement_spans(sql, d, tokens(sql, d))
+}
+
+fn statement_spans(sql: &str, d: Dialect, tokens: Vec<Token>) -> Vec<Range<usize>> {
     let mut out = vec![];
     let mut start = 0;
     let mut code = false;
@@ -136,7 +142,7 @@ pub fn statements(sql: &str, d: Dialect) -> Vec<Range<usize>> {
     let mut routine = false;
     let mut depth = 0usize;
     let mut after_end = false;
-    for t in tokens(sql, d) {
+    for t in tokens {
         if t.kind == Kind::Comment {
             continue;
         }
@@ -186,6 +192,7 @@ pub fn statements(sql: &str, d: Dialect) -> Vec<Range<usize>> {
     out
 }
 
+#[cfg(test)]
 pub fn current(sql: &str, cursor: usize, d: Dialect) -> Option<&str> {
     Some(&sql[current_range(sql, cursor, d)?])
 }
@@ -254,6 +261,7 @@ fn identifier(text: &str, d: Dialect) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn complete(
     sql: &str,
     at: usize,
@@ -261,6 +269,17 @@ pub fn complete(
     schema: &crate::Schema,
     namespace: &str,
     explicit: bool,
+) -> Option<Completion> {
+    complete_with_snippets(sql, at, d, schema, namespace, explicit, &Default::default())
+}
+pub fn complete_with_snippets(
+    sql: &str,
+    at: usize,
+    d: Dialect,
+    schema: &crate::Schema,
+    namespace: &str,
+    explicit: bool,
+    snippets: &std::collections::BTreeMap<String, String>,
 ) -> Option<Completion> {
     if !sql.is_char_boundary(at) || (!explicit && sql.len() > 256_000) {
         return None;
@@ -391,6 +410,13 @@ pub fn complete(
             });
         }
     };
+    if qualifier.is_none() {
+        for (key, body) in snippets {
+            if matches(key) {
+                add(key, "Snippet", body.clone())
+            }
+        }
+    }
     let target = qualifier.as_deref();
     let schema_prefix = target
         .filter(|q| {

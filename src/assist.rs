@@ -41,6 +41,7 @@ impl Workspace {
             sql::Dialect::My => &tab.target.db,
         }
         .to_owned();
+        let snippets = self.settings.snippets.clone();
         let snapshot = self.session().map(|s| s.schema.clone());
         self.completion_task = Some(cx.spawn(async move |view, cx| {
             if !explicit {
@@ -59,7 +60,11 @@ impl Workspace {
             let schema = snapshot.clone().unwrap_or_default();
             let result = cx
                 .background_executor()
-                .spawn(async move { sql::complete(&text, at, dialect, &schema, &ns, explicit) })
+                .spawn(async move {
+                    sql::complete_with_snippets(
+                        &text, at, dialect, &schema, &ns, explicit, &snippets,
+                    )
+                })
                 .await;
             let _ = view.update(cx, |s, cx| {
                 let t = s.tab();
@@ -87,9 +92,13 @@ impl Workspace {
         if let Some(c) = self.completion.take()
             && let Some(item) = c.items.get(i)
         {
-            self.tab()
-                .editor
-                .update(cx, |f, cx| f.complete(c.range, &item.insert, w, cx));
+            self.tab().editor.update(cx, |f, cx| {
+                if item.detail == "Snippet" {
+                    f.replace_sql(c.range, &item.insert, w, cx)
+                } else {
+                    f.complete(c.range, &item.insert, w, cx)
+                }
+            });
         }
         cx.notify()
     }
@@ -106,7 +115,13 @@ impl Workspace {
             return;
         }
         let k = &e.keystroke;
-        if k.modifiers.control && k.key == "space" {
+        if k.key == "tab"
+            && k.modifiers == Modifiers::default()
+            && self.completion.as_ref().is_none_or(|c| c.index == 0)
+            && self.expand_snippet(w, cx)
+        {
+            self.dismiss_completion();
+        } else if k.modifiers.control && k.key == "space" {
             self.update_completion(true, cx);
         } else if k.key == "escape" && self.completion_task.is_some() {
             self.dismiss_completion();
@@ -175,6 +190,7 @@ impl Workspace {
             }));
         for (i, item) in c.items.iter().enumerate().skip(offset).take(7) {
             let glyph = match item.detail.as_str() {
+                "Snippet" => "file-braces",
                 "Table" | "View" => "table-2",
                 "Keyword" | "Function" => "square-terminal",
                 _ => "columns-3",

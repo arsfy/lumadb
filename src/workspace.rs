@@ -11,6 +11,13 @@ enum RunMode {
     Transaction,
 }
 
+struct EditorOrigin {
+    revision: u64,
+    start: usize,
+    prefix: usize,
+    dialect: sql::Dialect,
+}
+
 impl RunMode {
     fn operation(self, tab: &Tab, page: &Page) -> Operation {
         let tab_id = tab.id;
@@ -193,7 +200,17 @@ impl Workspace {
         .detach();
         cx.notify();
     }
-    fn run(&mut self, sql: String, mut page: Page, mode: RunMode, cx: &mut Cx) {
+    fn run(&mut self, sql: String, page: Page, mode: RunMode, cx: &mut Cx) {
+        self.run_at(sql, page, mode, None, cx)
+    }
+    fn run_at(
+        &mut self,
+        sql: String,
+        mut page: Page,
+        mode: RunMode,
+        origin: Option<EditorOrigin>,
+        cx: &mut Cx,
+    ) {
         if self.tab().batch.is_some() {
             self.toast("Apply or discard the batch first", cx);
             return;
@@ -219,6 +236,13 @@ impl Workspace {
         } else {
             None
         };
+        if origin.is_some() {
+            self.tab().editor.update(cx, |f, cx| {
+                if f.diagnostic.take().is_some() {
+                    cx.notify()
+                }
+            });
+        }
         self.tab_mut().stale = false;
         self.with_database(
             target.clone(),
@@ -364,6 +388,19 @@ impl Workspace {
                         Err(e) => {
                             if mode == RunMode::Editor {
                                 tab.error = e.to_string();
+                                if let Some(origin) = origin
+                                    && tab.editor.read(cx).revision == origin.revision
+                                    && let Some(range) =
+                                        sql::diagnostic::range(&e, &sql, origin.dialect)
+                                    && range.start >= origin.prefix
+                                {
+                                    let start = origin.start + range.start - origin.prefix;
+                                    let end = start + range.len();
+                                    tab.editor.update(cx, |f, cx| {
+                                        f.diagnostic = Some(start..end);
+                                        f.select_sql(start..start, cx);
+                                    });
+                                }
                                 let prior = e
                                     .downcast::<db::BatchFailure>()
                                     .map(|failure| failure.completed)
@@ -584,6 +621,7 @@ impl Workspace {
                     | CloseOthers(_)
                     | RefreshTab(_)
                     | Switch(_)
+                    | SqlEdit(_)
                     | SelectSql
                     | Run
                     | RunAll
@@ -723,6 +761,7 @@ impl Workspace {
                     self.toast(e.to_string(), cx)
                 }
             }
+            SqlEdit(cmd) => self.editor_action(cmd, w, cx),
             Software(cmd) => self.update_action(cmd, w, cx),
             QuickOpen => self.quick_open(w, cx),
             PickObject(i) => self.pick_object(i, w, cx),
@@ -997,16 +1036,16 @@ impl Workspace {
                     return;
                 }
                 let dialect = sql::Dialect::for_engine(&self.profile().kind);
-                let mut sql = match action {
-                    RunAll => field.value.clone(),
-                    RunCurrent => sql::current(&field.value, field.cursor, dialect)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    _ if !field.selection().is_empty() => field.selection().to_owned(),
-                    _ => sql::current(&field.value, field.cursor, dialect)
-                        .unwrap_or_default()
-                        .to_owned(),
+                let range = match action {
+                    RunAll => 0..field.value.len(),
+                    _ if !matches!(action, RunCurrent) && !field.selection().is_empty() => {
+                        field.range()
+                    }
+                    _ => {
+                        sql::current_range(&field.value, field.cursor, dialect).unwrap_or_default()
+                    }
                 };
+                let mut sql = field.value[range.clone()].to_owned();
                 if sql.trim().is_empty() {
                     field.focus.clone().focus(w, cx);
                     self.toast("Enter a query first.", cx);
@@ -1032,7 +1071,13 @@ impl Workspace {
                     request.filters.clone_from(&out.page.filters);
                     request.sort.clone_from(&out.page.sort);
                 }
-                self.run(sql, request, RunMode::Editor, cx)
+                let origin = EditorOrigin {
+                    revision: field.revision,
+                    start: range.start,
+                    prefix: sql.len() - range.len(),
+                    dialect,
+                };
+                self.run_at(sql, request, RunMode::Editor, Some(origin), cx)
             }
             RunMenu => self.popup(vec![
                 ("Run Current Statement".into(), RunCurrent),

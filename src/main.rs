@@ -17,6 +17,7 @@ mod tunnel;
 use driver::Database;
 mod design;
 mod dialogs;
+mod editor;
 mod explorer;
 mod filters;
 mod finder;
@@ -146,6 +147,7 @@ struct Settings {
     #[serde(skip)]
     ai: ai::Config,
     updates: updates::Options,
+    snippets: std::collections::BTreeMap<String, String>,
     profiles: Vec<Profile>,
     groups: Vec<String>,
     table_groups: HashMap<String, std::collections::BTreeMap<String, Vec<String>>>,
@@ -175,6 +177,7 @@ impl Default for Settings {
         Self {
             ai: Default::default(),
             updates: Default::default(),
+            snippets: Default::default(),
             profiles: vec![],
             groups: vec![],
             table_groups: Default::default(),
@@ -214,6 +217,7 @@ struct Tab {
     table: Option<String>,
     editor: Input,
     assistant: Option<ai::query::Assistant>,
+    find: Option<editor::FindBar>,
     history: bool,
     history_status: Option<bool>,
     history_selection: Option<usize>,
@@ -251,6 +255,12 @@ impl Tab {
     ) -> Self {
         let editor = Field::new(cx, sql, "Enter SQL and press ⌘ Enter to run", true);
         if table.is_none() {
+            cx.subscribe(&editor, |s, editor, _: &input::ValueChanged, cx| {
+                if let Some(tab) = s.tabs.iter_mut().find(|t| t.editor == editor) {
+                    tab.rescan(false, cx)
+                }
+            })
+            .detach();
             cx.observe(&editor, move |s, editor, cx| {
                 if s.tab().editor == editor && !s.tab().history {
                     s.update_completion(false, cx);
@@ -271,6 +281,7 @@ impl Tab {
             seek_column: None,
             resume_connection: false,
             assistant: None,
+            find: None,
             history: false,
             history_status: None,
             history_selection: None,
@@ -371,6 +382,7 @@ enum Drag {
 }
 #[derive(Clone)]
 enum Action {
+    SqlEdit(editor::Cmd),
     Software(updates::Cmd),
     Batch(batch::Cmd),
     QuickOpen,
@@ -525,6 +537,9 @@ struct Dialog {
 }
 #[derive(Clone)]
 enum Form {
+    Snippets,
+    Snippet(Option<String>),
+    DeleteSnippet(String),
     SoftwareUpdate,
     Reconnect(Vec<Target>),
     BatchValue(Vec<String>),

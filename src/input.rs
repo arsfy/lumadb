@@ -1,3 +1,4 @@
+mod editor;
 use gpui::prelude::*;
 use gpui::*;
 use regex::Regex;
@@ -43,6 +44,13 @@ impl CaretBlink {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EditKind {
+    Insert,
+    Paste,
+    Delete { backwards: bool, to_start: bool },
+}
+
 pub struct Field {
     pub value: String,
     pub focus: FocusHandle,
@@ -64,8 +72,13 @@ pub struct Field {
     // A masked field paints one ASCII marker per grapheme. Map hit tests
     // back to source byte offsets, not byte offsets in the mask.
     mask_offsets: Vec<usize>,
-    undo: Vec<(String, usize)>,
-    redo: Vec<(String, usize)>,
+    editor: editor::Editor,
+    pub(crate) dialect: crate::sql::Dialect,
+    pub(crate) matches: Vec<Range<usize>>,
+    pub(crate) diagnostic: Option<Range<usize>>,
+    pub(crate) revision: u64,
+    undo: Vec<editor::Snapshot>,
+    redo: Vec<editor::Snapshot>,
 }
 
 impl Field {
@@ -93,12 +106,26 @@ impl Field {
             selecting: false,
             drag_position: None,
             mask_offsets: vec![],
+            editor: Default::default(),
+            dialect: crate::sql::Dialect::Lite,
+            matches: vec![],
+            diagnostic: None,
+            revision: 0,
             undo: vec![],
             redo: vec![],
         })
     }
+    pub(super) fn set_dialect(&mut self, d: crate::sql::Dialect) {
+        if self.dialect != d {
+            self.editor.handles.clear();
+            self.dialect = d;
+            self.editor.syntax = None;
+            self.editor.collapsed.clear()
+        }
+    }
     pub(super) fn can_complete(&self, explicit: bool) -> bool {
         self.sql
+            && self.editor.extra.is_empty()
             && (explicit || self.suggest)
             && self.anchor == self.cursor
             && self.marked.is_none()
@@ -138,6 +165,7 @@ impl Field {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
     }
     pub(super) fn restore_cursor(&mut self, cursor: usize, anchor: usize) {
+        self.editor.extra.clear();
         self.cursor = self.value.floor_char_boundary(cursor.min(self.value.len()));
         self.anchor = self.value.floor_char_boundary(anchor.min(self.value.len()));
         self.reveal = true;
@@ -146,6 +174,7 @@ impl Field {
         self.anchor
     }
     pub fn select_all(&mut self) {
+        self.editor.extra.clear();
         self.anchor = 0;
         self.cursor = self.value.len();
     }
@@ -180,7 +209,8 @@ impl Field {
     pub fn set(&mut self, s: String, cx: &mut Context<Self>) {
         self.end_drag();
         self.value = s;
-        cx.emit(ValueChanged);
+        self.editor = Default::default();
+        self.changed(cx);
         self.suggest = false;
         self.cursor = 0;
         self.anchor = 0;
@@ -268,10 +298,30 @@ impl Field {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
-        let r = range
+        self.apply_edit(range, s, EditKind::Insert, w, cx)
+    }
+    fn apply_edit(
+        &mut self,
+        range: Option<Range<usize>>,
+        s: &str,
+        kind: EditKind,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let snapshot = self.snapshot();
+        if let EditKind::Delete {
+            backwards,
+            to_start,
+        } = kind
+        {
+            let key = if backwards { "backspace" } else { "delete" };
+            self.move_cursors(key, to_start, false, true);
+        }
+        let explicit = range
             .map(|r| self.byte(r.start)..self.byte(r.end))
-            .or(self.marked.take())
-            .unwrap_or(self.range());
+            .or(self.marked.take());
+        let multi = explicit.is_none() && !self.editor.extra.is_empty();
+        let r = explicit.unwrap_or(self.range());
         let s = if self.grid_cell && self.multiline {
             s.to_owned()
         } else if self.multiline {
@@ -282,27 +332,65 @@ impl Field {
         if self.undo.len() >= 80 || self.undo.len() * self.value.len() > 16_000_000 {
             self.undo.remove(0);
         }
-        self.undo.push((self.value.clone(), self.cursor));
+        self.undo.push(snapshot);
         self.redo.clear();
         self.suggest = self.sql && s.chars().count() <= 1;
-        self.value.replace_range(r.clone(), &s);
-        cx.emit(ValueChanged);
-        self.cursor = r.start + s.len();
-        self.anchor = self.cursor;
+        if multi {
+            self.multi_edit(&s, matches!(kind, EditKind::Paste));
+        } else {
+            self.editor.extra.clear();
+            self.value.replace_range(r.clone(), &s);
+            self.cursor = r.start + s.len();
+            self.anchor = self.cursor;
+        }
+        self.changed(cx);
         self.reveal = true;
         w.notify_text_input_changed(&self.focus);
         cx.notify();
-        r.start
-    }
-    fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.is_some() {
-            return;
+        if multi {
+            self.cursor - s.len()
+        } else {
+            r.start
         }
-        self.suggest = false;
-        let key = e.keystroke.key.as_str();
-        let m = e.keystroke.modifiers;
-        let cmd = m.platform || m.control;
-        let pos = self.cursor;
+    }
+    // GPUI reports the marked range for the primary cursor only. Replay each
+    // composition update from the same selections so a commit is one undo step.
+    fn edit_input(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if !self.editor.extra.is_empty() {
+            let target = self.marked.clone().unwrap_or_else(|| self.range());
+            if range.as_ref().is_none_or(|r| *r == self.utf16(target)) {
+                if self.marked.take().is_some()
+                    && let Some(original) = self.undo.pop()
+                {
+                    self.restore(original);
+                }
+                return self.edit(None, text, w, cx);
+            }
+        }
+        self.edit(range, text, w, cx)
+    }
+    fn move_cursors(&mut self, key: &str, cmd: bool, shift: bool, deleting: bool) {
+        let move_one = |(a, c)| {
+            let pos = self.destination(a, c, key, cmd, shift);
+            if deleting {
+                if a == c { (pos, c) } else { (a, c) }
+            } else if shift {
+                (a, pos)
+            } else {
+                (pos, pos)
+            }
+        };
+        let primary = move_one((self.anchor, self.cursor));
+        self.editor.extra = self.editor.extra.iter().copied().map(move_one).collect();
+        (self.anchor, self.cursor) = primary;
+    }
+    fn destination(&self, anchor: usize, pos: usize, key: &str, cmd: bool, shift: bool) -> usize {
         let pre = &self.value[..pos];
         let post = &self.value[pos..];
         let prev = || pre.grapheme_indices(true).next_back().map_or(0, |(i, _)| i);
@@ -318,76 +406,46 @@ impl Field {
                 pos + post.find('\n').unwrap_or(post.len()),
             )
         };
-        let r = self.range();
-        let mut dest = None;
+        let r = anchor.min(pos)..anchor.max(pos);
         match key {
-            "a" if cmd => self.select_all(),
-            "c" | "x" if cmd => {
-                if !r.is_empty() && !self.masked {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.selection().into()));
-                    if key == "x" {
-                        self.edit(None, "", w, cx);
-                    }
-                }
-            }
-            "v" if cmd => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                    self.edit(None, &text, w, cx);
-                }
-            }
-            "z" if cmd => {
-                let (from, to) = if m.shift {
-                    (&mut self.redo, &mut self.undo)
-                } else {
-                    (&mut self.undo, &mut self.redo)
-                };
-                if let Some((s, i)) = from.pop() {
-                    to.push((std::mem::replace(&mut self.value, s), self.cursor));
-                    cx.emit(ValueChanged);
-                    self.cursor = i;
-                    self.anchor = i;
-                    w.notify_text_input_changed(&self.focus);
-                }
-            }
-            "home" if cmd => dest = Some(0),
-            "end" if cmd => dest = Some(self.value.len()),
+            "home" if cmd => 0,
+            "end" if cmd => self.value.len(),
             "left" | "home" => {
-                dest = Some(if cmd || key == "home" {
+                if cmd || key == "home" {
                     start
-                } else if !m.shift && !r.is_empty() {
+                } else if !shift && !r.is_empty() {
                     r.start
                 } else {
                     prev()
-                })
+                }
             }
             "right" | "end" => {
-                dest = Some(if cmd || key == "end" {
+                if cmd || key == "end" {
                     end
-                } else if !m.shift && !r.is_empty() {
+                } else if !shift && !r.is_empty() {
                     r.end
                 } else {
                     next()
-                })
+                }
             }
-            "up" | "down" if self.expanded_cell() => {
-                let lines = self.line_ranges();
+            "up" | "down" if self.expanded_cell() || !self.editor.collapsed.is_empty() => {
+                let mut lines = self.line_ranges();
+                self.filter_folds(&mut lines);
                 let current = lines.partition_point(|r| r.start <= pos) - 1;
                 let col = self.value[start..pos].chars().count();
                 let adjacent = current.checked_add_signed(if key == "up" { -1 } else { 1 });
-                dest = Some(
-                    if let Some(line) = adjacent.and_then(|i| lines.get(i)).filter(|_| !cmd) {
-                        line.start
-                            + self.value[line.clone()]
-                                .chars()
-                                .take(col)
-                                .map(char::len_utf8)
-                                .sum::<usize>()
-                    } else if key == "up" {
-                        0
-                    } else {
-                        self.value.len()
-                    },
-                );
+                if let Some(line) = adjacent.and_then(|i| lines.get(i)).filter(|_| !cmd) {
+                    line.start
+                        + self.value[line.clone()]
+                            .chars()
+                            .take(col)
+                            .map(char::len_utf8)
+                            .sum::<usize>()
+                } else if key == "up" {
+                    0
+                } else {
+                    self.value.len()
+                }
             }
             "up" | "down" if self.multiline => {
                 let col = self.value[start..pos].chars().count();
@@ -402,7 +460,7 @@ impl Field {
                 } else {
                     (end + 1).min(self.value.len())
                 };
-                dest = Some(if key == "up" && (start == 0 || cmd) {
+                if key == "up" && (start == 0 || cmd) {
                     0
                 } else {
                     base + self.value[base..]
@@ -411,17 +469,96 @@ impl Field {
                         .take(col)
                         .map(char::len_utf8)
                         .sum::<usize>()
-                });
+                }
             }
-            "backspace" | "delete" => {
-                if r.is_empty() {
-                    self.anchor = if key == "backspace" {
-                        if cmd { start } else { prev() }
-                    } else {
-                        next()
+            "backspace" => {
+                if cmd {
+                    start
+                } else {
+                    prev()
+                }
+            }
+            "delete" => next(),
+            _ => pos,
+        }
+    }
+    fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
+        self.suggest = false;
+        let key = e.keystroke.key.as_str();
+        let m = e.keystroke.modifiers;
+        let cmd = m.platform || m.control;
+        let r = self.range();
+        match key {
+            "a" if cmd => self.select_all(),
+            "c" | "x" if cmd => {
+                if (!r.is_empty() || !self.editor.extra.is_empty()) && !self.masked {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.selections()
+                            .into_iter()
+                            .map(|r| &self.value[r])
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ));
+                    if key == "x" {
+                        self.edit(None, "", w, cx);
                     }
                 }
-                self.edit(None, "", w, cx);
+            }
+            "v" if cmd => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.apply_edit(None, &text, EditKind::Paste, w, cx);
+                }
+            }
+            "z" if cmd => {
+                let old = if m.shift {
+                    self.redo.pop()
+                } else {
+                    self.undo.pop()
+                };
+                if let Some(old) = old {
+                    let snapshot = self.snapshot();
+                    if m.shift {
+                        self.undo.push(snapshot)
+                    } else {
+                        self.redo.push(snapshot)
+                    }
+                    self.restore(old);
+                    self.changed(cx);
+                    w.notify_text_input_changed(&self.focus);
+                }
+            }
+            "escape" if !self.editor.extra.is_empty() => self.editor.extra.clear(),
+            "d" if cmd && self.sql => self.select_next(),
+            "\\" if cmd && m.shift && self.sql => {
+                if let Some((_, Some(partner))) = self
+                    .editor
+                    .syntax
+                    .as_ref()
+                    .and_then(|s| s.adjacent(self.cursor))
+                {
+                    self.restore_cursor(partner, partner);
+                }
+            }
+            "left" | "right" | "home" | "end" | "up" | "down" | "backspace" | "delete"
+                if self.multiline || !matches!(key, "up" | "down") =>
+            {
+                if matches!(key, "backspace" | "delete") {
+                    self.apply_edit(
+                        None,
+                        "",
+                        EditKind::Delete {
+                            backwards: key == "backspace",
+                            to_start: cmd,
+                        },
+                        w,
+                        cx,
+                    );
+                } else {
+                    self.move_cursors(key, cmd, m.shift, false);
+                }
             }
             "enter" | "tab"
                 if self.multiline && !cmd && (!self.grid_cell || (key == "enter" && m.shift)) =>
@@ -429,12 +566,6 @@ impl Field {
                 self.edit(None, if key == "tab" { "    " } else { "\n" }, w, cx);
             }
             _ => return,
-        }
-        if let Some(i) = dest {
-            self.cursor = i;
-            if !m.shift {
-                self.anchor = i
-            }
         }
         self.reveal = true;
         w.notify_text_selection_changed(&self.focus);
@@ -527,7 +658,8 @@ impl Field {
                 .extend(self.value.grapheme_indices(true).map(|(i, _)| i));
             self.mask_offsets.push(self.value.len());
         }
-        let lines = self.line_ranges();
+        let mut lines = self.line_ranges();
+        let numbers = self.visible_lines(&mut lines);
         let line_idx = lines.partition_point(|line| line.start <= self.cursor) - 1;
         let top = lead * line_idx as f32;
         let height = (b.size.height - pad * 2.).max(lead);
@@ -601,13 +733,52 @@ impl Field {
                         rgba(0x7799cc14),
                     ));
                 }
-                let number = (i + 1).to_string();
+                let number = numbers.get(i).copied().unwrap_or(i + 1).to_string();
+                let error = self
+                    .diagnostic
+                    .as_ref()
+                    .is_some_and(|r| (start..=end).contains(&r.start));
+                if self
+                    .editor
+                    .syntax
+                    .as_ref()
+                    .unwrap()
+                    .blocks
+                    .contains_key(&start)
+                {
+                    let collapsed = self.editor.collapsed.contains(&start);
+                    let x = b.left() + gutter - px(15.);
+                    self.editor.handles.push((
+                        Bounds::new(point(x - px(2.), y), size(px(17.), lead)),
+                        start,
+                    ));
+                    let symbol = if collapsed { "▸" } else { "▾" };
+                    let glyph = w.text_system().shape_line(
+                        symbol.into(),
+                        px(self.size),
+                        &[TextRun {
+                            len: symbol.len(),
+                            color: if collapsed { rgb(0x559cff).into() } else { dim },
+                            ..run.clone()
+                        }],
+                        None,
+                    );
+                    let _ = glyph.paint(point(x, y), lead, TextAlign::Left, None, w, cx);
+                    if collapsed {
+                        w.paint_quad(fill(
+                            Bounds::new(point(b.left(), y), size(b.size.width, lead)),
+                            rgba(0x559cff18),
+                        ));
+                    }
+                }
                 let num = w.text_system().shape_line(
                     number.clone().into(),
                     px(self.size - 1.),
                     &[TextRun {
                         len: number.len(),
-                        color: if i == line_idx && focus {
+                        color: if error {
+                            rgb(0xed4848).into()
+                        } else if i == line_idx && focus {
                             run.color
                         } else {
                             dim
@@ -650,13 +821,19 @@ impl Field {
             }
         }
         let range = self.range();
-        let show_selection = focus && (!range.is_empty() || self.caret_visible(w, cx));
+        let blink = focus
+            && (range.is_empty() || !self.editor.extra.is_empty())
+            && self.caret_visible(w, cx);
+        let show_selection = focus && (!range.is_empty() || blink);
         self.reveal = false;
         let selection = self.display_index(range.start)..self.display_index(range.end);
         w.with_content_mask(Some(ContentMask { bounds: clip }), |w| {
             for (n, origin, l) in &self.layout {
                 let start = self.display_index(*n);
                 let end = start + l.text.len();
+                if self.sql {
+                    self.paint_marks(start, *origin, l, blink, w);
+                }
                 if show_selection && selection.start <= end && selection.end >= start {
                     let x = origin.x + l.x_for_index(selection.start.clamp(start, end) - start);
                     let right = origin.x + l.x_for_index(selection.end.clamp(start, end) - start);
@@ -673,6 +850,28 @@ impl Field {
                     ));
                 }
                 let _ = l.paint(*origin, lead, TextAlign::Left, None, w, cx);
+                if self.editor.collapsed.contains(n) {
+                    let label = " … ";
+                    let folded = w.text_system().shape_line(
+                        label.into(),
+                        px(self.size),
+                        &[TextRun {
+                            len: label.len(),
+                            color: rgb(0x559cff).into(),
+                            background_color: Some(rgba(0x559cff28).into()),
+                            ..run.clone()
+                        }],
+                        None,
+                    );
+                    let _ = folded.paint(
+                        point(origin.x + l.width + px(5.), origin.y),
+                        lead,
+                        TextAlign::Left,
+                        None,
+                        w,
+                        cx,
+                    );
+                }
             }
         });
     }
@@ -867,6 +1066,24 @@ impl Render for Field {
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
                     s.focus.focus(w, cx);
                     s.suggest = false;
+                    if s.sql && s.marked.is_none() {
+                        if let Some(&(_, start)) = s
+                            .editor
+                            .handles
+                            .iter()
+                            .find(|(b, _)| b.contains(&e.position))
+                        {
+                            s.toggle_fold(start);
+                            cx.notify();
+                            return;
+                        }
+                        if e.modifiers.alt {
+                            s.toggle_cursor(s.index(e.position));
+                            cx.notify();
+                            return;
+                        }
+                        s.editor.extra.clear();
+                    }
                     s.selecting = true;
                     s.drag_position = None;
                     s.cursor = s.index(e.position);
@@ -968,7 +1185,7 @@ impl EntityInputHandler for Field {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit(r, s, w, cx);
+        self.edit_input(r, s, w, cx);
     }
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -978,7 +1195,7 @@ impl EntityInputHandler for Field {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let start = self.edit(r, s, w, cx);
+        let start = self.edit_input(r, s, w, cx);
         if !s.is_empty() {
             self.marked = Some(start..self.cursor)
         }
