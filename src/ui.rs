@@ -386,6 +386,13 @@ impl Workspace {
     fn toolbar(&self, width: f32, cx: &Cx) -> Div {
         let p = self.theme;
         let label = |s: &'static str| if width >= 760. { s } else { "" };
+        let tool = |id: &'static str, glyph, action, hint| {
+            btn(p, glyph, "", action, cx)
+                .id(id)
+                .debug_selector(move || id.into())
+                .tooltip(move |_, cx| cx.new(|_| Tooltip(p, hint)).into())
+        };
+        let mac = cfg!(target_os = "macos");
         row()
             .h(px(TOOLBAR_HEIGHT))
             .bg(p.bar)
@@ -407,19 +414,46 @@ impl Workspace {
             .child(btn(p, "arrow-down-to-line", label("Import"), Import, cx))
             .child(btn(p, "arrow-up-from-line", label("Export"), Export, cx))
             .child(drag_area())
-            .child(
-                btn(p, "search", label("Quick Open"), QuickOpen, cx)
-                    .debug_selector(|| "quick-open".into()),
-            )
-            .child(btn(
-                p,
-                if p.dark { "sun" } else { "moon" },
-                "",
-                ToggleTheme,
-                cx,
+            .child(tool(
+                "quick-open",
+                "search",
+                QuickOpen,
+                if mac {
+                    "Quick Open  ⌘P"
+                } else {
+                    "Quick Open  Ctrl+P"
+                },
             ))
-            .child(btn(p, "rotate-ccw-clock", "", History, cx))
-            .child(btn(p, "settings", "", Preferences, cx))
+            .child(tool(
+                "toggle-theme",
+                if p.dark { "sun" } else { "moon" },
+                ToggleTheme,
+                if p.dark {
+                    "Switch to Light Mode"
+                } else {
+                    "Switch to Dark Mode"
+                },
+            ))
+            .child(tool(
+                "query-history",
+                "rotate-ccw-clock",
+                History,
+                if mac {
+                    "Query History  ⇧⌘H"
+                } else {
+                    "Query History  Ctrl+Shift+H"
+                },
+            ))
+            .child(tool(
+                "settings",
+                "settings",
+                Preferences,
+                if mac {
+                    "Settings  ⌘,"
+                } else {
+                    "Settings  Ctrl+,"
+                },
+            ))
     }
     fn welcome(&self, cx: &Cx) -> Div {
         let p = self.theme;

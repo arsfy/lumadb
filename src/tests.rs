@@ -4489,6 +4489,38 @@ fn workspace_restores_drafts_and_table_filters_without_running_sql(root: &mut Te
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn toolbar_utilities_share_spacing_and_quick_open_shows_shortcut(root: &mut TestAppContext) {
+    let clock = root.executor();
+    let (_view, cx) = root.add_window_view(Workspace::with_fixtures);
+    for width in [900., 1326.] {
+        cx.simulate_resize(gpui::size(px(width), px(802.)));
+        cx.run_until_parked();
+        let buttons =
+            ["quick-open", "toggle-theme", "query-history", "settings"].map(|id| bounds(cx, id));
+        for pair in buttons.windows(2) {
+            assert_eq!(pair[0].size, pair[1].size);
+            assert_eq!(pair[0].top(), pair[1].top());
+            assert_eq!(pair[1].left() - pair[0].right(), px(3.));
+        }
+    }
+    let button = bounds(cx, "quick-open");
+    cx.simulate_mouse_move(button.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    clock.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    bounds(
+        cx,
+        if cfg!(target_os = "macos") {
+            "tooltip-Quick Open  ⌘P"
+        } else {
+            "tooltip-Quick Open  Ctrl+P"
+        },
+    );
+    assert_eq!(bounds(cx, "quick-open"), button);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn quick_open_navigates_columns_views_and_offline_queries(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
