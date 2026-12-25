@@ -38,6 +38,10 @@ fn refresh_track(p: Theme, width: f32, reduced_motion: bool) -> Div {
     )
 }
 
+fn scroll_thumb(origin: Point<Pixels>, size: Size<Pixels>) -> PaintQuad {
+    fill(Bounds::new(origin, size), rgba(0x8891a576)).corner_radii(px(3.))
+}
+
 fn thumb_size(track: f32, content: f32) -> Option<f32> {
     (content > track && track > 16.).then(|| (track * track / content).max(16.))
 }
@@ -667,8 +671,6 @@ impl Workspace {
         if content.round() <= viewport.round() {
             return None;
         }
-        let p = self.theme;
-        let dragging = matches!(self.drag, Some(Drag::Horizontal(..)));
         let handle = scroll.clone();
         let wheel = scroll.clone();
         let paint = scroll.clone();
@@ -679,8 +681,6 @@ impl Workspace {
                 .w_full()
                 .h(px(10.))
                 .flex_none()
-                .bg(p.head)
-                .hover(|s| s.bg(p.hover))
                 .on_scroll(cx.listener(move |_, e: &ScrollEvent, w, cx| {
                     let delta = e.delta.pixel_delta(w.line_height());
                     let dx = if delta.x == px(0.) { delta.y } else { delta.x };
@@ -719,17 +719,10 @@ impl Workspace {
                             let Some((left, width)) = horizontal_thumb(&paint) else {
                                 return;
                             };
-                            let color = if dragging { p.dim } else { p.dim.opacity(0.65) };
-                            w.paint_quad(
-                                fill(
-                                    Bounds::new(
-                                        point(b.left() + left, b.top() + px(2.)),
-                                        size(width, px(6.)),
-                                    ),
-                                    color,
-                                )
-                                .corner_radii(px(3.)),
-                            );
+                            w.paint_quad(scroll_thumb(
+                                point(b.left() + left, b.top() + px(2.)),
+                                size(width, px(6.)),
+                            ));
                         },
                     )
                     .size_full(),
@@ -1086,16 +1079,10 @@ impl Workspace {
                         };
                         let offset = -f32::from(scroll.0.borrow().base_handle.offset().y);
                         let y = (offset / (full - h)).clamp(0., 1.) * (h - thumb);
-                        w.paint_quad(
-                            fill(
-                                Bounds::new(
-                                    point(b.left() + px(3.), b.top() + px(y)),
-                                    size(px(6.), px(thumb)),
-                                ),
-                                rgba(0x8891a576),
-                            )
-                            .corner_radii(px(3.)),
-                        );
+                        w.paint_quad(scroll_thumb(
+                            point(b.left() + px(3.), b.top() + px(y)),
+                            size(px(6.), px(thumb)),
+                        ));
                     },
                 )
                 .size_full(),

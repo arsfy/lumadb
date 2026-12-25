@@ -3715,9 +3715,21 @@ fn horizontal_scrollbar_tracks_wheel_drag_and_resize(cx: &mut TestAppContext) {
         assert_eq!(handle.bounds().size.width, rail.size.width);
         let left = point(rail.left() + px(4.), rail.center().y);
         let right = point(rail.right() - px(4.), rail.center().y);
-        let thumb = cx.update(|_, cx| view.read(cx).theme.dim.opacity(0.65));
+        let theme = cx.update(|_, cx| view.read(cx).theme);
+        let thumb = gpui::rgba(0x8891a576);
+        let vertical = bounds(cx, "grid-scrollbar");
+        assert!(painted_at(
+            cx,
+            point(vertical.center().x, vertical.top() + px(4.)),
+            thumb
+        ));
         assert!(painted_at(cx, left, thumb));
         assert!(!painted_at(cx, right, thumb));
+        assert!(!painted_at(cx, right, theme.head));
+        cx.simulate_mouse_move(right, None, mods);
+        cx.run_until_parked();
+        assert!(!painted_at(cx, right, theme.hover));
+        assert!(painted_at(cx, left, thumb));
         let position = bounds(cx, "cell-0-1").center();
         cx.simulate_mouse_move(position, None, mods);
         cx.simulate_event(ScrollEvent {
@@ -3733,6 +3745,7 @@ fn horizontal_scrollbar_tracks_wheel_drag_and_resize(cx: &mut TestAppContext) {
         assert_eq!(handle.offset().x, px(0.));
         cx.simulate_mouse_down(left, Left, mods);
         cx.run_until_parked();
+        assert!(painted_at(cx, left, thumb));
         assert_eq!(handle.offset().x, px(0.));
         cx.simulate_mouse_move(right, Some(Left), mods);
         cx.simulate_mouse_up(right, Left, mods);
