@@ -1475,8 +1475,12 @@ impl Render for Workspace {
         {
             view = view.child(panel);
         }
-        if self.dialog.is_some() {
-            view = view.child(self.dialog_view(width, height, cx))
+        if let Some(dialog) = self
+            .dialog
+            .as_ref()
+            .or_else(|| self.closing_dialog.as_ref().map(|closing| &closing.dialog))
+        {
+            view = view.child(self.dialog_view(dialog, width, height, cx))
         }
         if self.menu.is_some() {
             view = view.child(self.menu_view(width, height, cx))

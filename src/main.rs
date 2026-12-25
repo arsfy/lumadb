@@ -343,6 +343,7 @@ struct Workspace {
     completion: Option<sql::Completion>,
     completion_task: Option<Task<()>>,
     dialog: Option<Dialog>,
+    closing_dialog: Option<dialogs::ClosingDialog>,
     edit: Option<row_edit::Draft>,
     busy: Option<Busy>,
     queries: HashMap<usize, Busy>,
@@ -501,6 +502,7 @@ struct Menu {
     index: usize,
 }
 struct Dialog {
+    opacity: std::rc::Rc<std::cell::Cell<f32>>,
     kind: Form,
     title: String,
     button: String,
@@ -529,7 +531,7 @@ enum Form {
     Prefs(ai::Models),
     Save,
     Confirm(usize, String),
-    Remove(Removal),
+    Remove { object: Removal, context: String },
     Rename(Target, String),
 
     Info(usize),

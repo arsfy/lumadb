@@ -230,6 +230,7 @@ fn grid_refresh_delays_the_badge_and_leaves_the_grid_scrollable(cx: &mut TestApp
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn welcome_first_connection_and_shortcuts(cx: &mut TestAppContext) {
+    let clock = cx.executor();
     let (view, cx) = cx.add_window_view(|w, cx| Workspace::from_store(Default::default(), w, cx));
     cx.run_until_parked();
     assert!(cx.debug_bounds("welcome-connection").is_none());
@@ -241,6 +242,9 @@ fn welcome_first_connection_and_shortcuts(cx: &mut TestAppContext) {
         ))
     });
     perform(&view, cx, Cancel);
+    // The welcome shortcuts are underneath the fading dialog.
+    clock.advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
     click_control(cx, "welcome-Preferences");
     cx.update(|_, cx| {
         assert!(matches!(
@@ -249,6 +253,8 @@ fn welcome_first_connection_and_shortcuts(cx: &mut TestAppContext) {
         ))
     });
     perform(&view, cx, Cancel);
+    clock.advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
     click_control(cx, "welcome-New Query");
     bounds(cx, "sql-editor");
 }
@@ -2159,7 +2165,7 @@ fn sidebar_context_submenus_and_multiselect(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|_, cx| {
         let s = view.read(cx);
-        let crate::Form::Remove(object) = &s.dialog.as_ref().unwrap().kind else {
+        let crate::Form::Remove { object, .. } = &s.dialog.as_ref().unwrap().kind else {
             panic!()
         };
         let (_, sql) = object.sql().unwrap();
@@ -3594,6 +3600,58 @@ fn temporal_controls_follow_column_types_in_query_results(cx: &mut TestAppContex
 }
 
 #[cfg(debug_assertions)]
+fn dialog_opacity(cx: &mut VisualTestContext) -> f32 {
+    cx.update(|w, _| {
+        let mask = gpui::Hsla::from(gpui::rgba(0x0a112356));
+        w.painted_quads()
+            .iter()
+            .filter_map(|q| q.background.as_solid())
+            .find(|c| c.h == mask.h && c.s == mask.s && c.l == mask.l)
+            .map(|c| c.a / mask.a)
+            .expect("missing dialog backdrop")
+    })
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn dialog_submit_during_fade_in_and_rapid_reopen(root: &mut TestAppContext) {
+    use std::time::Duration;
+    let clock = root.executor();
+    let (view, cx) = root.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Preferences);
+    clock.advance_clock(Duration::from_millis(65));
+    cx.run_until_parked();
+    let opening = dialog_opacity(cx);
+    assert!(
+        (0.77..0.95).contains(&opening),
+        "midpoint opening opacity {opening}"
+    );
+    click_control(cx, "prefs-done");
+    cx.update(|_, cx| assert!(view.read(cx).dialog.is_none()));
+    assert!((dialog_opacity(cx) - opening).abs() < 0.01);
+    clock.advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert!(dialog_opacity(cx) < opening);
+    click_control(cx, "quick-open");
+    clock.advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(matches!(
+            view.read(cx).dialog.as_ref().unwrap().kind,
+            crate::Form::Finder(_)
+        ))
+    });
+    assert!(cx.debug_bounds("prefs-done").is_none());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    bounds(cx, "dialog-frame");
+    clock.advance_clock(Duration::from_millis(140));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dialog-frame").is_none());
+}
+
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn dialog_animation_finishes_and_respects_reduced_motion(cx: &mut TestAppContext) {
     use std::time::Duration;
@@ -3631,6 +3689,20 @@ fn dialog_animation_finishes_and_respects_reduced_motion(cx: &mut TestAppContext
         let theme = cx.update(|_, cx| view.read(cx).theme);
         assert!(painted_at(cx, tab, theme.ink.opacity(0.055)));
         perform(&view, cx, Cancel);
+        cx.update(|_, cx| assert!(view.read(cx).dialog.is_none()));
+        if !reduced {
+            assert_eq!(bounds(cx, "dialog-frame"), frame);
+            clock.advance_clock(Duration::from_millis(65));
+            cx.run_until_parked();
+            let alpha = dialog_opacity(cx);
+            assert!(
+                (0.70..0.90).contains(&alpha),
+                "midpoint fade opacity {alpha}"
+            );
+            clock.advance_clock(Duration::from_millis(70));
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("dialog-frame").is_none());
     }
 }
 

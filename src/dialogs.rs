@@ -1,5 +1,13 @@
 use super::*;
 use anyhow::{Context as _, Result, ensure};
+use std::time::Duration;
+
+const DIALOG_FADE: Duration = Duration::from_millis(130);
+
+pub(super) struct ClosingDialog {
+    pub dialog: Dialog,
+    _cleanup: Task<()>,
+}
 
 #[derive(Clone)]
 pub(super) enum DuplicateSource {
@@ -1476,13 +1484,12 @@ impl Workspace {
                     ));
                 }
             }
-            Form::Remove(object) => {
-                let (context, message) = object.description(self);
+            Form::Remove { object, context } => {
                 danger = !matches!(object, Removal::Group(_) | Removal::TableGroup(..));
                 if !context.is_empty() {
                     body = body.child(muted(p, context));
                 }
-                body = body.child(div().whitespace_normal().child(message));
+                body = body.child(div().whitespace_normal().child(d.info.clone()));
                 if let Some((_, sql)) = object.sql() {
                     body = body.child(preview(&sql));
                 }
@@ -1611,9 +1618,34 @@ impl Workspace {
                     ),
             )
     }
-    pub(super) fn dialog_view(&self, width: f32, height: f32, cx: &Cx) -> Div {
+    pub(super) fn dismiss_dialog(&mut self, cx: &mut Cx) {
+        if let Some(dialog) = self.dialog.take() {
+            self.fade_out_dialog(dialog, cx);
+        }
+    }
+
+    pub(super) fn fade_out_dialog(&mut self, dialog: Dialog, cx: &mut Cx) {
+        if cx.reduce_motion() || dialog.opacity.get() == 0. {
+            return;
+        }
+        // Dropping this task when another dialog opens cancels the old cleanup.
+        let cleanup = cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(DIALOG_FADE).await;
+            let _ = view.update(cx, |s, cx| {
+                s.closing_dialog = None;
+                cx.notify();
+            });
+        });
+        self.closing_dialog = Some(ClosingDialog {
+            dialog,
+            _cleanup: cleanup,
+        });
+    }
+
+    pub(super) fn dialog_view(&self, d: &Dialog, width: f32, height: f32, cx: &Cx) -> AnyElement {
         let p = self.theme;
-        let d = self.dialog.as_ref().unwrap();
+        let closing = self.dialog.is_none();
+        let opacity = d.opacity.clone();
         let content = match d.kind {
             Form::Finder(ref finder) => finder.view(d, self.theme, cx),
             Form::Prefs(_) => self.preferences(d, cx),
@@ -1640,20 +1672,37 @@ impl Workspace {
             .inset_0()
             .justify_center()
             .bg(rgba(0x0a112356))
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, w, cx| s.action(Cancel, w, cx)),
-            )
+            .when(!closing, |layer| {
+                layer.occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, w, cx| s.action(Cancel, w, cx)),
+                )
+            })
             .child(
                 frame
                     .debug_selector(|| "dialog-frame".into())
-                    .with_animation(
-                        "dialog-appear",
-                        Animation::new(std::time::Duration::from_millis(130)).with_max_fps(40.),
-                        |frame, t| frame.opacity(1. - 0.55 * (1. - t).powi(2)),
-                    ),
+                    .when(closing, |frame| {
+                        frame.child(div().absolute().inset_0().occlude())
+                    }),
             )
+            .with_animation(
+                if closing {
+                    "dialog-disappear"
+                } else {
+                    "dialog-appear"
+                },
+                Animation::new(DIALOG_FADE).with_max_fps(40.),
+                move |layer, t| {
+                    // Reverse from the last painted opacity even on a quick dismissal.
+                    if closing {
+                        layer.opacity(opacity.get() * (1. - t * t))
+                    } else {
+                        opacity.set(1. - 0.55 * (1. - t).powi(2));
+                        layer.opacity(opacity.get())
+                    }
+                },
+            )
+            .into_any_element()
     }
 }
 pub fn heading(p: Theme, d: &Dialog, cx: &Cx) -> Div {

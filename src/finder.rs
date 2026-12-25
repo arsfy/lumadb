@@ -191,7 +191,7 @@ impl Workspace {
             return;
         };
         let item = f.items[i].clone();
-        self.dialog = None;
+        self.dismiss_dialog(cx);
         if item.kind == "Query" {
             if let Some(sql) = self
                 .settings

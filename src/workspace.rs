@@ -125,6 +125,7 @@ impl Workspace {
             completion: None,
             completion_task: None,
             dialog: None,
+            closing_dialog: None,
             edit: None,
             busy: None,
             queries: Default::default(),

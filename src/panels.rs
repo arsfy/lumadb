@@ -5,6 +5,7 @@ impl Dialog {
     pub(super) fn new(kind: Form, title: &str, button: &str) -> Self {
         Self {
             kind,
+            opacity: Default::default(),
             title: title.into(),
             button: button.into(),
             fields: vec![],
@@ -151,7 +152,7 @@ impl Workspace {
         let out = &tab.data;
         let dialog = match a {
             Cancel => {
-                self.dialog = None;
+                self.dismiss_dialog(cx);
                 self.focus.focus(w, cx);
                 return;
             }
@@ -189,6 +190,7 @@ impl Workspace {
                         d.error = e.to_string();
                         self.dialog = Some(d)
                     } else if self.dialog.is_none() {
+                        self.fade_out_dialog(d, cx);
                         self.focus.focus(w, cx)
                     }
                 }
@@ -273,11 +275,20 @@ impl Workspace {
                 d.info="Queries are saved on this device. Open them from the Queries folder in the sidebar.".into();
                 d
             }
-            Remove(object) => Dialog::new(
-                Form::Remove(object.clone()),
-                object.title(),
-                object.button(),
-            ),
+            Remove(object) => {
+                // The connection may already be gone while the confirmation fades out.
+                let (context, message) = object.description(self);
+                let mut d = Dialog::new(
+                    Form::Remove {
+                        object: object.clone(),
+                        context,
+                    },
+                    object.title(),
+                    object.button(),
+                );
+                d.info = message;
+                d
+            }
             DuplicateTable(t, name) => {
                 if self.busy.is_some() {
                     self.toast("Wait for the current query", cx);
@@ -397,6 +408,7 @@ impl Workspace {
             })
             .detach();
         }
+        self.closing_dialog = None;
         self.dialog = Some(dialog)
     }
     fn submit(&mut self, d: &Dialog, w: &mut Window, cx: &mut Cx) -> Result<()> {
@@ -500,7 +512,7 @@ impl Workspace {
                 self.tabs[*i].designer = None;
                 self.action(Close(*i), w, cx);
             }
-            Form::Remove(object) => self.remove_object(object, cx)?,
+            Form::Remove { object, .. } => self.remove_object(object, cx)?,
             Form::Confirm(row, sql) => self.delete_row(*row, sql.clone(), w, cx)?,
             Form::Rename(t, old) => {
                 let sql = format!("ALTER TABLE {} RENAME TO {};", ident(old), ident(name));
@@ -915,7 +927,7 @@ impl Workspace {
             .map(PathBuf::from)
             .unwrap_or_default();
         let picker = cx.prompt_for_new_path(&folder, Some(name));
-        self.dialog = None;
+        self.dismiss_dialog(cx);
         cx.spawn(async move |view, cx| {
             let result: Result<_> = async {
                 let Some(path) = picker.await?? else {
@@ -1151,7 +1163,7 @@ impl Workspace {
                         tab.target = t.clone();
                     }
                 }
-                s.dialog = None;
+                s.dismiss_dialog(cx);
                 if let Some(session) = session {
                     s.attach(t.clone(), session);
                     s.opened
