@@ -7,11 +7,10 @@
     <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/arsfy/lumadb/ci.yml?branch=main&amp;style=flat-square&amp;label=CI">
 </a>
 
-> LumaDB is in early development. Expect changes between releases.
-
 [LumaDB](https://github.com/arsfy/lumadb) is a native desktop client for **PostgreSQL, MySQL, and SQLite**, built with Rust and [GPUI](https://github.com/zed-industries/gpui). Browse tables, write SQL, and review schema changes in one workspace on macOS, Windows, and Linux.
 
-<!-- Screenshot 1 -->
+<img width="49.5%" alt="l1" src="https://github.com/user-attachments/assets/ae199d48-a297-4fa4-973c-e097e7cf47b3" />
+<img width="49.5%" alt="l2" src="https://github.com/user-attachments/assets/74e84c08-87b3-4c8d-968d-48d823dea940" />
 
 ## Features
 
@@ -20,14 +19,12 @@
 - **Data grid** — Filter rows, sort by multiple columns, and hide fields you don't need. Open the Row Inspector to read a wide record vertically. Edit cells in place or stage changes to several rows in **Batch** mode.
 - **SQL editor** — Write queries with autocomplete, custom snippets, multiple cursors, code folding, and bracket matching. Find and replace with regular expressions, format SQL, and jump to errors when the database reports a position.
 - **Query execution** — Run a selection or the current statement, inspect execution plans, and switch between result sets. Use the transaction menu to commit or roll back changes. Search query history to revisit earlier runs.
-
-<!-- Screenshot 2 -->
-
 - **Table designer** — Switch from **Data** to **Structure** to edit columns, indexes, foreign keys, unique constraints, and triggers. Unsaved edits appear in yellow. Review the generated SQL before applying changes.
 - **Import and export** — Create a table from a CSV file or map its fields to an existing table. Export results as CSV or JSON, or open a SQL script in the editor for review.
 - **Session recovery** — After an unexpected exit, choose whether to reopen your tabs and reconnect to the previous databases. Restored SQL drafts stay in the editor until you run them.
 
-<!-- Screenshot 3 -->
+<img width="49.5%" alt="l3" src="https://github.com/user-attachments/assets/6adc762f-a17e-48cf-b33e-cd378ab5b859" />
+<img width="49.5%" alt="l4" src="https://github.com/user-attachments/assets/d3065464-bb7e-422e-b151-53c1f982f3f9" />
 
 ### SQL Assistant
 
