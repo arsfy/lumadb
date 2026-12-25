@@ -206,8 +206,15 @@ impl Session {
     }
 }
 impl Workspace {
+    pub(super) fn database_idle(&self) -> bool {
+        self.busy.is_none() && self.queries.is_empty() && self.recovery.connecting.is_empty()
+    }
+
     pub(super) fn active_busy(&self) -> Option<&Busy> {
-        self.queries.get(&self.tab().id).or(self.busy.as_ref())
+        self.queries
+            .get(&self.tab().id)
+            .or_else(|| self.recovery.connecting.get(&self.tab().target))
+            .or(self.busy.as_ref())
     }
 
     pub(super) fn tab_in_transaction(&self, tab: &Tab) -> bool {
@@ -227,6 +234,9 @@ impl Workspace {
         match busy.operation {
             Operation::Query(id) | Operation::Refresh { tab_id: id, .. } => {
                 self.queries.insert(id, busy);
+            }
+            Operation::Restore(ref t) => {
+                self.recovery.connecting.insert(t.clone(), busy);
             }
             _ => self.busy = Some(busy),
         }
@@ -269,6 +279,7 @@ impl Workspace {
         work: impl FnOnce(&Database, Arc<AtomicBool>) -> Result<T> + Send + 'static,
         done: impl FnOnce(&mut Self, Result<T>, &mut Cx) + 'static,
     ) {
+        let restoring = matches!(operation, Operation::Restore(_));
         let query = match operation {
             Operation::Query(id) | Operation::Refresh { tab_id: id, .. } => Some(id),
             _ => None,
@@ -280,6 +291,7 @@ impl Workspace {
                     && !self.sessions.contains_key(&target)
             });
         if self.busy.is_some()
+            || self.recovery.connecting.contains_key(&target)
             || query.is_some_and(|id| self.queries.contains_key(&id))
             || occupied
                 && (query.is_none()
@@ -341,6 +353,16 @@ impl Workspace {
             let _ = view.update(cx, |s, cx| {
                 if let Some(id) = query {
                     s.queries.remove(&id);
+                } else if restoring {
+                    s.recovery.connecting.remove(&target);
+                    if !s
+                        .tabs
+                        .iter()
+                        .any(|t| t.resume_connection && t.target == target)
+                    {
+                        cx.notify();
+                        return;
+                    }
                 } else {
                     s.busy = None;
                 }
@@ -377,6 +399,9 @@ impl Workspace {
         cx.notify();
     }
     pub fn open_session(&mut self, t: Target, after: Action, w: &mut Window, cx: &mut Cx) {
+        if self.recovery.connecting.contains_key(&t) {
+            return;
+        }
         if self.busy.is_some() {
             self.toast("Wait for the current query", cx);
             return;
@@ -462,6 +487,11 @@ impl Workspace {
     pub fn can_disconnect(&self, i: usize, cx: &App) -> Result<()> {
         ensure!(
             self.busy.is_none()
+                && !self
+                    .recovery
+                    .connecting
+                    .keys()
+                    .any(|target| target.profile == i)
                 && !self
                     .tabs
                     .iter()

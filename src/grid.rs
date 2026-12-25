@@ -273,6 +273,7 @@ impl Workspace {
             {
                 Some(label)
             }
+            Operation::Restore(_) => Some("Connecting…"),
             Operation::Connect { tab_id, .. } if *tab_id == tab.id => Some("Connecting…"),
             Operation::Query(id) if *id == tab.id => Some(if tab.table.is_some() {
                 "Loading data…"

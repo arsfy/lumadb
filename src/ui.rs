@@ -888,6 +888,7 @@ impl Workspace {
         use explorer::Node;
         let p = self.theme;
         let connecting = self.connecting();
+        let reconnecting = &self.recovery.connecting;
         let filter = self.search.read(cx).value.to_lowercase();
         let search = !filter.is_empty();
         let mut list = col().flex_1().px(px(10.)).id("tree").overflow_y_scroll();
@@ -939,9 +940,16 @@ impl Workspace {
                     )
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(!profile.online, |d| d.text_color(p.dim))
-                    .when(!open && connecting.is_some_and(|t| t.profile == idx), |d| {
-                        d.child(spinner(p).debug_selector(|| format!("profile-connecting-{idx}")))
-                    })
+                    .when(
+                        !open
+                            && (connecting.is_some_and(|t| t.profile == idx)
+                                || reconnecting.keys().any(|t| t.profile == idx)),
+                        |d| {
+                            d.child(
+                                spinner(p).debug_selector(|| format!("profile-connecting-{idx}")),
+                            )
+                        },
+                    )
                     .when(profile.ssh.enabled, |d| {
                         d.child(
                             div()
@@ -994,7 +1002,7 @@ impl Workspace {
                             k.clone(),
                             1,
                             db,
-                            if connecting == Some(&t) {
+                            if connecting == Some(&t) || reconnecting.contains_key(&t) {
                                 spinner(p)
                             } else {
                                 icon("database", 15., rgb(0xf2aa21))
@@ -1187,7 +1195,9 @@ impl Workspace {
         let reconnect = self.link_status();
         let status = if let Some(message) = reconnect {
             message.into()
-        } else if connecting == Some(&self.tab().target) {
+        } else if connecting == Some(&self.tab().target)
+            || reconnecting.contains_key(&self.tab().target)
+        {
             "Connecting…".to_string()
         } else if !profile.online {
             "Disconnected".to_string()

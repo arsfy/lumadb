@@ -521,7 +521,7 @@ impl Workspace {
     pub(super) fn load_active(&mut self, cx: &mut Cx) {
         if self.active_busy().is_none() && self.tab().resume_connection {
             if self.session().is_none() {
-                self.resume_target(cx);
+                self.resume_target(self.tab().target.clone(), cx);
                 return;
             }
             self.tab_mut().resume_connection = false;
@@ -1578,7 +1578,12 @@ impl Workspace {
                 }
                 "escape" => Cancel,
                 "enter" => Submit,
-                "s" if cmd && !matches!(dialog.kind, Form::Reconnect(_) | Form::SoftwareUpdate) => {
+                "s" if cmd
+                    && !matches!(
+                        dialog.kind,
+                        Form::RestoreWorkspace { .. } | Form::SoftwareUpdate
+                    ) =>
+                {
                     Submit
                 }
                 "tab" => {

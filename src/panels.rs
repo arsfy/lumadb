@@ -152,6 +152,17 @@ impl Workspace {
         let out = &tab.data;
         let dialog = match a {
             Cancel => {
+                if self
+                    .dialog
+                    .as_ref()
+                    .is_some_and(|d| matches!(d.kind, Form::RestoreWorkspace { .. }))
+                    && let Err(e) = self.start_fresh(cx)
+                {
+                    if let Some(d) = &mut self.dialog {
+                        d.error = e.to_string()
+                    }
+                    return;
+                }
                 self.dismiss_dialog(cx);
                 self.focus.focus(w, cx);
                 return;
@@ -421,7 +432,7 @@ impl Workspace {
         match &d.kind {
             Form::Snippets => self.editor_action(editor::Cmd::EditSnippet(None), w, cx),
             Form::Snippet(_) | Form::DeleteSnippet(_) => self.save_snippet(d, w, cx)?,
-            Form::Reconnect(targets) => self.resume_connections(targets, cx),
+            Form::RestoreWorkspace { targets, .. } => self.restore_interrupted(targets, cx),
             Form::BatchValue(_) => self.stage_value(d, cx)?,
             Form::BatchDelete => self.apply_batch(w, cx)?,
             Form::Members(form) => self.save_members(form, name, cx)?,

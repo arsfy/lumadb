@@ -165,8 +165,7 @@ impl Workspace {
             && self.edit.is_none()
             && self.drag.is_none()
             && self.completion.is_none()
-            && self.busy.is_none()
-            && self.queries.is_empty()
+            && self.database_idle()
             && self.focus.is_focused(w)
         {
             self.updates.pending = false;
@@ -356,7 +355,7 @@ impl Workspace {
 
     fn can_restart(&self, cx: &App) -> Result<()> {
         ensure!(
-            self.busy.is_none() && self.queries.is_empty(),
+            self.database_idle(),
             "Wait for database operations to finish before updating."
         );
         ensure!(

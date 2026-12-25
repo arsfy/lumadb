@@ -1421,9 +1421,23 @@ impl Workspace {
                 danger = true;
                 body = body.child(format!("Delete snippet “{name}”?"));
             }
-            Form::Reconnect(targets) => {
+            Form::RestoreWorkspace { tabs, targets } => {
                 danger = false;
-                cancel = "Stay Offline";
+                cancel = "Start Fresh";
+                let count = if *tabs == 1 {
+                    "1 tab".to_owned()
+                } else {
+                    format!("{tabs} tabs")
+                };
+                let question = if targets.is_empty() {
+                    format!(
+                        "LumaDB closed unexpectedly. Reopen {count} from your previous session?"
+                    )
+                } else {
+                    format!(
+                        "LumaDB closed unexpectedly. Reopen {count} and reconnect to the databases below?"
+                    )
+                };
                 let mut list = box_view(p).flex_none().p(px(10.)).gap(px(8.));
                 for target in targets {
                     let profile = &self.settings.profiles[target.profile];
@@ -1439,12 +1453,13 @@ impl Workspace {
                     );
                 }
                 body = body
-                    .debug_selector(|| "reconnect-prompt".into())
-                    .child(div().whitespace_normal().child(
-                        "The previous session may have ended unexpectedly. Reconnect to these databases when you open their tabs?",
-                    ))
-                    .child(list)
-                    .child(muted(p, "Your drafts are available offline. SQL in the editor won’t run automatically."));
+                    .debug_selector(|| "restore-workspace-prompt".into())
+                    .child(div().whitespace_normal().child(question))
+                    .when(!targets.is_empty(), |d| d.child(list))
+                    .child(
+                        muted(p, "Restored SQL drafts won’t run automatically. Start Fresh discards unsaved drafts.")
+                            .whitespace_normal(),
+                    );
             }
             Form::Members(m) => {
                 danger = false;
@@ -1692,10 +1707,14 @@ impl Workspace {
             .justify_center()
             .bg(rgba(0x0a112356))
             .when(!closing, |layer| {
-                layer.occlude().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|s, _, w, cx| s.action(Cancel, w, cx)),
-                )
+                layer
+                    .occlude()
+                    .when(!matches!(d.kind, Form::RestoreWorkspace { .. }), |layer| {
+                        layer.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, w, cx| s.action(Cancel, w, cx)),
+                        )
+                    })
             })
             .child(
                 frame

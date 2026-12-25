@@ -4694,7 +4694,9 @@ fn workspace_restores_drafts_and_table_filters_without_running_sql(root: &mut Te
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn interrupted_workspace_waits_for_consent_before_reconnecting(root: &mut TestAppContext) {
+fn interrupted_workspace_waits_for_consent_before_reopening_tabs_and_reconnecting(
+    root: &mut TestAppContext,
+) {
     use crate::{Form, storage::Store};
     use std::time::Duration;
 
@@ -4716,13 +4718,27 @@ fn interrupted_workspace_waits_for_consent_before_reconnecting(root: &mut TestAp
     // Capture the last autosave before either clean shutdown hook runs.
     let payload = cx.update(|_, cx| view.read(cx).store.tabs().unwrap().unwrap().0);
     cx.update(|w, _| w.remove_window());
-    for decision in ["dialog-cancel", "escape", "dialog-submit"] {
+    for decision in [
+        "dialog-cancel",
+        "escape",
+        "dialog-submit",
+        "offline",
+        "quit",
+    ] {
         let path = dir.path().join(decision);
         let mut store = Store::isolated(&path).unwrap().0;
         let mut settings = crate::fixtures::settings();
         settings.profiles[0].online = false;
         store.save(&settings).unwrap();
-        let payload = if decision == "escape" {
+        let offline = decision == "offline";
+        let payload = if offline {
+            // A draft-only session must prompt even with no connection to restore.
+            let mut saved: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            let mut draft = saved["tabs"][1].take();
+            draft["connected"] = false.into();
+            saved["tabs"] = serde_json::json!([draft]);
+            saved.to_string()
+        } else if decision == "escape" {
             // A pre-upgrade workspace has no shutdown marker.
             let mut old: serde_json::Value = serde_json::from_str(&payload).unwrap();
             old.as_object_mut().unwrap().remove("clean_exit");
@@ -4736,20 +4752,37 @@ fn interrupted_workspace_waits_for_consent_before_reconnecting(root: &mut TestAp
         cx.run_until_parked();
         clock.advance_clock(Duration::from_secs(31));
         cx.run_until_parked();
-        bounds(cx, "reconnect-prompt");
+        bounds(cx, "restore-workspace-prompt");
+        cx.simulate_click(point(px(5.), px(5.)), Modifiers::default());
+        cx.run_until_parked();
         cx.update(|_, cx| {
             let s = view.read(cx);
-            let Form::Reconnect(targets) = &s.dialog.as_ref().unwrap().kind else {
+            let Form::RestoreWorkspace { tabs, targets } = &s.dialog.as_ref().unwrap().kind else {
                 panic!()
             };
-            assert_eq!(targets, &[shop.clone(), staging.clone()]);
-            assert!(s.sessions.is_empty() && s.busy.is_none());
-            assert!(s.tabs.iter().all(|t| !t.resume_connection));
-            assert_eq!(s.tabs[1].editor.read(cx).value, "DELETE FROM orders");
+            if offline {
+                assert_eq!(*tabs, 1);
+                assert!(targets.is_empty());
+            } else {
+                assert_eq!(*tabs, 3);
+                assert_eq!(targets, &[shop.clone(), staging.clone()]);
+            }
+            assert!(s.tabs.is_empty() && s.sessions.is_empty());
+            assert!(s.busy.is_none() && s.recovery.connecting.is_empty());
             assert_eq!(s.store.tabs().unwrap().unwrap().0, payload);
         });
+        if decision == "quit" {
+            cx.update(|w, _| w.remove_window());
+            cx.run_until_parked();
+            let (store, _) = Store::isolated(&path).unwrap();
+            assert_eq!(store.tabs().unwrap().unwrap().0, payload);
+            continue;
+        }
         if decision == "escape" {
             cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        } else if offline {
+            cx.simulate_keystrokes("enter");
             cx.run_until_parked();
         } else {
             click_control(cx, decision);
@@ -4758,18 +4791,35 @@ fn interrupted_workspace_waits_for_consent_before_reconnecting(root: &mut TestAp
         cx.update(|_, cx| {
             let s = view.read(cx);
             assert!(s.dialog.is_none());
-            assert_eq!(s.sessions.contains_key(&shop), approved);
-            assert_eq!(s.tab().data.total, if approved { 2256 } else { 0 });
-            assert!(!s.sessions.contains_key(&staging));
+            assert!(s.recovery.connecting.is_empty());
+            assert_eq!(s.active, 0);
+            if approved {
+                assert_eq!(s.tabs.len(), 3);
+                assert_eq!(s.sessions.len(), 2);
+                assert!(s.sessions.contains_key(&shop) && s.sessions.contains_key(&staging));
+                assert_eq!(s.tab().data.total, 2256);
+                assert!(s.tabs[2].data.executed.is_empty());
+                assert_eq!(s.tabs[1].editor.read(cx).value, "DELETE FROM orders");
+            } else if offline {
+                assert!(s.sessions.is_empty());
+                assert_eq!(s.tabs.len(), 1);
+                assert_eq!(s.tab().editor.read(cx).value, "DELETE FROM orders");
+            } else {
+                assert!(s.tabs.is_empty() && s.sessions.is_empty());
+                let saved = s.store.tabs().unwrap().unwrap().0;
+                let snapshot: serde_json::Value = serde_json::from_str(&saved).unwrap();
+                assert_eq!(snapshot["tabs"], serde_json::json!([]));
+            }
         });
-        perform(&view, cx, Switch(2));
-        perform(&view, cx, Switch(1));
+        if approved {
+            perform(&view, cx, Switch(2));
+            perform(&view, cx, Switch(1));
+        }
         clock.advance_clock(Duration::from_secs(31));
         cx.run_until_parked();
         cx.update(|w, cx| {
             let s = view.read(cx);
             assert_eq!(s.sessions.len(), if approved { 2 } else { 0 });
-            assert_eq!(s.tab().editor.read(cx).value, "DELETE FROM orders");
             assert!(
                 s.sessions
                     .values()
@@ -4787,10 +4837,14 @@ fn interrupted_workspace_waits_for_consent_before_reconnecting(root: &mut TestAp
             let s = view.read(cx);
             assert!(s.dialog.is_none());
             assert_eq!(s.session().is_some(), approved);
-            let saved = s.store.tabs().unwrap().unwrap().0;
-            let snapshot: serde_json::Value = serde_json::from_str(&saved).unwrap();
-            assert_eq!(snapshot["clean_exit"], false);
-            assert_eq!(s.tab().editor.read(cx).value, "DELETE FROM orders");
+            if approved || offline {
+                let saved = s.store.tabs().unwrap().unwrap().0;
+                let snapshot: serde_json::Value = serde_json::from_str(&saved).unwrap();
+                assert_eq!(snapshot["clean_exit"], false);
+                assert_eq!(s.tab().editor.read(cx).value, "DELETE FROM orders");
+            } else {
+                assert!(s.tabs.is_empty() && s.sessions.is_empty());
+            }
             w.remove_window();
         });
     }

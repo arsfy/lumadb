@@ -5,6 +5,8 @@ use anyhow::Result;
 
 #[derive(Default)]
 pub(super) struct Autosave {
+    pending: Option<Snapshot>,
+    pub(super) connecting: HashMap<Target, Busy>,
     timer: Option<Task<()>>,
     _close: Option<Subscription>,
     closed: bool,
@@ -139,7 +141,7 @@ impl Workspace {
         if self.recovery.failed
             || self.store.error.is_some()
             // Keep the interrupted snapshot intact until the user makes a choice.
-            || matches!(self.dialog.as_ref().map(|d| &d.kind), Some(Form::Reconnect(_)))
+            || self.recovery.pending.is_some()
             || self.tabs.is_empty() && self.recovery.last.is_empty()
         {
             return Ok(());
@@ -156,24 +158,73 @@ impl Workspace {
         let Some((json, revision)) = self.store.tabs()? else {
             return Ok(());
         };
-        let snapshot: Snapshot = serde_json::from_str(&json)?;
+        let mut snapshot: Snapshot = serde_json::from_str(&json)?;
         self.recovery.revision = Some(revision);
         self.recovery.last = json;
-        self.query_number = snapshot.query_number;
-        let mut pending = Vec::new();
+
+        // Only offer tabs whose connection still identifies the same endpoint.
+        let mut active = 0;
+        let mut tabs = Vec::new();
+        let mut targets = Vec::new();
         for (i, saved) in snapshot.tabs.into_iter().enumerate() {
-            let profile = saved.target.profile;
             if self
                 .settings
                 .profiles
-                .get(profile)
+                .get(saved.target.profile)
                 .is_none_or(|p| storage::endpoint(p) != saved.endpoint)
             {
                 continue;
             }
             if i <= snapshot.active {
-                self.active = self.tabs.len();
+                active = tabs.len();
             }
+            if saved.connected && !targets.contains(&saved.target) {
+                targets.push(saved.target.clone());
+            }
+            tabs.push(saved);
+        }
+        if tabs.is_empty() {
+            return Ok(());
+        }
+        snapshot.tabs = tabs;
+        snapshot.active = active;
+        if !snapshot.clean_exit {
+            let button = if targets.is_empty() {
+                "Reopen Tabs"
+            } else {
+                "Reopen & Reconnect"
+            };
+            self.dialog = Some(Dialog::new(
+                Form::RestoreWorkspace {
+                    tabs: snapshot.tabs.len(),
+                    targets,
+                },
+                "Restore Previous Session?",
+                button,
+            ));
+            self.recovery.pending = Some(snapshot);
+            return Ok(());
+        }
+
+        self.reopen_tabs(snapshot, cx);
+        // A crash during a normal launch must lead back to the prompt.
+        if let Err(e) = self.save_workspace(false, cx) {
+            for tab in &mut self.tabs {
+                tab.resume_connection = false;
+            }
+            return Err(e);
+        }
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |s, cx| s.load_active(cx));
+        });
+        Ok(())
+    }
+
+    fn reopen_tabs(&mut self, snapshot: Snapshot, cx: &mut Cx) {
+        self.query_number = snapshot.query_number;
+        self.active = snapshot.active;
+        for saved in snapshot.tabs {
             self.serial += 1;
             let mut t = Tab::new(
                 self.serial,
@@ -193,58 +244,38 @@ impl Workspace {
             t.saved_name = saved.saved_name;
             t.structure = saved.structure;
             t.resume_grid = saved.grid;
-            if saved.connected {
-                if snapshot.clean_exit {
-                    t.resume_connection = true;
-                } else if !pending.contains(&t.target) {
-                    pending.push(t.target.clone());
-                }
-            }
+            t.resume_connection = saved.connected;
             self.tabs.push(t);
         }
-        if !self.tabs.is_empty() {
-            self.idle.target = self.tab().target.clone();
-            self.tab_scroll.scroll_to_item(self.active);
-            if !pending.is_empty() {
-                self.dialog = Some(Dialog::new(
-                    Form::Reconnect(pending),
-                    "Reconnect to Databases?",
-                    "Reconnect",
-                ));
-                return Ok(());
-            }
-            // Mark the session as running before even the first connection attempt.
-            // A crash during startup must lead back to the prompt.
-            if let Err(e) = self.save_workspace(false, cx) {
-                for tab in &mut self.tabs {
-                    tab.resume_connection = false;
-                }
-                return Err(e);
-            }
-            let view = cx.weak_entity();
-            cx.defer(move |cx| {
-                let _ = view.update(cx, |s, cx| s.load_active(cx));
-            });
+        self.idle.target = self.tab().target.clone();
+        self.tab_scroll.scroll_to_item(self.active);
+    }
+
+    pub(super) fn start_fresh(&mut self, cx: &mut Cx) -> Result<()> {
+        let pending = self.recovery.pending.take();
+        if let Err(e) = self.save_workspace(false, cx) {
+            self.recovery.pending = pending;
+            return Err(e);
         }
         Ok(())
     }
 
-    pub(super) fn resume_connections(&mut self, targets: &[Target], cx: &mut Cx) {
-        for tab in &mut self.tabs {
-            tab.resume_connection = targets.contains(&tab.target);
+    pub(super) fn restore_interrupted(&mut self, targets: &[Target], cx: &mut Cx) {
+        let Some(snapshot) = self.recovery.pending.take() else {
+            return;
+        };
+        self.reopen_tabs(snapshot, cx);
+        // The interrupted snapshot is already marked unclean. Reconnect each
+        // previously open database once, without executing inactive tabs.
+        for target in targets {
+            self.resume_target(target.clone(), cx);
         }
-        self.load_active(cx);
     }
 
-    pub(super) fn resume_target(&mut self, cx: &mut Cx) {
-        let target = self.tab().target.clone();
-        let tab_id = self.tab().id;
+    pub(super) fn resume_target(&mut self, target: Target, cx: &mut Cx) {
         self.with_database(
             target.clone(),
-            Operation::Connect {
-                target: target.clone(),
-                tab_id,
-            },
+            Operation::Restore(target.clone()),
             cx,
             |_, _| Ok(()),
             move |s, result, cx| match result {
@@ -254,13 +285,12 @@ impl Workspace {
                         target.key(),
                         format!("{}Tables", target.key()),
                     ]);
-                    s.load_active(cx);
-                }
-                Err(e) => {
-                    s.toast(format!("Could not reconnect: {e}"), cx);
-                    if s.tab().id != tab_id && s.tab().target != target {
+                    if s.tab().target == target {
                         s.load_active(cx);
                     }
+                }
+                Err(e) => {
+                    s.toast(format!("Could not reconnect to {}: {e}", target.db), cx);
                 }
             },
         );

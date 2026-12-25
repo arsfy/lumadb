@@ -311,6 +311,7 @@ impl Tab {
     }
 }
 enum Operation {
+    Restore(Target),
     Connect {
         target: Target,
         tab_id: usize,
@@ -541,7 +542,7 @@ enum Form {
     Snippet(Option<String>),
     DeleteSnippet(String),
     SoftwareUpdate,
-    Reconnect(Vec<Target>),
+    RestoreWorkspace { tabs: usize, targets: Vec<Target> },
     BatchValue(Vec<String>),
     BatchDelete,
     Finder(finder::Finder),

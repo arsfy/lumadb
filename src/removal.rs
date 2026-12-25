@@ -80,10 +80,7 @@ impl Removal {
 }
 impl Workspace {
     pub(super) fn remove_object(&mut self, object: &Removal, cx: &mut Cx) -> Result<()> {
-        ensure!(
-            self.busy.is_none() && self.queries.is_empty(),
-            "Wait for the current query to finish"
-        );
+        ensure!(self.database_idle(), "Wait for the current query to finish");
         let current = self.tab().id;
         match object {
             Removal::TableGroup(t, g) => {
