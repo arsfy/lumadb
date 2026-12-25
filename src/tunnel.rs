@@ -10,12 +10,18 @@ pub struct Ssh {
 }
 
 use super::Profile;
-use anyhow::{Context as _, Result, ensure};
+#[cfg(unix)]
+use anyhow::Context as _;
+use anyhow::{Result, ensure};
+#[cfg(unix)]
 use std::{
     io::Read,
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     time::{Duration, Instant},
+};
+use std::{
+    path::{Path, PathBuf},
+    process::Child,
 };
 
 impl Ssh {

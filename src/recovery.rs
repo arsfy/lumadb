@@ -266,6 +266,14 @@ impl Workspace {
         );
     }
 
+    pub(super) fn save_before_update(&mut self, cx: &App) -> Result<()> {
+        anyhow::ensure!(
+            !self.recovery.failed && self.store.error.is_none(),
+            "Unable to save the workspace. Check storage before updating."
+        );
+        self.save_workspace(true, cx)
+    }
+
     fn finish_workspace(&mut self, cx: &App) {
         self.recovery.timer = None;
         if !self.recovery.closed {

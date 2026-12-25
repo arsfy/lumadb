@@ -1,0 +1,198 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  LUMADB_BUILD_COMMIT: ${{ github.sha }}
+  LUMADB_UPDATE_PUBLIC_KEY: ${{ vars.LUMADB_UPDATE_PUBLIC_KEY }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: python3 scripts/release.py --validate >> "$GITHUB_OUTPUT"
+      - name: Test release scripts
+        run: python3 scripts/test_release.py
+      - name: Require update verification key
+        run: test -n "$LUMADB_UPDATE_PUBLIC_KEY"
+
+  tests:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  macos:
+    needs: validate
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      # Signing and notarization are optional: without the secrets the app is ad-hoc
+      # signed (see packaging/RELEASE.md).
+      MACOS_SIGNING: ${{ secrets.MACOS_CERTIFICATE != '' && secrets.MACOS_SIGN_IDENTITY != '' }}
+      MACOS_NOTARIZING: ${{ secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - run: python scripts/release.py --set-version
+      - name: Import signing certificate
+        if: env.MACOS_SIGNING == 'true'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p ci "$RUNNER_TEMP/build.keychain"
+          security default-keychain -s "$RUNNER_TEMP/build.keychain"
+          security unlock-keychain -p ci "$RUNNER_TEMP/build.keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$RUNNER_TEMP/build.keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci "$RUNNER_TEMP/build.keychain"
+          echo "LUMADB_SIGN_IDENTITY=$MACOS_SIGN_IDENTITY" >> "$GITHUB_ENV"
+      - name: Configure notarization
+        if: env.MACOS_SIGNING == 'true' && env.MACOS_NOTARIZING == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          xcrun notarytool store-credentials lumadb --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
+          echo "LUMADB_NOTARY_PROFILE=lumadb" >> "$GITHUB_ENV"
+      - name: Report unsigned build
+        if: env.MACOS_SIGNING != 'true' || env.MACOS_NOTARIZING != 'true'
+        run: echo "::warning::macOS signing or notarization secrets are missing; the app is not notarized."
+      - run: scripts/bundle-macos.sh --target ${{ matrix.target }} --dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*.zip
+      - name: Remove signing keychain
+        if: always() && env.MACOS_SIGNING == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/build.keychain" || true
+
+  linux:
+    needs: validate
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - run: python scripts/release.py --set-version
+      - name: Dependencies
+        env:
+          APPIMAGETOOL_ARCH: ${{ matrix.arch }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig-dev libdbus-1-dev libssl-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-xinput-dev
+          sudo curl -fsSL -o /usr/local/bin/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$APPIMAGETOOL_ARCH.AppImage"
+          sudo chmod +x /usr/local/bin/appimagetool
+      - run: scripts/package-linux.sh
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.tar.gz
+
+  windows:
+    needs: validate
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - run: python scripts/release.py --set-version
+      - run: choco install innosetup -y
+      - run: scripts/package-windows.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          if-no-files-found: error
+          path: |
+            dist/*.exe
+            dist/*.zip
+
+  publish:
+    needs: [validate, tests, macos, linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      RELEASE_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate release notes
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$RELEASE_TAG" --jq .body > "$RUNNER_TEMP/release-notes.md"
+      - name: Sign update manifest and prepare download links
+        env:
+          LUMADB_UPDATE_PRIVATE_KEY: ${{ secrets.LUMADB_UPDATE_PRIVATE_KEY }}
+        run: |
+          LUMADB_RELEASE_NOTES_FILE="$RUNNER_TEMP/release-notes.md" scripts/release.sh \
+            --notes-output "$RUNNER_TEMP/published-release-notes.md"
+      - name: Upload all assets and publish
+        run: |
+          gh release create "$RELEASE_TAG" --verify-tag --draft --title "LumaDB $RELEASE_VERSION" \
+            --prerelease="$RELEASE_PRERELEASE" --latest=false
+          gh release upload "$RELEASE_TAG" dist/*
+          latest=true
+          if [ "$RELEASE_PRERELEASE" = true ]; then latest=false; fi
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease="$RELEASE_PRERELEASE" \
+            --latest="$latest" --notes-file "$RUNNER_TEMP/published-release-notes.md"

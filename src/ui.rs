@@ -87,6 +87,7 @@ static ICONS: LazyLock<HashMap<String, String>> =
 // artwork as full-color vector images so strokes, gradients and cutouts survive.
 pub(super) struct ProviderLogos {
     images: HashMap<&'static str, [Arc<RenderImage>; 2]>,
+    pub app: Arc<RenderImage>,
 }
 impl ProviderLogos {
     pub fn new(cx: &App) -> Self {
@@ -115,7 +116,10 @@ impl ProviderLogos {
                 (kind, [light, dark])
             })
             .collect();
-        Self { images }
+        let app = renderer
+            .render_single_frame(include_bytes!("../assets/lumadb.svg"), 0.125)
+            .expect("valid application icon");
+        Self { images, app }
     }
 }
 impl Workspace {
@@ -414,6 +418,17 @@ impl Workspace {
             .child(btn(p, "arrow-down-to-line", label("Import"), Import, cx))
             .child(btn(p, "arrow-up-from-line", label("Export"), Export, cx))
             .child(drag_area())
+            .when(self.updates.has_offer(), |r| {
+                r.child(
+                    tool(
+                        "software-update",
+                        "download",
+                        Software(updates::Cmd::Show),
+                        "Software update",
+                    )
+                    .text_color(p.blue),
+                )
+            })
             .child(tool(
                 "quick-open",
                 "search",
@@ -1266,6 +1281,8 @@ impl Render for Workspace {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         )));
         self.theme = p;
+        // A background operation or dialog may have just finished without a user action.
+        self.offer_update(w);
         if let Some(d) = self.dialog.as_mut() {
             d.focused = d
                 .fields

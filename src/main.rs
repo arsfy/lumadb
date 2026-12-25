@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod ai;
 mod assist;
 mod batch;
@@ -37,6 +39,7 @@ mod temporal;
 mod tests;
 mod transfer;
 mod ui;
+mod updates;
 mod workspace;
 use db::{Output, Page, Schema, ident, literal, select};
 use gpui::prelude::*;
@@ -142,6 +145,7 @@ impl Profile {
 struct Settings {
     #[serde(skip)]
     ai: ai::Config,
+    updates: updates::Options,
     profiles: Vec<Profile>,
     groups: Vec<String>,
     table_groups: HashMap<String, std::collections::BTreeMap<String, Vec<String>>>,
@@ -170,6 +174,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             ai: Default::default(),
+            updates: Default::default(),
             profiles: vec![],
             groups: vec![],
             table_groups: Default::default(),
@@ -319,6 +324,7 @@ struct Busy {
 }
 
 struct Workspace {
+    updates: updates::Manager,
     recovery: recovery::Autosave,
     logos: ui::ProviderLogos,
     settings: Settings,
@@ -365,6 +371,7 @@ enum Drag {
 }
 #[derive(Clone)]
 enum Action {
+    Software(updates::Cmd),
     Batch(batch::Cmd),
     QuickOpen,
     PickObject(usize),
@@ -518,6 +525,7 @@ struct Dialog {
 }
 #[derive(Clone)]
 enum Form {
+    SoftwareUpdate,
     Reconnect(Vec<Target>),
     BatchValue(Vec<String>),
     BatchDelete,
@@ -540,9 +548,10 @@ enum Form {
     DuplicateTable(Target, String, Option<dialogs::DuplicateSource>),
 }
 fn main() {
+    let handoff = updates::Handoff::take();
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx| {
+        .run(move |cx| {
             let bounds = Bounds::centered(None, size(px(1326.), px(802.)), cx);
             cx.open_window(
                 WindowOptions {
@@ -555,7 +564,13 @@ fn main() {
                     }),
                     ..Default::default()
                 },
-                |w, cx| cx.new(|cx| Workspace::new(w, cx)),
+                move |w, cx| {
+                    cx.new(|cx| {
+                        let mut app = Workspace::new(w, cx);
+                        app.start_updates(handoff, w, cx);
+                        app
+                    })
+                },
             )
             .detach_and_log_err(cx);
             cx.activate(true);

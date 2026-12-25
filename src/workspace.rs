@@ -129,6 +129,7 @@ impl Workspace {
             edit: None,
             busy: None,
             queries: Default::default(),
+            updates: Default::default(),
             recovery: Default::default(),
             notice: String::new(),
             notice_id: 0,
@@ -555,6 +556,19 @@ impl Workspace {
         }
     }
     pub(super) fn action(&mut self, mut action: Action, w: &mut Window, cx: &mut Cx) {
+        if self.update_dialog_open() && matches!(action, Submit | Cancel) {
+            self.update_action(
+                if matches!(action, Cancel) {
+                    updates::Cmd::Close
+                } else {
+                    updates::Cmd::Primary
+                },
+                w,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         self.resize_column = None;
         if self.tabs.is_empty()
             && matches!(
@@ -702,6 +716,7 @@ impl Workspace {
                     self.toast(e.to_string(), cx)
                 }
             }
+            Software(cmd) => self.update_action(cmd, w, cx),
             QuickOpen => self.quick_open(w, cx),
             PickObject(i) => self.pick_object(i, w, cx),
             Submit if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(Form::Finder(_))) => {
@@ -1511,7 +1526,9 @@ impl Workspace {
                 }
                 "escape" => Cancel,
                 "enter" => Submit,
-                "s" if cmd && !matches!(dialog.kind, Form::Reconnect(_)) => Submit,
+                "s" if cmd && !matches!(dialog.kind, Form::Reconnect(_) | Form::SoftwareUpdate) => {
+                    Submit
+                }
                 "tab" => {
                     let order = dialog.tab_order();
                     let n = order.len();

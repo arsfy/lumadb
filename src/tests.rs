@@ -854,6 +854,7 @@ fn preferences_sidebar_keeps_rows_aligned_across_themes(cx: &mut TestAppContext)
         ("pref-1", "pref-icon-1", 1),
         ("pref-2", "pref-icon-2", 2),
         ("pref-4", "pref-icon-4", 4),
+        ("pref-5", "pref-icon-5", 5),
         ("pref-0", "pref-icon-0", 0),
     ] {
         let icon = bounds(cx, glyph);
@@ -2561,7 +2562,7 @@ fn right_click(cx: &mut VisualTestContext, name: &'static str) {
     cx.run_until_parked();
 }
 #[cfg(debug_assertions)]
-fn click_control(cx: &mut VisualTestContext, name: &'static str) {
+pub(super) fn click_control(cx: &mut VisualTestContext, name: &'static str) {
     let p = bounds(cx, name).center();
     cx.simulate_click(p, Modifiers::default());
     cx.run_until_parked();

@@ -462,6 +462,7 @@ impl Workspace {
             ("Data Grid", "table-2"),
             ("Shortcuts", "keyboard"),
             ("AI", "zap"),
+            ("About", "info"),
         ];
         let sidebar_width = px(192.);
         let mut side = col()
@@ -489,7 +490,7 @@ impl Workspace {
                 cx,
             ));
         let groups = [
-            ("General", &[0, 3][..]),
+            ("General", &[0, 3, updates::PAGE][..]),
             ("Workspace", &[1, 2, ai::PAGE][..]),
         ];
         for (index, (group, pages)) in groups.into_iter().enumerate() {
@@ -695,6 +696,7 @@ impl Workspace {
                     .child(grid);
             }
             ai::PAGE => body = self.ai_settings(d, cx),
+            updates::PAGE => body = self.about(cx),
             _ => {
                 let mut list = box_view(p).bg(p.bg);
                 for (label, key) in [
@@ -1649,6 +1651,7 @@ impl Workspace {
         let content = match d.kind {
             Form::Finder(ref finder) => finder.view(d, self.theme, cx),
             Form::Prefs(_) => self.preferences(d, cx),
+            Form::SoftwareUpdate => self.update_dialog(d, cx),
             Form::Providers | Form::Profile(..) => self.connection(d, height, cx),
             Form::Info(i) | Form::Database(i) => self.database(d, i, cx),
             Form::Export | Form::Import => self.transfer_view(d, height, cx),

@@ -157,6 +157,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ai_settings(
             id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,
             endpoint TEXT NOT NULL,api_key TEXT NOT NULL,model TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS update_settings(
+            id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS workspace_tabs(
             id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, revision INTEGER NOT NULL)",
         )?;
@@ -264,6 +266,10 @@ impl Store {
             params![s.dark, s.dense, s.font, s.sidebar, s.limit, revision + 1],
         )?;
         tx.execute(
+            "INSERT OR REPLACE INTO update_settings(id,payload) VALUES(1,?)",
+            [serde_json::to_string(&s.updates)?],
+        )?;
+        tx.execute(
             "INSERT OR REPLACE INTO ai_settings(id,enabled,endpoint,api_key,model) VALUES(1,?,?,?,?)",
             params![s.ai.enabled, s.ai.endpoint, s.ai.key, s.ai.model],
         )?;
@@ -349,6 +355,14 @@ impl Store {
                 })
             },
         )?;
+        if let Some(json) = db
+            .query_row("SELECT payload FROM update_settings WHERE id=1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            s.updates = serde_json::from_str(&json)?;
+        }
         s.ai = db
             .query_row(
                 "SELECT enabled,endpoint,api_key,model FROM ai_settings WHERE id=1",
@@ -547,6 +561,8 @@ mod tests {
         let old = dir.path().join("connections.json");
         let path = dir.path().join("workspace.sqlite3");
         let mut s = Settings::default();
+        s.updates.automatic = false;
+        s.updates.channel = crate::updates::UpdateChannel::Preview;
         let mut p = Profile::new(1, "private-name", &["one", "two"]);
         p.options.insert("Schema".into(), "private-schema".into());
         let target = p.target(0, "one").key();

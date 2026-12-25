@@ -1,3 +1,6 @@
 .DS_Store
 /prototyping
 /target
+/dist
+/scripts/__pycache__/
+*.pem

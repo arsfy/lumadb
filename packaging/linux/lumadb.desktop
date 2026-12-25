@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LumaDB
+GenericName=Database Client
+Comment=Desktop database client for SQLite, MySQL and PostgreSQL
+Exec=lumadb
+Icon=lumadb
+Terminal=false
+Categories=Development;Database;
+StartupWMClass=lumadb

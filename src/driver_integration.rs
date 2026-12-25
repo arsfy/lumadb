@@ -570,21 +570,23 @@ fn ssh_server_forms(root: &mut gpui::TestAppContext) {
         cx.run_until_parked();
         cx.update(|_, cx| {
             let s = view.read(cx);
-            assert!(s.dialog.is_none() && s.tabs.is_empty() && s.sessions.is_empty());
+            // Closing after disconnect saves the editor, but must not reopen the tunnel or run SQL.
+            assert!(s.dialog.is_none() && s.sessions.is_empty());
+            assert_eq!(s.tabs.len(), 1);
+            assert_eq!(s.tab().editor.read(cx).value, "SELECT 123");
+            assert!(s.tab().data.rows.is_empty());
             assert!(!s.profile().online && s.profile().ssh.enabled);
         });
         perform(&view, cx, Connect(0));
         cx.update(|_, cx| {
             let s = view.read(cx);
             assert!(
-                s.tabs.is_empty() && s.session().is_some(),
+                s.tabs.len() == 1 && s.session().is_some() && s.tab().data.rows.is_empty(),
                 "{:?}",
                 s.dialog.as_ref().map(|d| &d.error)
             );
         });
-        for a in [Open("".into(), "SELECT 123".into()), RunAll] {
-            perform(&view, cx, a);
-        }
+        perform(&view, cx, RunAll);
         cx.update(|_, cx| {
             let s = view.read(cx);
             assert_eq!(s.tab().data.visible(0, 0), "123", "{}", s.tab().error);
@@ -642,7 +644,8 @@ fn index_methods(p: &Profile, pg: bool) -> Result<()> {
     assert_eq!(saved.rows[IDX][0].order, order);
     assert_eq!(saved.rows[UNIQUE][0].order, draft.rows[UNIQUE][0].order);
     db.write("DROP TABLE index_directions")?;
-    let cases: &[(&str, &str, &[(&str, &str)])] = if pg {
+    type IndexMethodCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let cases: &[IndexMethodCase<'_>] = if pg {
         &[(
             "access_types",
             "(n INT, payload JSONB, location POINT)",
