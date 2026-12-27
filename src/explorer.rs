@@ -57,6 +57,15 @@ pub(super) enum ConnectionItem {
     Profile { index: usize, row: usize },
 }
 
+impl ConnectionItem {
+    pub(super) fn row(self) -> usize {
+        match self {
+            Self::Group(index) => index,
+            Self::Profile { row, .. } => row,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TableKind {
     Root,
@@ -83,11 +92,16 @@ impl TableItem {
 impl Workspace {
     // Profile indices are part of Target and must stay stable across a move.
     pub(super) fn sidebar_profiles(&self) -> Vec<usize> {
+        // Count hidden members too so opening a group mid-drag doesn't
+        // change row comparisons or the visual order of a multi-selection.
+        let groups: HashMap<_, _> = self.settings.groups.iter().zip(1..).collect();
         let mut order: Vec<_> = (0..self.settings.profiles.len()).collect();
         order.sort_by_key(|&i| {
-            self.settings.profiles[i]
-                .sidebar_position
-                .unwrap_or(usize::MAX)
+            let p = &self.settings.profiles[i];
+            (
+                groups.get(&p.group).copied().unwrap_or(0),
+                p.sidebar_position.unwrap_or(usize::MAX),
+            )
         });
         order
     }
@@ -96,6 +110,7 @@ impl Workspace {
         &mut self,
         source: ConnectionItem,
         destination: Option<ConnectionItem>,
+        after: bool,
         cx: &mut Cx,
     ) {
         use ConnectionItem::{Group, Profile};
@@ -111,10 +126,14 @@ impl Workspace {
                 if from >= groups.len() || to >= groups.len() {
                     return;
                 }
+                let at = to + usize::from(after) - usize::from(from < to);
+                if at == from {
+                    return;
+                }
                 let name = groups.remove(from);
-                groups.insert(to, name);
+                groups.insert(at, name);
             }
-            Profile { index: from, row } => {
+            Profile { index: from, .. } => {
                 let profiles = &self.settings.profiles;
                 let Some(source) = profiles.get(from) else {
                     return;
@@ -135,17 +154,11 @@ impl Workspace {
                         };
                         (name.clone(), order.len())
                     }
-                    Some(Profile {
-                        index,
-                        row: target_row,
-                    }) => {
+                    Some(Profile { index, .. }) => {
                         let Some(at) = order.iter().position(|&i| i == index) else {
                             return;
                         };
-                        (
-                            profiles[index].group.clone(),
-                            at + usize::from(row < target_row),
-                        )
+                        (profiles[index].group.clone(), at + usize::from(after))
                     }
                 };
                 order.splice(at..at, moving.iter().copied());
@@ -166,7 +179,13 @@ impl Workspace {
 }
 
 impl Workspace {
-    pub(super) fn drop_table_item(&mut self, source: &TableItem, dest: &TableItem, cx: &mut Cx) {
+    pub(super) fn drop_table_item(
+        &mut self,
+        source: &TableItem,
+        dest: &TableItem,
+        after: bool,
+        cx: &mut Cx,
+    ) {
         use TableKind::*;
         let t = &source.target;
         if !source.can_drop_on(dest) || !self.sessions.contains_key(t) {
@@ -238,7 +257,7 @@ impl Workspace {
                     .iter()
                     .position(|n| *n == dest.name)
                     .expect("drop anchor is not in the moving selection")
-                    + usize::from(source.row < dest.row)
+                    + usize::from(after)
             } else {
                 members.len()
             };

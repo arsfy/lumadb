@@ -5542,20 +5542,32 @@ fn picker_and_settings_icon_tips(cx: &mut TestAppContext) {
 }
 
 #[cfg(debug_assertions)]
-fn drag_sidebar(cx: &mut VisualTestContext, from: &'static str, to: &'static str) {
+fn begin_sidebar_drag(cx: &mut VisualTestContext, from: &'static str) {
     use gpui::MouseButton::Left;
     let start = bounds(cx, from).center();
-    let dest = bounds(cx, to).center();
     let mods = Modifiers::default();
     cx.simulate_mouse_move(start, None, mods);
     cx.simulate_mouse_down(start, Left, mods);
     cx.run_until_parked();
     cx.simulate_mouse_move(start + point(px(8.), px(0.)), Left, mods);
     cx.run_until_parked();
+}
+
+#[cfg(debug_assertions)]
+fn finish_sidebar_drag(cx: &mut VisualTestContext, to: &'static str, dy: f32) {
+    use gpui::MouseButton::Left;
+    let dest = bounds(cx, to).center() + point(px(0.), px(dy));
+    let mods = Modifiers::default();
     cx.simulate_mouse_move(dest, Left, mods);
     cx.run_until_parked();
     cx.simulate_mouse_up(dest, Left, mods);
     cx.run_until_parked();
+}
+
+#[cfg(debug_assertions)]
+fn drag_sidebar(cx: &mut VisualTestContext, from: &'static str, to: &'static str) {
+    begin_sidebar_drag(cx, from);
+    finish_sidebar_drag(cx, to, 0.);
 }
 
 #[cfg(debug_assertions)]
@@ -6141,4 +6153,167 @@ fn sidebar_drag_scrolls_under_a_stationary_pointer(root: &mut TestAppContext) {
     cx.run_until_parked();
     frames(cx, 2);
     assert_eq!(scroll.offset().y, released);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_table_drag_opens_only_the_group_hovered_continuously(root: &mut TestAppContext) {
+    use gpui::MouseButton::Left;
+    let clock = root.executor();
+    let (view, cx) = root.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let t = Target::new(0, "shop_db");
+    for (name, members) in [
+        (
+            "Archive",
+            vec!["orders".into(), "payments".into(), "products".into()],
+        ),
+        ("Reports", vec!["reviews".into(), "users".into()]),
+        ("Sales", vec!["customers".into()]),
+    ] {
+        perform(
+            &view,
+            cx,
+            Explore(crate::explorer::Cmd::Move(
+                Some(t.clone()),
+                members,
+                name.into(),
+            )),
+        );
+    }
+    let archive = "table-group-Archive";
+    let reports = "table-group-Reports";
+    click_control(cx, archive);
+    click_control(cx, reports);
+    let mods = Modifiers::default();
+    let hover = |cx: &mut VisualTestContext, group, dx, ms| {
+        let pos = bounds(cx, group).center() + point(px(dx), px(0.));
+        cx.simulate_mouse_move(pos, Left, mods);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    begin_sidebar_drag(cx, "node-Tables-customers");
+    hover(cx, archive, 0., 300);
+    hover(cx, reports, 0., 300);
+    hover(cx, archive, 0., 300);
+    assert!(cx.debug_bounds("node-Tables-orders").is_none());
+    assert!(cx.debug_bounds("node-Tables-reviews").is_none());
+    // Small movements within the row should not reset the dwell time.
+    hover(cx, archive, 5., 220);
+    cx.update(|_, cx| assert!(cx.has_active_drag()));
+    finish_sidebar_drag(cx, "node-Tables-products", 0.);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let groups = &s.settings.table_groups[&t.key()];
+        assert_eq!(
+            groups["Archive"],
+            ["orders", "payments", "customers", "products"]
+        );
+        assert!(groups["Sales"].is_empty());
+        assert!(!s.group_expanded(&crate::explorer::group_key(Some(&t), "Reports")));
+    });
+
+    // Coming from above, the top half of the first row inserts at the start.
+    begin_sidebar_drag(cx, "node-Tables-categories");
+    hover(cx, reports, 0., 550);
+    finish_sidebar_drag(cx, "node-Tables-reviews", -7.);
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).settings.table_groups[&t.key()]["Reports"],
+            ["categories", "reviews", "users"]
+        );
+    });
+    click_control(cx, reports);
+
+    // Aborting a hover must not expand the group during the next drag.
+    begin_sidebar_drag(cx, "node-Tables-customers");
+    hover(cx, reports, 0., 300);
+    cx.update(|w, cx| assert!(cx.stop_active_drag(w)));
+    cx.run_until_parked();
+    begin_sidebar_drag(cx, archive);
+    hover(cx, reports, 0., 600);
+    assert!(cx.debug_bounds("node-Tables-reviews").is_none());
+    cx.update(|w, cx| assert!(cx.stop_active_drag(w)));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_connection_hover_and_precise_drops_survive_restart(root: &mut TestAppContext) {
+    use crate::storage::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.sqlite");
+    let mut store = Store::isolated(&path).unwrap().0;
+    let mut settings = crate::fixtures::settings();
+    settings.profiles[0].online = false;
+    settings
+        .profiles
+        .push(crate::Profile::new(2, "Sandbox", &["demo"]));
+    settings.groups = vec!["Dev".into(), "Staging".into(), "QA".into()];
+    settings.profiles[1].group = "Dev".into();
+    settings.profiles[2].group = "Dev".into();
+    store.save(&settings).unwrap();
+    let clock = root.executor();
+    let (view, cx) =
+        root.add_window_view(move |w, cx| Workspace::from_store((store, settings), w, cx));
+    perform(&view, cx, Collapse);
+    let hover = |cx: &mut VisualTestContext, id, ms| {
+        let pos = bounds(cx, id).center();
+        cx.simulate_mouse_move(pos, gpui::MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+
+    // Dragging a group reorders it without opening the other group.
+    begin_sidebar_drag(cx, "group-QA");
+    hover(cx, "group-Dev", 550);
+    assert!(cx.debug_bounds("profile-1").is_none());
+    finish_sidebar_drag(cx, "group-Dev", 7.);
+    assert!(bounds(cx, "group-Dev").top() < bounds(cx, "group-QA").top());
+    assert!(bounds(cx, "group-QA").top() < bounds(cx, "group-Staging").top());
+
+    for id in ["profile-3", "profile-0"] {
+        let pos = bounds(cx, id).center();
+        cx.simulate_click(
+            pos,
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+        );
+        cx.run_until_parked();
+    }
+    begin_sidebar_drag(cx, "profile-3");
+    hover(cx, "group-Staging", 300);
+    hover(cx, "group-Dev", 300);
+    assert!(cx.debug_bounds("profile-1").is_none());
+    hover(cx, "group-Dev", 220);
+    bounds(cx, "profile-1");
+    finish_sidebar_drag(cx, "profile-1", -7.);
+    for pair in ["profile-0", "profile-3", "profile-1", "profile-2"].windows(2) {
+        assert!(bounds(cx, pair[0]).top() < bounds(cx, pair[1]).top());
+    }
+    begin_sidebar_drag(cx, "profile-2");
+    finish_sidebar_drag(cx, "profile-0", 7.);
+    cx.update(|w, _| w.remove_window());
+    drop(view);
+    cx.run_until_parked();
+
+    let saved = Store::isolated(&path).unwrap();
+    let (view, cx) = root.add_window_view(move |w, cx| Workspace::from_store(saved, w, cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.settings.groups, ["Dev", "QA", "Staging"]);
+        assert!(s.group_expanded("group:Dev"));
+        assert!(!s.group_expanded("group:Staging"));
+        assert!(
+            s.settings
+                .profiles
+                .iter()
+                .all(|p| p.group == "Dev" && !p.online)
+        );
+        assert_eq!(s.sidebar_profiles(), [0, 2, 3, 1]);
+    });
 }

@@ -160,7 +160,94 @@ fn insertion_line(style: StyleRefinement, p: Theme, after: bool) -> StyleRefinem
     }])
 }
 
-fn table_drag(el: Stateful<Div>, item: TableItem, p: Theme, cx: &Cx) -> Stateful<Div> {
+fn expand_group_on_hover(
+    key: &str,
+    workspace: &WeakEntity<Workspace>,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    // Only a continuously hovered drop target keeps this timer alive.
+    w.use_keyed_state(key.to_owned(), cx, |_, cx| {
+        let key = key.to_owned();
+        let workspace = workspace.clone();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let _ = workspace.update(cx, |s, cx| {
+                if cx.has_active_drag() && s.settings.collapsed_groups.remove(&key) {
+                    s.persist_group_state(cx);
+                    cx.notify();
+                }
+            });
+        })
+    });
+}
+
+#[derive(Clone)]
+struct SidebarDrop {
+    midpoint: Option<std::rc::Rc<std::cell::Cell<Pixels>>>,
+    collapsed_group: Option<(String, WeakEntity<Workspace>)>,
+}
+
+impl SidebarDrop {
+    fn track(
+        el: Stateful<Div>,
+        measure: bool,
+        collapsed: Option<String>,
+        cx: &Cx,
+    ) -> (Stateful<Div>, Self) {
+        let midpoint = (measure && cx.has_active_drag())
+            .then(|| std::rc::Rc::new(std::cell::Cell::new(px(0.))));
+        let el = el.when_some(midpoint.clone(), |d, center| {
+            d.child(
+                canvas(move |b, _, _| center.set(b.center().y), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+        });
+        (
+            el,
+            Self {
+                midpoint,
+                collapsed_group: collapsed.map(|key| (key, cx.weak_entity())),
+            },
+        )
+    }
+
+    // Use the same midpoint for the insertion line and the actual drop.
+    // Near the center keep the direction of travel to avoid a flickering line.
+    fn after(&self, from: usize, to: usize, w: &Window) -> bool {
+        if let Some(center) = &self.midpoint {
+            let dy = w.mouse_position().y - center.get();
+            if dy.abs() > px(2.) {
+                return dy > px(0.);
+            }
+        }
+        from < to
+    }
+
+    fn hover(
+        &self,
+        style: StyleRefinement,
+        p: Theme,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> StyleRefinement {
+        if let Some((key, workspace)) = &self.collapsed_group {
+            expand_group_on_hover(key, workspace, w, cx);
+        }
+        style.bg(p.selected).opacity(1.)
+    }
+}
+
+fn table_drag(
+    el: Stateful<Div>,
+    item: TableItem,
+    collapsed_group: Option<String>,
+    p: Theme,
+    cx: &Cx,
+) -> Stateful<Div> {
     use std::rc::Rc;
     let item = Rc::new(item);
     let el = if item.kind == TableKind::Root {
@@ -168,43 +255,32 @@ fn table_drag(el: Stateful<Div>, item: TableItem, p: Theme, cx: &Cx) -> Stateful
     } else {
         sidebar_drag(el, item.clone(), item.name.clone(), p, cx)
     };
+    let (el, drop) = SidebarDrop::track(el, item.kind == TableKind::Table, collapsed_group, cx);
+    let hint = drop.clone();
     let dest = item.clone();
-    el.drag_over::<Rc<TableItem>>(move |style, source, _, _| {
+    el.drag_over::<Rc<TableItem>>(move |style, source, w, cx| {
         if !source.can_drop_on(&dest) {
             style
         } else if source.kind == dest.kind {
-            insertion_line(style, p, source.row < dest.row)
+            insertion_line(style, p, hint.after(source.row, dest.row, w))
         } else {
-            style.bg(p.selected).opacity(1.)
+            hint.hover(style, p, w, cx)
         }
     })
-    .on_drop(
-        cx.listener(move |s, source: &Rc<TableItem>, _, cx| s.drop_table_item(source, &item, cx)),
-    )
+    .on_drop(cx.listener(move |s, source: &Rc<TableItem>, w, cx| {
+        s.drop_table_item(source, &item, drop.after(source.row, item.row, w), cx)
+    }))
 }
 
-fn connection_drop<E: InteractiveElement>(
-    el: E,
-    target: Option<ConnectionItem>,
-    p: Theme,
-    cx: &Cx,
-) -> E {
-    el.drag_over::<ConnectionItem>(move |style, source, _, _| {
-        if Some(*source) == target {
-            return style;
-        }
-        match (*source, target) {
-            (ConnectionItem::Group(a), Some(ConnectionItem::Group(b)))
-            | (
-                ConnectionItem::Profile { row: a, .. },
-                Some(ConnectionItem::Profile { row: b, .. }),
-            ) => insertion_line(style, p, a < b),
-            (ConnectionItem::Group(_), _) => style,
-            (ConnectionItem::Profile { .. }, _) => style.bg(p.selected).opacity(1.),
-        }
+fn connection_root<E: InteractiveElement>(el: E, p: Theme, cx: &Cx) -> E {
+    el.drag_over::<ConnectionItem>(move |style, source, _, _| match source {
+        ConnectionItem::Group(_) => style,
+        ConnectionItem::Profile { .. } => style.bg(p.selected).opacity(1.),
     })
     .on_drop(
-        cx.listener(move |s, item: &ConnectionItem, _, cx| s.drop_connection(*item, target, cx)),
+        cx.listener(move |s, item: &ConnectionItem, _, cx| {
+            s.drop_connection(*item, None, false, cx)
+        }),
     )
 }
 
@@ -212,11 +288,28 @@ fn connection_drag(
     el: Stateful<Div>,
     item: ConnectionItem,
     name: &str,
+    collapsed_group: Option<String>,
     p: Theme,
     cx: &Cx,
 ) -> Stateful<Div> {
+    use ConnectionItem::{Group, Profile};
     let el = sidebar_drag(el, item, name.to_owned(), p, cx);
-    connection_drop(el, Some(item), p, cx)
+    let (el, drop) = SidebarDrop::track(el, true, collapsed_group, cx);
+    let hint = drop.clone();
+    el.drag_over::<ConnectionItem>(move |style, source, w, cx| match (*source, item) {
+        (a, b) if a == b => style,
+        (Profile { .. }, Group(_)) => hint.hover(style, p, w, cx),
+        (Group(_), Profile { .. }) => style,
+        _ => insertion_line(style, p, hint.after(source.row(), item.row(), w)),
+    })
+    .on_drop(cx.listener(move |s, source: &ConnectionItem, w, cx| {
+        s.drop_connection(
+            *source,
+            Some(item),
+            drop.after(source.row(), item.row(), w),
+            cx,
+        )
+    }))
 }
 
 struct Tooltip(Theme, SharedString);
@@ -1216,7 +1309,7 @@ impl Workspace {
                 row,
             };
             let d = hit(d, Toggle(key), cx).when(category == "Tables", |d| {
-                table_drag(d, table_item(TableKind::Root, category, 0), p, cx)
+                table_drag(d, table_item(TableKind::Root, category, 0), None, p, cx)
             });
             list = list.child(self.node_context(d, Node::Folder(t.clone(), category), cx));
             if !show {
@@ -1251,16 +1344,25 @@ impl Workspace {
                                 .text_color(p.dim)
                                 .child(names.len().to_string()),
                         );
+                    let collapsed = (!expanded).then(|| key.clone());
                     let d =
                         d.on_click(cx.listener(move |s, _, w, cx| {
                             s.action(ToggleGroup(key.clone()), w, cx)
                         }));
                     list = list.child(self.node_context(
-                        table_drag(d, table_item(TableKind::Group, group, group_row), p, cx),
+                        table_drag(
+                            d,
+                            table_item(TableKind::Group, group, group_row),
+                            collapsed,
+                            p,
+                            cx,
+                        ),
                         Node::Group(Some(t.clone()), group.into()),
                         cx,
                     ));
                     if !expanded {
+                        // Keep insertion direction stable if this group opens mid-drag.
+                        table_row += names.len();
                         continue;
                     }
                 }
@@ -1316,7 +1418,13 @@ impl Workspace {
                             }
                         }));
                         table_row += 1;
-                        table_drag(d, table_item(TableKind::Table, name, table_row), p, cx)
+                        table_drag(
+                            d,
+                            table_item(TableKind::Table, name, table_row),
+                            None,
+                            p,
+                            cx,
+                        )
                     } else {
                         d.on_mouse_down(
                             MouseButton::Left,
@@ -1471,7 +1579,6 @@ impl Workspace {
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll);
         let order = self.sidebar_profiles();
-        let mut profile_row = 0;
         for (index, group) in std::iter::once("")
             .chain(self.settings.groups.iter().map(String::as_str))
             .enumerate()
@@ -1479,6 +1586,7 @@ impl Workspace {
             if !group.is_empty() {
                 let key = explorer::group_key(None, group);
                 let open = self.group_expanded(&key) || search;
+                let collapsed = (!open).then(|| key.clone());
                 let d = self
                     .tree_node(
                         key.clone(),
@@ -1493,13 +1601,14 @@ impl Workspace {
                     .on_click(
                         cx.listener(move |s, _, w, cx| s.action(ToggleGroup(key.clone()), w, cx)),
                     );
-                let d = connection_drag(d, ConnectionItem::Group(index - 1), group, p, cx);
+                let d =
+                    connection_drag(d, ConnectionItem::Group(index - 1), group, collapsed, p, cx);
                 list = list.child(self.node_context(d, Node::Group(None, group.into()), cx));
                 if !open {
                     continue;
                 }
             }
-            for &idx in &order {
+            for (profile_row, &idx) in order.iter().enumerate() {
                 let profile = &self.settings.profiles[idx];
                 if profile.group != group {
                     continue;
@@ -1583,8 +1692,7 @@ impl Workspace {
                     index: idx,
                     row: profile_row,
                 };
-                profile_row += 1;
-                let d = connection_drag(d, item, &profile.name, p, cx);
+                let d = connection_drag(d, item, &profile.name, None, p, cx);
                 list = list.child(self.node_context(d, Node::Connection(idx), cx));
                 if !open {
                     continue;
@@ -1661,43 +1769,38 @@ impl Workspace {
             )
             .child(
                 self.node_context(
-                    connection_drop(
-                        row().debug_selector(|| "connections-heading".into()),
-                        None,
-                        p,
-                        cx,
-                    )
-                    .h(px(28.))
-                    .flex_none()
-                    .pl(px(19.))
-                    .pr(px(12.))
-                    .text_size(px(12.))
-                    .text_color(p.dim)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Connections")
-                    .child(gap())
-                    .child(
-                        icon_btn(p, "folder-plus", "New connection group", Group, cx)
-                            .id("new-group")
-                            .debug_selector(|| "new-group".into()),
-                    )
-                    .child(
-                        icon_btn(p, "chevrons-down-up", "Collapse all", Collapse, cx)
-                            .id("collapse-tree")
-                            .debug_selector(|| "collapse-tree".into()),
-                    )
-                    .child(
-                        icon_btn(p, "plus", "New connection", NewConnection, cx)
-                            .id("add-connection")
-                            .debug_selector(|| "add-connection".into()),
-                    ),
+                    connection_root(row().debug_selector(|| "connections-heading".into()), p, cx)
+                        .h(px(28.))
+                        .flex_none()
+                        .pl(px(19.))
+                        .pr(px(12.))
+                        .text_size(px(12.))
+                        .text_color(p.dim)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Connections")
+                        .child(gap())
+                        .child(
+                            icon_btn(p, "folder-plus", "New connection group", Group, cx)
+                                .id("new-group")
+                                .debug_selector(|| "new-group".into()),
+                        )
+                        .child(
+                            icon_btn(p, "chevrons-down-up", "Collapse all", Collapse, cx)
+                                .id("collapse-tree")
+                                .debug_selector(|| "collapse-tree".into()),
+                        )
+                        .child(
+                            icon_btn(p, "plus", "New connection", NewConnection, cx)
+                                .id("add-connection")
+                                .debug_selector(|| "add-connection".into()),
+                        ),
                     Node::Root,
                     cx,
                 ),
             )
             .child(
                 self.node_context(
-                    list.child(connection_drop(
+                    list.child(connection_root(
                         div()
                             .flex_grow(1.)
                             .min_h(px(26.))
@@ -1705,7 +1808,6 @@ impl Workspace {
                             .debug_selector(|| "connections-empty".into())
                             .opacity(0.)
                             .child(row().h(px(26.)).justify_center().child("Move to top level")),
-                        None,
                         p,
                         cx,
                     )),
