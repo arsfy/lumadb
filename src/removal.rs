@@ -87,7 +87,9 @@ impl Workspace {
                 if let Some(groups) = self.settings.table_groups.get_mut(&t.key()) {
                     groups.remove(g);
                 }
-                self.opened.remove(&explorer::group_key(Some(t), g));
+                self.settings
+                    .collapsed_groups
+                    .remove(&explorer::group_key(Some(t), g));
             }
             Removal::Group(g) => {
                 self.settings.groups.retain(|n| n != g);
@@ -96,7 +98,9 @@ impl Workspace {
                         p.group.clear();
                     }
                 }
-                self.opened.remove(&format!("group:{g}"));
+                self.settings
+                    .collapsed_groups
+                    .remove(&explorer::group_key(None, g));
             }
             Removal::Query(t, name) => {
                 for tab in &mut self.tabs {
@@ -276,8 +280,12 @@ impl Workspace {
             tab.error_sql.clear();
             true
         });
-        self.opened.retain(|key| key.starts_with("group:"));
-        self.reveal_tables(&fallback);
+        self.settings.collapsed_groups = std::mem::take(&mut self.settings.collapsed_groups)
+            .into_iter()
+            .filter_map(key)
+            .collect();
+        self.opened.clear();
+        self.expand_table_path(&fallback);
         self.selected_node.clear();
 
         self.idle.target = remap(self.idle.target.clone()).unwrap_or(fallback);

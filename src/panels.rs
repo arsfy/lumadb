@@ -1088,7 +1088,7 @@ impl Workspace {
                         cx,
                     ),
                 }
-                s.reveal_tables(&created);
+                s.reveal_tables(&created, cx);
                 s.load_branch(created, cx);
             },
         );
@@ -1319,7 +1319,7 @@ impl Workspace {
                 s.dismiss_dialog(cx);
                 if let Some(session) = session {
                     s.attach(t.clone(), session);
-                    s.reveal_tables(&t);
+                    s.reveal_tables(&t, cx);
                     if first || existing.is_some() {
                         s.activate(s.active, cx)
                     }

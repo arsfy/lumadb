@@ -152,6 +152,8 @@ impl Store {
         }
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS connection_order(profile INTEGER PRIMARY KEY, position INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS sidebar_state(
+            id INTEGER PRIMARY KEY CHECK(id=1), collapsed_groups TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS query_history(
             endpoint TEXT NOT NULL, db TEXT NOT NULL, namespace TEXT NOT NULL,
             revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(endpoint,db,namespace));
@@ -243,6 +245,35 @@ impl Store {
         }
         self.write(s, None)
     }
+    fn write_group_state(db: &Connection, s: &Settings) -> Result<()> {
+        db.execute(
+            "INSERT OR REPLACE INTO sidebar_state(id,collapsed_groups) VALUES(1,?)",
+            [serde_json::to_string(&s.collapsed_groups)?],
+        )?;
+        Ok(())
+    }
+    // Folding a group shouldn't rewrite connections, secrets and saved queries.
+    pub(super) fn save_group_state(&mut self, s: &Settings) -> Result<()> {
+        if self.revision == 0 {
+            return self.save(s);
+        }
+        let tx = self
+            .db
+            .as_mut()
+            .unwrap()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            tx.execute(
+                "UPDATE preferences SET revision=revision+1 WHERE id=1 AND revision=?",
+                [self.revision]
+            )? == 1,
+            "Workspace changed in another window. Reopen LumaDB."
+        );
+        Self::write_group_state(&tx, s)?;
+        tx.commit()?;
+        self.revision += 1;
+        Ok(())
+    }
     fn write(&mut self, s: &Settings, legacy: Option<&[u8]>) -> Result<()> {
         validate(s)?;
         let tx = self
@@ -319,6 +350,7 @@ impl Store {
                 ],
             )?;
         }
+        Self::write_group_state(&tx, s)?;
         for (i, n) in s.groups.iter().enumerate() {
             tx.execute("INSERT INTO groups VALUES(?,?)", params![i, n])?;
         }
@@ -442,6 +474,16 @@ impl Store {
                 #[cfg(test)]
                 fixture: false,
             });
+        }
+        if let Some(json) = db
+            .query_row(
+                "SELECT collapsed_groups FROM sidebar_state WHERE id=1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            s.collapsed_groups = serde_json::from_str(&json)?;
         }
         s.groups = db
             .prepare("SELECT name FROM groups ORDER BY position")?

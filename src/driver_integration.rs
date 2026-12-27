@@ -1170,8 +1170,10 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
 fn data_workflow_recovers_idle_connection(root: &mut gpui::TestAppContext) {
     use crate::{Action::*, Settings, Workspace, tests::perform};
     for provider in [0, 1] {
-        let p = test_profile(provider).unwrap();
+        let mut p = test_profile(provider).unwrap();
+        p.group = "Dev".into();
         let settings = Settings {
+            groups: vec![p.group.clone(), "Archive".into()],
             profiles: vec![p],
             ..Default::default()
         };
@@ -1182,8 +1184,10 @@ fn data_workflow_recovers_idle_connection(root: &mut gpui::TestAppContext) {
         for a in [Connect(0), Open("Draft".into(), "SELECT 7".into()), Run] {
             perform(&view, cx, a);
         }
+        perform(&view, cx, Collapse);
         let old = cx.update(|_, cx| {
             let s = view.read(cx);
+            assert!(!s.group_expanded("group:Dev"));
             let Some(crate::Database::Remote(server)) = &s.session().unwrap().db else {
                 unreachable!()
             };
@@ -1210,6 +1214,8 @@ fn data_workflow_recovers_idle_connection(root: &mut gpui::TestAppContext) {
                 unreachable!()
             };
             assert!(!Arc::ptr_eq(&old, &server.health));
+            assert!(s.group_expanded("group:Dev"));
+            assert!(!s.group_expanded("group:Archive"));
             assert_eq!(session.history.len(), 1);
             assert_eq!(s.tab().editor.read(cx).value, "SELECT 7");
             assert_eq!(s.tab().data.visible(0, 0), "7");

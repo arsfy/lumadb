@@ -927,7 +927,13 @@ impl Workspace {
                     self.opened.insert(k);
                 }
             }
-            Collapse => self.opened.clear(),
+            ToggleGroup(k) => {
+                if !self.settings.collapsed_groups.remove(&k) {
+                    self.settings.collapsed_groups.insert(k);
+                }
+                self.persist_group_state(cx);
+            }
+            Collapse => self.collapse_all(cx),
             Sidebar => self.sidebar = !self.sidebar,
             ToggleTheme => {
                 self.settings.dark = Some(!self.theme.dark);
@@ -963,7 +969,7 @@ impl Workspace {
                     self.open_session(t.clone(), Use(t), w, cx);
                     return;
                 }
-                self.reveal_tables(&t);
+                self.reveal_tables(&t, cx);
                 self.idle.target = t.clone();
                 if self.tab().table.is_none() && !self.tab().history {
                     let tab = self.tab_mut();

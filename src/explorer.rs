@@ -132,9 +132,7 @@ impl Workspace {
                 for i in moving {
                     self.settings.profiles[i].group = group.clone();
                 }
-                if !group.is_empty() {
-                    self.opened.insert(group_key(None, &group));
-                }
+                self.expand_connection_group(from);
                 self.selected_node = format!("p{from}");
                 self.selection = Default::default();
             }
@@ -197,10 +195,13 @@ fn dump(t: &Target, names: Option<Vec<String>>) -> (String, Action) {
 fn file_stem(name: &str) -> String {
     name.replace(['/', '\\', ':', '\0'], "_")
 }
+fn table_group_key(target: &str, name: &str) -> String {
+    format!("{target}table-group:{name}")
+}
 pub fn group_key(scope: Option<&Target>, name: &str) -> String {
     scope.map_or_else(
         || format!("group:{name}"),
-        |t| format!("{}table-group:{name}", t.key()),
+        |t| table_group_key(&t.key(), name),
     )
 }
 
@@ -234,12 +235,54 @@ impl Workspace {
         );
     }
 
-    pub(super) fn reveal_tables(&mut self, t: &Target) {
-        if let Some(profile) = self.settings.profiles.get(t.profile)
-            && !profile.group.is_empty()
-        {
-            self.opened.insert(group_key(None, &profile.group));
+    pub(super) fn group_expanded(&self, key: &str) -> bool {
+        !self.settings.collapsed_groups.contains(key)
+    }
+
+    pub(super) fn persist_group_state(&mut self, cx: &mut Cx) {
+        if let Err(e) = self.store.save_group_state(&self.settings) {
+            self.toast(e.to_string(), cx);
         }
+    }
+
+    pub(super) fn collapse_all(&mut self, cx: &mut Cx) {
+        self.opened.clear();
+        let s = &mut self.settings;
+        let before = s.collapsed_groups.len();
+        s.collapsed_groups
+            .extend(s.groups.iter().map(|g| group_key(None, g)));
+        for (target, groups) in &s.table_groups {
+            s.collapsed_groups
+                .extend(groups.keys().map(|g| table_group_key(target, g)));
+        }
+        if s.collapsed_groups.len() != before {
+            self.persist_group_state(cx);
+        }
+    }
+
+    fn expand_connection_group(&mut self, index: usize) -> bool {
+        let Some(profile) = self.settings.profiles.get(index) else {
+            return false;
+        };
+        !profile.group.is_empty()
+            && self
+                .settings
+                .collapsed_groups
+                .remove(&group_key(None, &profile.group))
+    }
+
+    pub(super) fn reveal_connection_group(&mut self, index: usize, cx: &mut Cx) {
+        if self.expand_connection_group(index) {
+            self.persist_group_state(cx);
+        }
+    }
+
+    pub(super) fn reveal_tables(&mut self, t: &Target, cx: &mut Cx) {
+        self.reveal_connection_group(t.profile, cx);
+        self.expand_table_path(t);
+    }
+
+    pub(super) fn expand_table_path(&mut self, t: &Target) {
         self.opened.extend([
             format!("p{}", t.profile),
             t.database_key(),
@@ -313,7 +356,7 @@ impl Workspace {
             for (group, names) in self.group_tables(t, &filter) {
                 if group.is_empty()
                     || !filter.is_empty()
-                    || self.opened.contains(&group_key(Some(t), group))
+                    || self.group_expanded(&group_key(Some(t), group))
                 {
                     list.extend(names.into_iter().cloned());
                 }
@@ -321,7 +364,7 @@ impl Workspace {
         } else {
             let order = self.sidebar_profiles();
             for g in std::iter::once("").chain(self.settings.groups.iter().map(String::as_str)) {
-                if g.is_empty() || !filter.is_empty() || self.opened.contains(&group_key(None, g)) {
+                if g.is_empty() || !filter.is_empty() || self.group_expanded(&group_key(None, g)) {
                     list.extend(
                         order
                             .iter()
@@ -399,12 +442,12 @@ impl Workspace {
                 entries.push(entry("New Connection…", Explore(Cmd::ConnectIn(g.clone()))));
             }
             entries.push(entry(
-                if self.opened.contains(&k) {
+                if self.group_expanded(&k) {
                     "Collapse Group"
                 } else {
                     "Expand Group"
                 },
-                Toggle(k),
+                ToggleGroup(k),
             ));
         }
         if scope.is_some() {
@@ -904,7 +947,7 @@ impl Workspace {
                 self.selected_node.clear();
             }
             Cmd::Design(t) => {
-                self.reveal_tables(&t);
+                self.reveal_tables(&t, cx);
                 self.design_in(t, w, cx);
             }
             Cmd::Info(t) => {
@@ -1132,14 +1175,22 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
         names: &[String],
         name: &str,
     ) {
-        if let Some(old) = original {
-            self.opened.remove(&group_key(scope, old));
-        }
+        let collapsed = original.is_some_and(|old| {
+            self.settings
+                .collapsed_groups
+                .remove(&group_key(scope, old))
+        });
         if !name.is_empty() {
-            self.opened.insert(group_key(scope, name));
+            let key = group_key(scope, name);
+            if collapsed {
+                self.settings.collapsed_groups.insert(key);
+            } else {
+                self.settings.collapsed_groups.remove(&key);
+            }
         }
         if let Some(t) = scope {
-            self.reveal_tables(t);
+            self.expand_connection_group(t.profile);
+            self.expand_table_path(t);
             let groups = self.settings.table_groups.entry(t.key()).or_default();
             if let Some(old) = original {
                 groups.remove(old);
@@ -1175,13 +1226,20 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
         if m.select_only {
             ensure!(!m.selected.is_empty(), "Select at least one table");
             if let Some(t) = &m.scope {
-                self.reveal_tables(t);
+                let before = self.settings.collapsed_groups.len();
+                self.expand_connection_group(t.profile);
+                self.expand_table_path(t);
                 if let Some(groups) = self.settings.table_groups.get(&t.key()) {
                     for (g, ns) in groups {
                         if ns.iter().any(|n| m.selected.contains(n)) {
-                            self.opened.insert(group_key(Some(t), g));
+                            self.settings
+                                .collapsed_groups
+                                .remove(&group_key(Some(t), g));
                         }
                     }
+                }
+                if self.settings.collapsed_groups.len() != before {
+                    self.persist_group_state(cx);
                 }
             }
             self.selection = Selection {

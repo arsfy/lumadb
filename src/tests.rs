@@ -5570,7 +5570,6 @@ fn sidebar_drag_groups_and_connections(cx: &mut TestAppContext) {
             s.store = crate::storage::Store::isolated(&path).unwrap().0;
             s.settings.groups = vec!["Dev".into(), "Staging".into()];
             s.settings.profiles[0].group = "Dev".into();
-            s.opened.insert("group:Dev".into());
             cx.notify();
         })
     });
@@ -5629,7 +5628,7 @@ fn sidebar_drag_groups_and_connections(cx: &mut TestAppContext) {
         let s = view.read(cx);
         assert_eq!(s.settings.profiles[1].group, "Dev");
         assert_eq!(s.settings.profiles[2].group, "Dev");
-        assert!(s.opened.contains("group:Dev"));
+        assert!(s.group_expanded("group:Dev"));
     });
 }
 
@@ -5763,5 +5762,131 @@ fn sidebar_creation_follows_database_and_schema_scope(cx: &mut TestAppContext) {
         assert_eq!(s.tab().target, analytics);
         assert!(s.tab().designer.is_some());
         assert!(s.opened.contains(&analytics.key()));
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_group_visibility_and_order_survive_restart(root: &mut TestAppContext) {
+    use crate::{dialogs::Cmd::Set, explorer::Cmd::Members, storage::Store};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("groups.sqlite");
+    let mut store = Store::isolated(&path).unwrap().0;
+    let mut settings = crate::fixtures::settings();
+    settings
+        .profiles
+        .push(crate::Profile::new(2, "Offline", &["demo"]));
+    store.save(&settings).unwrap();
+    let clock = root.executor();
+    let (view, cx) =
+        root.add_window_view(move |w, cx| Workspace::from_store((store, settings), w, cx));
+    let shop = Target::new(0, "shop_db");
+    perform(&view, cx, Table(shop.clone(), "orders".into(), false));
+    for (scope, name, members) in [
+        (None, "Dev", vec!["Local MySQL".into()]),
+        (None, "QA", vec!["Production".into(), "Local SQLite".into()]),
+        (None, "Archive", vec!["Offline".into()]),
+        (Some(shop.clone()), "Dev", vec!["orders".into()]),
+    ] {
+        perform(&view, cx, Explore(Members(scope, None, members, false)));
+        perform(&view, cx, Panel(Set(0, name.into())));
+        perform(&view, cx, Submit);
+    }
+    bounds(cx, "node-Tables-orders");
+    click_control(cx, "table-group-Dev");
+    assert!(cx.debug_bounds("node-Tables-orders").is_none());
+    bounds(cx, "profile-0");
+    click_control(cx, "group-Dev");
+    assert!(cx.debug_bounds("profile-0").is_none());
+    drag_sidebar(cx, "group-QA", "group-Dev");
+    drag_sidebar(cx, "profile-2", "profile-1");
+    click_control(cx, "group-Archive");
+    assert!(cx.debug_bounds("profile-3").is_none());
+    click_control(cx, "group-QA");
+    assert!(cx.debug_bounds("profile-1").is_none());
+    right_click(cx, "group-QA");
+    click_control(cx, "menu-Expand Group");
+    bounds(cx, "profile-1");
+    clock.advance_clock(std::time::Duration::from_millis(700));
+    cx.run_until_parked();
+    cx.update(|w, _| w.remove_window());
+    drop(view);
+    cx.run_until_parked();
+
+    let (store, mut settings) = Store::isolated(&path).unwrap();
+    assert!(settings.collapsed_groups.contains("group:Dev"));
+    assert!(settings.collapsed_groups.contains("group:Archive"));
+    assert!(!settings.collapsed_groups.contains("group:QA"));
+    settings.profiles[0].fixture = true;
+    let (view, cx) =
+        root.add_window_view(move |w, cx| Workspace::from_store((store, settings), w, cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(view.read(cx).sessions.contains_key(&shop)));
+    assert!(bounds(cx, "group-QA").top() < bounds(cx, "group-Dev").top());
+    assert!(bounds(cx, "profile-2").top() < bounds(cx, "profile-1").top());
+    // Only the connection group with a successfully restored session opens.
+    bounds(cx, "profile-0");
+    assert!(cx.debug_bounds("profile-3").is_none());
+    bounds(cx, "table-group-Dev");
+    assert!(cx.debug_bounds("node-Tables-orders").is_none());
+    click_control(cx, "table-group-Dev");
+    bounds(cx, "node-Tables-orders");
+    click_control(cx, "group-Archive");
+    bounds(cx, "profile-3");
+    assert!(
+        Store::isolated(&path)
+            .unwrap()
+            .1
+            .collapsed_groups
+            .is_empty()
+    );
+    perform(&view, cx, Collapse);
+    let state = Store::isolated(&path).unwrap().1;
+    assert_eq!(state.collapsed_groups.len(), 4);
+    assert!(state.collapsed_groups.contains("group:Dev"));
+    assert!(
+        state
+            .collapsed_groups
+            .contains(&crate::explorer::group_key(Some(&shop), "Dev"))
+    );
+}
+
+#[gpui::test]
+fn sidebar_renaming_preserves_collapse_but_recreated_groups_open(cx: &mut TestAppContext) {
+    use crate::{Removal, dialogs::Cmd::Set, explorer::Cmd::Members};
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    for action in [
+        Group,
+        Panel(Set(0, "Dev".into())),
+        Submit,
+        Collapse,
+        Explore(Members(None, Some("Dev".into()), vec![], false)),
+        Panel(Set(0, "Local".into())),
+        Submit,
+    ] {
+        perform(&view, cx, action);
+    }
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.settings.groups, ["Local"]);
+        assert_eq!(
+            s.settings.collapsed_groups,
+            ["group:Local".to_owned()].into()
+        );
+    });
+    for action in [
+        Remove(Removal::Group("Local".into())),
+        Submit,
+        Group,
+        Panel(Set(0, "Local".into())),
+        Submit,
+    ] {
+        perform(&view, cx, action);
+    }
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.settings.groups, ["Local"]);
+        assert!(s.group_expanded("group:Local"));
     });
 }

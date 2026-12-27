@@ -153,6 +153,7 @@ impl Workspace {
             *current = new;
             (lost, owner)
         };
+        self.reveal_connection_group(t.profile, cx);
         if lost {
             let warning = "Connection lost during a transaction. Verify its outcome before continuing. No statements were replayed.";
             for tab in &mut self.tabs {

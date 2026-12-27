@@ -405,7 +405,7 @@ impl Workspace {
                     db::csv_script(table, &bytes)?
                 };
                 self.apply_write_at(target.clone(), &sql, cx)?;
-                self.reveal_tables(&target);
+                self.reveal_tables(&target, cx);
                 self.action(Table(target, table.clone(), false), w, cx);
             }
         } else {

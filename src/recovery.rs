@@ -280,7 +280,7 @@ impl Workspace {
             |_, _| Ok(()),
             move |s, result, cx| match result {
                 Ok(()) => {
-                    s.reveal_tables(&target);
+                    s.reveal_tables(&target, cx);
                     if s.tab().target == target {
                         s.load_active(cx);
                     }

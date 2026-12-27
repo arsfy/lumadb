@@ -1120,7 +1120,7 @@ impl Workspace {
                         continue;
                     }
                     let key = explorer::group_key(Some(&t), group);
-                    let expanded = search || self.opened.contains(&key);
+                    let expanded = search || self.group_expanded(&key);
                     let d = self
                         .tree_node(
                             key.clone(),
@@ -1130,6 +1130,7 @@ impl Workspace {
                             Some(expanded),
                             false,
                         )
+                        .debug_selector(|| format!("table-group-{group}"))
                         .child(
                             div()
                                 .text_size(px(11.))
@@ -1137,7 +1138,7 @@ impl Workspace {
                                 .child(names.len().to_string()),
                         );
                     list = list.child(self.node_context(
-                        hit(d, Toggle(key), cx),
+                        hit(d, ToggleGroup(key), cx),
                         Node::Group(Some(t.clone()), group.into()),
                         cx,
                     ));
@@ -1346,7 +1347,7 @@ impl Workspace {
         {
             if !group.is_empty() {
                 let key = explorer::group_key(None, group);
-                let open = self.opened.contains(&key) || search;
+                let open = self.group_expanded(&key) || search;
                 let d = self
                     .tree_node(
                         key.clone(),
@@ -1358,7 +1359,9 @@ impl Workspace {
                         false,
                     )
                     .debug_selector(|| format!("group-{group}"))
-                    .on_click(cx.listener(move |s, _, w, cx| s.action(Toggle(key.clone()), w, cx)));
+                    .on_click(
+                        cx.listener(move |s, _, w, cx| s.action(ToggleGroup(key.clone()), w, cx)),
+                    );
                 let d = connection_drag(d, ConnectionItem::Group(index - 1), group, p, cx);
                 list = list.child(self.node_context(d, Node::Group(None, group.into()), cx));
                 if !open {
