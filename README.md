@@ -9,8 +9,10 @@
 
 A native, lightweight desktop client for **PostgreSQL, MySQL, and SQLite**, built with Rust and [GPUI](https://github.com/zed-industries/gpui) for macOS, Windows, and Linux.
 
-<img width="49.5%" alt="l1" src="https://github.com/user-attachments/assets/ae199d48-a297-4fa4-973c-e097e7cf47b3" />
-<img width="49.5%" alt="l2" src="https://github.com/user-attachments/assets/74e84c08-87b3-4c8d-968d-48d823dea940" />
+*The installation package is about 16–22 MB, and the executable after installation is 30–45 MB.*
+
+<img width="49%" alt="l1" src="https://github.com/user-attachments/assets/ae199d48-a297-4fa4-973c-e097e7cf47b3" />
+<img width="49%" alt="l2" src="https://github.com/user-attachments/assets/74e84c08-87b3-4c8d-968d-48d823dea940" />
 
 ## Features
 
@@ -23,8 +25,8 @@ A native, lightweight desktop client for **PostgreSQL, MySQL, and SQLite**, buil
 - **Import & export** — Import CSV into new or existing tables; export results as CSV, JSON, or SQL.
 - **Session recovery** — Reopen tabs, restore SQL drafts, and reconnect after an unexpected exit.
 
-<img width="49.5%" alt="l3" src="https://github.com/user-attachments/assets/6adc762f-a17e-48cf-b33e-cd378ab5b859" />
-<img width="49.5%" alt="l4" src="https://github.com/user-attachments/assets/d3065464-bb7e-422e-b151-53c1f982f3f9" />
+<img width="49%" alt="l3" src="https://github.com/user-attachments/assets/6adc762f-a17e-48cf-b33e-cd378ab5b859" />
+<img width="49%" alt="l4" src="https://github.com/user-attachments/assets/d3065464-bb7e-422e-b151-53c1f982f3f9" />
 
 ### SQL Assistant
 
