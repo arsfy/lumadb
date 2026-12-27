@@ -1053,6 +1053,24 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
         let other = &s.session().unwrap().schema.namespaces["lumadb_archive"];
         assert_eq!(other.loads.load(Ordering::Relaxed), 0);
     });
+    #[cfg(debug_assertions)]
+    if engine == "PostgreSQL" {
+        let archive = crate::Target {
+            schema: "lumadb_archive".into(),
+            ..target.clone()
+        };
+        cx.update(|_, cx| assert!(!v.read(cx).sessions.contains_key(&archive)));
+        crate::tests::click_control(cx, "schema-0-lumadb_workflow-lumadb_archive");
+        cx.update(|_, cx| {
+            let s = v.read(cx);
+            assert_eq!(s.tab().target, target);
+            assert_eq!(
+                s.sessions[&archive].schema.columns["workflow_grid"],
+                ["id", "external_label"]
+            );
+            assert!(s.opened.contains(&archive.key()));
+        });
+    }
     for (query, expected) in [
         (
             "SELECT * FROM lumadb_archive.workflow_grid g WHERE g.ex",
@@ -1105,6 +1123,43 @@ fn data_workflow(root: &mut gpui::TestAppContext, p: Profile) {
     perform(&v, cx, Delete(0));
     perform(&v, cx, Submit);
     check(cx, 6, &["2", "3", "4"]);
+    if engine == "PostgreSQL" {
+        let parent = cx.update(|_, cx| v.read(cx).tab().target.clone());
+        let created = crate::Target {
+            schema: "Team \"Reports\"".into(),
+            ..parent.clone()
+        };
+        perform(&v, cx, NewSchema(parent.clone()));
+        perform(
+            &v,
+            cx,
+            Panel(crate::dialogs::Cmd::Set(0, created.schema.clone())),
+        );
+        perform(&v, cx, Submit);
+        cx.update(|_, cx| {
+            let s = v.read(cx);
+            assert!(
+                s.dialog.is_none(),
+                "{:?}",
+                s.dialog.as_ref().map(|d| &d.error)
+            );
+            assert_eq!(s.tab().target, parent);
+            assert!(s.sessions[&parent].schemas.contains(&created.schema));
+            assert!(s.sessions.contains_key(&created));
+            assert!(s.opened.contains(&created.key()));
+        });
+        perform(&v, cx, Explore(Cmd::Design(created.clone())));
+        cx.simulate_keystrokes("t a s k s");
+        perform(&v, cx, SchemaEdit(crate::design::Cmd::Apply));
+        cx.update(|_, cx| {
+            let s = v.read(cx);
+            assert_eq!(s.tab().target, created);
+            assert_eq!(s.tab().title, "tasks", "{}", s.tab().error);
+            assert_eq!(s.sessions[&created].schema.tables, ["tasks"]);
+            let public = s.sessions[&parent].db.as_ref().unwrap().catalog().unwrap();
+            assert!(!public.tables.iter().any(|n| n == "tasks"));
+        });
+    }
     perform(&v, cx, Connect(0));
     cx.update(|_, cx| assert!(v.read(cx).sessions.is_empty()));
     eprintln!("{engine} grid and request checks passed");

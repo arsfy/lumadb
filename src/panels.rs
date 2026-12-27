@@ -151,6 +151,7 @@ impl Workspace {
         let tab = self.tab();
         let out = &tab.data;
         let dialog = match a {
+            Cancel | Submit if self.creating_schema() => return,
             Cancel => {
                 if self
                     .dialog
@@ -200,6 +201,9 @@ impl Workspace {
                         }
                         d.error = e.to_string();
                         self.dialog = Some(d)
+                    } else if self.creating_schema() {
+                        d.error.clear();
+                        self.dialog = Some(d);
                     } else if self.dialog.is_none() {
                         self.fade_out_dialog(d, cx);
                         self.focus.focus(w, cx)
@@ -250,6 +254,14 @@ impl Workspace {
                 let p = &self.settings.profiles[i];
                 let mut d = Dialog::new(Form::Info(i), "Connection Info", "Done");
                 d.field("Database", &p.databases[0], cx);
+                d
+            }
+            NewSchema(t) => {
+                let mut d = Dialog::new(Form::Schema(t), "New Schema", "Create Schema");
+                d.field("Schema name", "", cx);
+                d.fields[0]
+                    .1
+                    .update(cx, |f, _| f.hint = "Enter schema name".into());
                 d
             }
             Database(i) => {
@@ -394,6 +406,17 @@ impl Workspace {
             self.focus.focus(w, cx)
         }
         for (i, (_, f)) in dialog.fields.iter().enumerate() {
+            if matches!(dialog.kind, Form::Schema(_)) {
+                cx.subscribe(f, |s, field, _: &input::ValueChanged, _| {
+                    if let Some(d) = &mut s.dialog
+                        && matches!(d.kind, Form::Schema(_))
+                        && d.fields[0].1 == field
+                    {
+                        d.error.clear();
+                    }
+                })
+                .detach();
+            }
             if matches!(dialog.kind, Form::Prefs(_)) {
                 cx.subscribe(f, move |s, field, _: &input::ValueChanged, _| {
                     if let Some(d) = &mut s.dialog
@@ -456,6 +479,7 @@ impl Workspace {
             Form::Info(_) | Form::Finder(_) | Form::SoftwareUpdate => {}
             Form::Prefs(_) => self.save_ai(d, cx)?,
             Form::Profile(..) => bail!("Use the connection form"),
+            Form::Schema(t) => self.create_schema(t, name, w, cx)?,
             Form::Database(i) => {
                 let p = &self.settings.profiles[*i];
                 ensure!(
@@ -973,6 +997,109 @@ impl Workspace {
 }
 
 impl Workspace {
+    pub(super) fn creating_schema(&self) -> bool {
+        matches!(
+            self.busy.as_ref().map(|b| &b.operation),
+            Some(Operation::CreateSchema)
+        )
+    }
+
+    fn create_schema(
+        &mut self,
+        target: &Target,
+        name: &str,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Result<()> {
+        ensure!(
+            self.settings.profiles[target.profile].kind == "PostgreSQL",
+            "Select a PostgreSQL database"
+        );
+        ensure!(!name.is_empty(), "Enter a schema name");
+        ensure!(
+            !name.contains('\0'),
+            "Schema names cannot contain a null character"
+        );
+        ensure!(name.len() <= 63, "Use at most 63 bytes for the schema name");
+        ensure!(
+            !name.starts_with("pg_"),
+            "The pg_ prefix is reserved for PostgreSQL"
+        );
+        ensure!(
+            !self
+                .sessions
+                .get(target)
+                .is_some_and(|s| s.schemas.iter().any(|n| n == name)),
+            "Schema already exists"
+        );
+        ensure!(
+            !self.has_transaction(target.profile, Some(&target.db)),
+            "Commit or roll back before creating a schema"
+        );
+        ensure!(
+            self.busy.is_none(),
+            "Wait for the current operation to finish"
+        );
+
+        let parent = target.clone();
+        let created = Target {
+            schema: name.to_owned(),
+            ..target.clone()
+        };
+        let window = w.window_handle();
+        let sql = db::create_schema_sql(name);
+        self.with_database(
+            parent.clone(),
+            Operation::CreateSchema,
+            cx,
+            move |db, _| {
+                let Database::Remote(server) = db else {
+                    bail!("PostgreSQL connection required")
+                };
+                let start = Instant::now();
+                server.database_command(&sql)?;
+                // A failed catalog refresh must not invite a second CREATE.
+                Ok((sql, start, db.catalog()))
+            },
+            move |s, result, cx| {
+                let (sql, start, catalog) = match result {
+                    Ok(done) => done,
+                    Err(e) => {
+                        if let Some(d) = s.dialog.as_mut()
+                            && matches!(&d.kind, Form::Schema(t) if t == &parent)
+                        {
+                            d.error = e.to_string();
+                            let focus = d.fields[0].1.read(cx).focus.clone();
+                            let _ = window.update(cx, |_, w, cx| focus.focus(w, cx));
+                        }
+                        return;
+                    }
+                };
+                s.sessions
+                    .get_mut(&parent)
+                    .unwrap()
+                    .record_write(sql, start);
+                s.sync_history(&parent, cx);
+                s.dismiss_dialog(cx);
+                match catalog {
+                    Ok(catalog) => s.update_catalog(&parent, catalog),
+                    Err(e) => s.toast(
+                        format!("Schema created. Could not refresh the catalog. {e}"),
+                        cx,
+                    ),
+                }
+                s.reveal_tables(&created);
+                s.load_branch(created, cx);
+            },
+        );
+        ensure!(
+            self.creating_schema(),
+            "Wait for the current query to finish"
+        );
+        self.focus.focus(w, cx);
+        Ok(())
+    }
+
     pub(super) fn database_command(
         &mut self,
         i: usize,
@@ -1037,6 +1164,7 @@ impl Workspace {
             .position(|p| p.0 == kind)
             .context("Unknown database")?;
         let mut p = Profile::new(provider, name, &[db]);
+        p.sidebar_position = index.and_then(|i| self.settings.profiles[i].sidebar_position);
         p.group = vals[2].trim().into();
         if d.fields[2].0 == "New group name" {
             ensure!(
@@ -1191,8 +1319,7 @@ impl Workspace {
                 s.dismiss_dialog(cx);
                 if let Some(session) = session {
                     s.attach(t.clone(), session);
-                    s.opened
-                        .extend([format!("p{i}"), t.key(), format!("{}Tables", t.key())]);
+                    s.reveal_tables(&t);
                     if first || existing.is_some() {
                         s.activate(s.active, cx)
                     }

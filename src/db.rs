@@ -11,6 +11,9 @@ use std::{
 pub fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
+pub(super) fn create_schema_sql(name: &str) -> String {
+    format!("CREATE SCHEMA {};", ident(name))
+}
 pub fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }

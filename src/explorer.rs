@@ -8,6 +8,7 @@ pub enum Node {
     Root,
     Connection(usize),
     Database(Target),
+    Schema(Target),
     Folder(Target, &'static str),
     Object(Target, &'static str, String),
     Group(Option<Target>, String),
@@ -48,6 +49,99 @@ pub struct Members {
     pub names: Vec<String>,
     pub selected: Vec<String>,
     pub select_only: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectionItem {
+    Group(usize),
+    Profile { index: usize, row: usize },
+}
+
+impl Workspace {
+    // Profile indices are part of Target and must stay stable across a move.
+    pub(super) fn sidebar_profiles(&self) -> Vec<usize> {
+        let mut order: Vec<_> = (0..self.settings.profiles.len()).collect();
+        order.sort_by_key(|&i| {
+            self.settings.profiles[i]
+                .sidebar_position
+                .unwrap_or(usize::MAX)
+        });
+        order
+    }
+
+    pub(super) fn drop_connection(
+        &mut self,
+        source: ConnectionItem,
+        destination: Option<ConnectionItem>,
+        cx: &mut Cx,
+    ) {
+        use ConnectionItem::{Group, Profile};
+        if Some(source) == destination {
+            return;
+        }
+        match source {
+            Group(from) => {
+                let Some(Group(to)) = destination else {
+                    return;
+                };
+                let groups = &mut self.settings.groups;
+                if from >= groups.len() || to >= groups.len() {
+                    return;
+                }
+                let name = groups.remove(from);
+                groups.insert(to, name);
+            }
+            Profile { index: from, row } => {
+                let profiles = &self.settings.profiles;
+                let Some(source) = profiles.get(from) else {
+                    return;
+                };
+                let mut order = self.sidebar_profiles();
+                let multi = self.selection.active() && self.chosen(None, &source.name);
+                let moving: Vec<_> = order
+                    .iter()
+                    .copied()
+                    .filter(|&i| i == from || multi && self.chosen(None, &profiles[i].name))
+                    .collect();
+                order.retain(|i| !moving.contains(i));
+                let (group, at) = match destination {
+                    None => (String::new(), order.len()),
+                    Some(Group(i)) => {
+                        let Some(name) = self.settings.groups.get(i) else {
+                            return;
+                        };
+                        (name.clone(), order.len())
+                    }
+                    Some(Profile {
+                        index,
+                        row: target_row,
+                    }) => {
+                        let Some(at) = order.iter().position(|&i| i == index) else {
+                            return;
+                        };
+                        (
+                            profiles[index].group.clone(),
+                            at + usize::from(row < target_row),
+                        )
+                    }
+                };
+                order.splice(at..at, moving.iter().copied());
+                for (pos, i) in order.into_iter().enumerate() {
+                    self.settings.profiles[i].sidebar_position = Some(pos);
+                }
+                for i in moving {
+                    self.settings.profiles[i].group = group.clone();
+                }
+                if !group.is_empty() {
+                    self.opened.insert(group_key(None, &group));
+                }
+                self.selected_node = format!("p{from}");
+                self.selection = Default::default();
+            }
+        }
+        self.persist(cx);
+        cx.notify();
+    }
 }
 
 impl Workspace {
@@ -111,6 +205,49 @@ pub fn group_key(scope: Option<&Target>, name: &str) -> String {
 }
 
 impl Workspace {
+    // Loading a branch should not retarget the active editor, even if the
+    // user switches tabs before the catalog arrives.
+    pub(super) fn load_branch(&mut self, target: Target, cx: &mut Cx) {
+        let tab_id = self.tab().id;
+        self.with_database(
+            target.clone(),
+            Operation::Connect {
+                target: target.clone(),
+                tab_id,
+            },
+            cx,
+            |_, _| Ok(()),
+            move |s, result, cx| {
+                match result {
+                    Ok(()) => {
+                        s.opened.extend([target.database_key(), target.key()]);
+                        if s.tabs.is_empty() {
+                            s.idle.target = target;
+                        }
+                    }
+                    Err(e) => s.toast(e.to_string(), cx),
+                }
+                if s.tab().id != tab_id {
+                    s.load_active(cx);
+                }
+            },
+        );
+    }
+
+    pub(super) fn reveal_tables(&mut self, t: &Target) {
+        if let Some(profile) = self.settings.profiles.get(t.profile)
+            && !profile.group.is_empty()
+        {
+            self.opened.insert(group_key(None, &profile.group));
+        }
+        self.opened.extend([
+            format!("p{}", t.profile),
+            t.database_key(),
+            t.key(),
+            format!("{}Tables", t.key()),
+        ]);
+    }
+
     pub(super) fn chosen(&self, scope: Option<&Target>, name: &str) -> bool {
         self.selection.scope.as_ref() == scope && self.selection.names.iter().any(|n| n == name)
     }
@@ -182,12 +319,13 @@ impl Workspace {
                 }
             }
         } else {
+            let order = self.sidebar_profiles();
             for g in std::iter::once("").chain(self.settings.groups.iter().map(String::as_str)) {
                 if g.is_empty() || !filter.is_empty() || self.opened.contains(&group_key(None, g)) {
                     list.extend(
-                        self.settings
-                            .profiles
+                        order
                             .iter()
+                            .map(|&i| &self.settings.profiles[i])
                             .filter(|p| {
                                 p.group == g
                                     && (p.online || p.name.to_lowercase().contains(&filter))
@@ -458,33 +596,68 @@ impl Workspace {
                     (p.name.clone(), items)
                 }
             }
-            Node::Database(t) => {
-                let can_delete = self.settings.profiles[t.profile].kind != "SQLite"
-                    && self.settings.profiles[t.profile].databases.len() > 1
-                    && !self.has_transaction(t.profile, Some(&t.db));
-                (
-                    t.db.clone(),
-                    vec![
-                        entry("Open Database", Use(t.clone())),
-                        entry("New Query", TargetQuery(t.clone(), "".into(), "".into())),
+            Node::Database(t) | Node::Schema(t) => {
+                let profile = &self.settings.profiles[t.profile];
+                let schema = matches!(source, Node::Schema(_));
+                let pg_database = !schema && profile.kind == "PostgreSQL";
+                let title = if schema {
+                    t.schema.clone()
+                } else {
+                    t.db.clone()
+                };
+                let mut items = vec![
+                    entry(
+                        if schema {
+                            "Open Schema"
+                        } else {
+                            "Open Database"
+                        },
+                        Use(t.clone()),
+                    ),
+                    entry(
+                        "New Query",
+                        TargetQuery(t.clone(), String::new(), String::new()),
+                    ),
+                ];
+                if pg_database {
+                    items.push(entry("New Schema…", NewSchema(t.clone())));
+                } else {
+                    items.extend([
                         entry("New Table…", Explore(Cmd::Design(t.clone()))),
                         entry(
                             "New Group…",
                             Explore(Cmd::Members(Some(t.clone()), None, vec![], false)),
                         ),
-                        entry("New Database…", Database(t.profile)),
-                        entry("Connection Info", Explore(Cmd::Info(t.clone()))),
+                    ]);
+                }
+                if !schema {
+                    if !pg_database {
+                        items.push(entry("New Database…", Database(t.profile)));
+                    }
+                    items.push(entry("Connection Info", Explore(Cmd::Info(t.clone()))));
+                }
+                if !pg_database {
+                    items.extend([
                         entry("Import…", Explore(Cmd::Transfer(t.clone(), None, true))),
                         entry("Export JSON", Explore(Cmd::Json(t.clone(), None))),
                         dump(&t, None),
-                        entry("Copy Name", Copy(t.db.clone())),
-                        entry("Refresh", Explore(Cmd::Refresh(source, vec![t.clone()]))),
-                        entry(
-                            "Delete Database…",
-                            enabled(can_delete, Remove(Removal::Database(t))),
-                        ),
-                    ],
-                )
+                    ]);
+                }
+                items.push(entry("Copy Name", Copy(title.clone())));
+                items.push(entry(
+                    "Refresh",
+                    Explore(Cmd::Refresh(source, vec![t.clone()])),
+                ));
+                if !schema {
+                    let can_delete = profile.kind != "SQLite"
+                        && profile.databases.len() > 1
+                        && !self.has_transaction(t.profile, Some(&t.db));
+                    items.push(entry(
+                        "Delete Database…",
+                        enabled(can_delete, Remove(Removal::Database(t))),
+                    ));
+                }
+                (title, items)
             }
             Node::Folder(t, kind) => {
                 let k = format!("{}{kind}", t.key());
@@ -702,7 +875,7 @@ impl Workspace {
             },
             move |s, result, cx| match result {
                 Ok(schema) => {
-                    s.sessions.get_mut(&t).unwrap().schema = schema;
+                    s.update_catalog(&t, schema);
                     s.invalidate(&t, None, cx);
                     s.refresh_targets(source, targets, cx);
                 }
@@ -714,13 +887,24 @@ impl Workspace {
         );
     }
     pub(super) fn explore(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Cx) -> Result<()> {
+        // A schema can be visible before its catalog has ever been loaded.
+        if let Cmd::Design(t)
+        | Cmd::Members(Some(t), ..)
+        | Cmd::Transfer(t, ..)
+        | Cmd::Json(t, _)
+        | Cmd::Dump(t, ..) = &cmd
+            && !self.sessions.contains_key(t)
+        {
+            self.open_session(t.clone(), Explore(cmd), w, cx);
+            return Ok(());
+        }
         match cmd {
             Cmd::Clear => {
                 self.selection = Selection::default();
                 self.selected_node.clear();
             }
             Cmd::Design(t) => {
-                self.ensure_db(&t)?;
+                self.reveal_tables(&t);
                 self.design_in(t, w, cx);
             }
             Cmd::Info(t) => {
@@ -806,7 +990,6 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
                 );
             }
             Cmd::Dump(t, names, mode) => {
-                self.ensure_db(&t)?;
                 let db = self.sessions[&t].db.as_ref().context("Database busy")?;
                 let sql = db.dump(names.as_deref(), mode)?;
                 let stem = names
@@ -819,7 +1002,6 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
                 self.save_file(&format!("{}.sql", file_stem(&name)), sql.into_bytes(), cx)
             }
             Cmd::Json(t, names) => {
-                self.ensure_db(&t)?;
                 let s = &self.sessions[&t];
                 let db = s.db.as_ref().context("Database busy")?;
                 let names = names.as_ref().unwrap_or(&s.schema.tables);
@@ -839,7 +1021,6 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
                 self.save_file(&format!("{}.json", file_stem(&t.db)), bytes, cx);
             }
             Cmd::Transfer(t, name, importing) => {
-                self.ensure_db(&t)?;
                 let db = self.sessions[&t].db.as_ref().context("Database busy")?;
                 let mut d = self.transfer_dialog(importing, cx);
                 d.fields[1].1.update(cx, |f, cx| f.set("CSV".into(), cx));
@@ -890,9 +1071,6 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
                 }
             }
             Cmd::Members(scope, original, mut selected, select_only) => {
-                if let Some(t) = &scope {
-                    self.ensure_db(t)?;
-                }
                 let names = self.member_names(scope.as_ref());
                 if select_only && self.selection.scope == scope {
                     selected = self.selection.names.clone();
@@ -961,7 +1139,7 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
             self.opened.insert(group_key(scope, name));
         }
         if let Some(t) = scope {
-            self.opened.extend([t.key(), format!("{}Tables", t.key())]);
+            self.reveal_tables(t);
             let groups = self.settings.table_groups.entry(t.key()).or_default();
             if let Some(old) = original {
                 groups.remove(old);
@@ -976,8 +1154,10 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
                     .extend_from_slice(names);
             }
         } else {
-            if let Some(old) = original {
-                self.settings.groups.retain(|g| g != old);
+            if let Some(old) = original
+                && let Some(group) = self.settings.groups.iter_mut().find(|g| g.as_str() == old)
+            {
+                *group = name.into();
             }
             if !name.is_empty() && !self.settings.groups.iter().any(|g| g == name) {
                 self.settings.groups.push(name.into());
@@ -995,7 +1175,7 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
         if m.select_only {
             ensure!(!m.selected.is_empty(), "Select at least one table");
             if let Some(t) = &m.scope {
-                self.opened.insert(format!("{}Tables", t.key()));
+                self.reveal_tables(t);
                 if let Some(groups) = self.settings.table_groups.get(&t.key()) {
                     for (g, ns) in groups {
                         if ns.iter().any(|n| m.selected.contains(n)) {

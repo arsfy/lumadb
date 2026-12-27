@@ -91,6 +91,12 @@ impl Target {
             &self.schema
         }
     }
+    fn same_database(&self, other: &Self) -> bool {
+        self.profile == other.profile && self.db == other.db
+    }
+    fn database_key(&self) -> String {
+        Self::new(self.profile, &self.db).key()
+    }
     fn key(&self) -> String {
         serde_json::to_string(self).unwrap()
     }
@@ -104,6 +110,8 @@ struct Profile {
     user: String,
     databases: Vec<String>,
     group: String,
+    #[serde(default)]
+    sidebar_position: Option<usize>,
     #[serde(default)]
     options: HashMap<String, String>,
     #[serde(skip)]
@@ -131,6 +139,7 @@ impl Profile {
             port: port.into(),
             user: user.into(),
             group: String::new(),
+            sidebar_position: None,
             options: Default::default(),
             databases: dbs.iter().map(|s| s.to_string()).collect(),
             online: false,
@@ -326,6 +335,7 @@ enum Operation {
         tab_id: usize,
         label: &'static str,
     },
+    CreateSchema,
     RefreshSidebar(explorer::Node),
     Metadata,
 }
@@ -432,6 +442,7 @@ enum Action {
     Profile(usize),
     Duplicate(usize),
     Database(usize),
+    NewSchema(Target),
     Group,
     Info(usize),
     Rename(Target, String),
@@ -552,6 +563,7 @@ enum Form {
     Providers,
     Profile(Option<usize>, String),
     Database(usize),
+    Schema(Target),
     Prefs(ai::Models),
     Save,
     Confirm(usize, String),

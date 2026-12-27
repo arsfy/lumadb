@@ -277,11 +277,7 @@ impl Workspace {
             true
         });
         self.opened.retain(|key| key.starts_with("group:"));
-        self.opened.extend([
-            format!("p{index}"),
-            fallback.key(),
-            format!("{}Tables", fallback.key()),
-        ]);
+        self.reveal_tables(&fallback);
         self.selected_node.clear();
 
         self.idle.target = remap(self.idle.target.clone()).unwrap_or(fallback);

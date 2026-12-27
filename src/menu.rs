@@ -216,6 +216,7 @@ fn symbol(label: &str, a: &Action) -> Option<&'static str> {
             "Edit Row" => "square-pen",
             "Add Row" => "plus",
             "New Database…" | "Open Database" => "database",
+            "New Schema…" | "Open Schema" => "layers",
             _ => return None,
         }
         .into(),

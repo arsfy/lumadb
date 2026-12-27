@@ -128,7 +128,12 @@ impl Workspace {
             active: 0,
             query_number: 0,
             sidebar: true,
-            opened: HashSet::from(["p0".into(), target.key(), format!("{}Tables", target.key())]),
+            opened: HashSet::from([
+                "p0".into(),
+                target.database_key(),
+                target.key(),
+                format!("{}Tables", target.key()),
+            ]),
             selected_node: String::new(),
             editor_height: None,
             limit_input: None,
@@ -286,6 +291,9 @@ impl Workspace {
                 {
                     s.menu = None;
                 }
+                if let Some(schema) = schema {
+                    s.update_catalog(&target, schema);
+                }
                 let session = s.sessions.get_mut(&target).unwrap();
                 if let Some(tab) = s
                     .tabs
@@ -304,9 +312,6 @@ impl Workspace {
                         session.transaction_owner = Some(id);
                     }
                     session.transaction = transaction;
-                }
-                if let Some(schema) = schema {
-                    session.schema = schema
                 }
                 let error = result.as_ref().err().map(ToString::to_string);
                 if mode != RunMode::Reload || error.is_some() {
@@ -958,11 +963,7 @@ impl Workspace {
                     self.open_session(t.clone(), Use(t), w, cx);
                     return;
                 }
-                self.opened.extend([
-                    format!("p{}", t.profile),
-                    t.key(),
-                    format!("{}Tables", t.key()),
-                ]);
+                self.reveal_tables(&t);
                 self.idle.target = t.clone();
                 if self.tab().table.is_none() && !self.tab().history {
                     let tab = self.tab_mut();
@@ -1007,24 +1008,26 @@ impl Workspace {
                 entries.push(("+  New Database".into(), Database(profile)));
                 self.popup(entries)
             }
-            PickSchema => self.popup(
-                self.session()
-                    .map(|s| {
-                        s.schemas
-                            .iter()
-                            .map(|name| {
-                                (
-                                    name.clone(),
-                                    Use(Target {
-                                        schema: name.clone(),
-                                        ..target.clone()
-                                    }),
-                                )
-                            })
-                            .collect()
+            PickSchema => {
+                let mut entries: Vec<_> = self
+                    .session()
+                    .into_iter()
+                    .flat_map(|s| &s.schemas)
+                    .map(|name| {
+                        (
+                            name.clone(),
+                            Use(Target {
+                                schema: name.clone(),
+                                ..target.clone()
+                            }),
+                        )
                     })
-                    .unwrap_or_default(),
-            ),
+                    .collect();
+                if self.profile().kind == "PostgreSQL" && self.profile().online {
+                    entries.push(("+  New Schema".into(), NewSchema(target)));
+                }
+                self.popup(entries)
+            }
             CompleteSql => {
                 editor.read(cx).focus.clone().focus(w, cx);
                 self.update_completion(true, cx);
@@ -1567,6 +1570,9 @@ impl Workspace {
                 "w" if cmd => Close(self.active),
                 _ => return,
             }
+        } else if self.creating_schema() {
+            cx.stop_propagation();
+            return;
         } else if let Some(dialog) = &mut self.dialog {
             match k.key.as_str() {
                 "up" | "down" if matches!(dialog.kind, Form::Finder(_)) => {

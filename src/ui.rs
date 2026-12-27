@@ -1,4 +1,5 @@
 use super::*;
+use explorer::ConnectionItem;
 use std::sync::LazyLock;
 
 pub(super) const FONT_SIZE: f32 = 12.;
@@ -48,6 +49,68 @@ impl Theme {
         }
     }
 }
+
+struct ConnectionPreview(Theme, String);
+impl Render for ConnectionPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.0;
+        row()
+            .px(px(10.))
+            .h(px(26.))
+            .rounded(px(6.))
+            .bg(p.selected)
+            .text_color(p.ink)
+            .text_size(px(12.))
+            .shadow_md()
+            .child(self.1.clone())
+    }
+}
+
+fn connection_drop<E: InteractiveElement>(
+    el: E,
+    target: Option<ConnectionItem>,
+    p: Theme,
+    cx: &Cx,
+) -> E {
+    el.drag_over::<ConnectionItem>(move |style, source, _, _| {
+        if Some(*source) == target {
+            return style;
+        }
+        match (*source, target) {
+            (ConnectionItem::Group(a), Some(ConnectionItem::Group(b)))
+            | (
+                ConnectionItem::Profile { row: a, .. },
+                Some(ConnectionItem::Profile { row: b, .. }),
+            ) => style.bg(p.hover).shadow(vec![BoxShadow {
+                inset: true,
+                color: p.blue.into(),
+                offset: point(px(0.), px(if a < b { -2. } else { 2. })),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+            }]),
+            (ConnectionItem::Group(_), _) => style,
+            (ConnectionItem::Profile { .. }, _) => style.bg(p.selected).opacity(1.),
+        }
+    })
+    .on_drop(
+        cx.listener(move |s, item: &ConnectionItem, _, cx| s.drop_connection(*item, target, cx)),
+    )
+}
+
+fn connection_drag(
+    el: Stateful<Div>,
+    item: ConnectionItem,
+    name: &str,
+    p: Theme,
+    cx: &Cx,
+) -> Stateful<Div> {
+    let label = name.to_owned();
+    let el = el.on_drag(item, move |_, _, _, cx| {
+        cx.new(|_| ConnectionPreview(p, label.clone()))
+    });
+    connection_drop(el, Some(item), p, cx)
+}
+
 struct Tooltip(Theme, SharedString);
 
 pub(super) fn tip(
@@ -668,7 +731,11 @@ impl Workspace {
                             .truncate()
                             .text_size(px(11.5))
                             .text_color(p.dim)
-                            .child(format!("/  {}", t.target.db)),
+                            .child(if t.target.schema.is_empty() {
+                                format!("/  {}", t.target.db)
+                            } else {
+                                format!("/  {}.{}", t.target.db, t.target.schema)
+                            }),
                     )
                 })
                 .when(self.tab_in_transaction(t), |d| {
@@ -981,6 +1048,288 @@ impl Workspace {
             .child(glyph)
             .child(div().flex_1().truncate().child(name.to_owned()))
     }
+    fn tree_objects(&self, t: Target, depth: usize, filter: &str, cx: &Cx) -> Div {
+        use explorer::Node;
+        let p = self.theme;
+        let Some(session) = self.sessions.get(&t) else {
+            return div();
+        };
+        let k = t.key();
+        let search = !filter.is_empty();
+        let mut list = col()
+            .flex_none()
+            .debug_selector(|| format!("objects-{}-{}-{}", t.profile, t.db, t.schema));
+        let saved: Vec<_> = self
+            .settings
+            .saved
+            .get(&k)
+            .map(|v| v.keys().cloned().collect())
+            .unwrap_or_default();
+        for (category, items, sym, color) in [
+            ("Tables", &session.schema.tables, "table-2", p.blue),
+            ("Views", &session.schema.views, "eye", rgb(0xca90ff)),
+            (
+                "Indexes",
+                &session.schema.indexes,
+                "key-round",
+                rgb(0xf1ae28),
+            ),
+            ("Queries", &saved, "square-terminal", rgb(0x929ffc)),
+        ] {
+            let key = format!("{k}{category}");
+            let show = self.opened.contains(&key) || search;
+            let names: Vec<_> = items
+                .iter()
+                .filter(|n| n.to_lowercase().contains(filter))
+                .collect();
+            if names.is_empty() && search {
+                continue;
+            }
+            let d = self
+                .tree_node(
+                    key.clone(),
+                    depth,
+                    category,
+                    icon(if show { "folder-open" } else { "folder" }, 15., color),
+                    Some(show),
+                    false,
+                )
+                .debug_selector(|| format!("folder-{category}"))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.dim)
+                        .child(names.len().to_string()),
+                );
+            list = list.child(self.node_context(
+                hit(d, Toggle(key), cx),
+                Node::Folder(t.clone(), category),
+                cx,
+            ));
+            if !show {
+                continue;
+            }
+            let groups = if category == "Tables" {
+                self.group_tables(&t, filter)
+            } else {
+                vec![("", names)]
+            };
+            for (group, names) in groups {
+                if !group.is_empty() {
+                    if search && names.is_empty() {
+                        continue;
+                    }
+                    let key = explorer::group_key(Some(&t), group);
+                    let expanded = search || self.opened.contains(&key);
+                    let d = self
+                        .tree_node(
+                            key.clone(),
+                            depth + 1,
+                            group,
+                            icon(if expanded { "folder-open" } else { "folder" }, 15., p.blue),
+                            Some(expanded),
+                            false,
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.dim)
+                                .child(names.len().to_string()),
+                        );
+                    list = list.child(self.node_context(
+                        hit(d, Toggle(key), cx),
+                        Node::Group(Some(t.clone()), group.into()),
+                        cx,
+                    ));
+                    if !expanded {
+                        continue;
+                    }
+                }
+                for name in names {
+                    let action = match category {
+                        "Queries" => TargetQuery(
+                            t.clone(),
+                            name.clone(),
+                            self.settings.saved[&k][name].clone(),
+                        ),
+                        "Indexes" => Explore(explorer::Cmd::Index(t.clone(), name.clone())),
+                        _ => Table(t.clone(), name.clone(), false),
+                    };
+                    let selected = if self.selection.active() {
+                        category == "Tables" && self.chosen(Some(&t), name)
+                    } else if category == "Queries" {
+                        self.tab().target == t && self.tab().saved_name.as_ref() == Some(name)
+                    } else {
+                        self.selected_node == format!("{k}{name}")
+                    };
+                    let d = self
+                        .tree_node(
+                            format!("{k}{category}:{name}"),
+                            depth + 1 + usize::from(!group.is_empty()),
+                            name,
+                            icon(sym, 15., color),
+                            None,
+                            selected,
+                        )
+                        .when(selected, |d| {
+                            d.font_weight(FontWeight::MEDIUM).text_color(if p.dark {
+                                rgb(0xd7eaff)
+                            } else {
+                                p.blue
+                            })
+                        });
+                    let target = t.clone();
+                    let n = name.clone();
+                    let d = d
+                        .debug_selector(|| format!("node-{category}-{name}"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, e, w, cx| {
+                                cx.stop_propagation();
+                                if category == "Tables" {
+                                    if s.pick_node(Some(target.clone()), &n, e, cx) {
+                                        return;
+                                    }
+                                    if e.click_count != 2 {
+                                        s.selected_node = format!("{}{n}", target.key());
+                                        return;
+                                    }
+                                } else {
+                                    s.selection = Default::default();
+                                }
+                                s.action(action.clone(), w, cx);
+                            }),
+                        );
+                    list = list.child(self.node_context(
+                        d,
+                        Node::Object(t.clone(), category, name.clone()),
+                        cx,
+                    ));
+                }
+            }
+        }
+        list
+    }
+
+    fn tree_branch(&self, row: Stateful<Div>, t: &Target, key: String, cx: &Cx) -> Stateful<Div> {
+        let target = t.clone();
+        row.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                if s.sessions.contains_key(&target) {
+                    if s.tabs.is_empty() {
+                        s.idle.target = target.clone();
+                    }
+                    s.action(Toggle(key.clone()), w, cx);
+                } else {
+                    s.load_branch(target.clone(), cx);
+                }
+            }),
+        )
+    }
+
+    fn tree_database(&self, default: Target, depth: usize, filter: &str, cx: &Cx) -> Div {
+        use explorer::Node;
+        let p = self.theme;
+        let idx = default.profile;
+        let db = &default.db;
+        let pg = self.settings.profiles[idx].kind == "PostgreSQL";
+        let connecting = self.connecting();
+        let reconnecting = &self.recovery.connecting;
+        let search = !filter.is_empty();
+        // The parent stays expanded when a tab switches schemas or recovery only
+        // reconnects to a non-default schema.
+        let loaded = self.sessions.get_key_value(&default).or_else(|| {
+            if !pg {
+                return None;
+            }
+            self.sessions
+                .iter()
+                .find(|(candidate, _)| candidate.same_database(&default))
+        });
+        let active = &self.tab().target;
+        let target = if active.same_database(&default) && self.sessions.contains_key(active) {
+            active
+        } else {
+            loaded.map_or(&default, |(t, _)| t)
+        };
+        let key = default.database_key();
+        let opened = loaded.is_some() && (self.opened.contains(&key) || search);
+        let pending = connecting.is_some_and(|v| v.same_database(&default))
+            || reconnecting.keys().any(|v| v.same_database(&default));
+        let folder = self
+            .tree_node(
+                key.clone(),
+                depth,
+                db,
+                if pending && !opened {
+                    spinner(p)
+                } else {
+                    icon("database", 15., rgb(0xf2aa21))
+                        .debug_selector(|| format!("db-icon-{idx}-{db}"))
+                },
+                Some(opened),
+                false,
+            )
+            .debug_selector(|| format!("database-{idx}-{db}"));
+        let mut branch = col().flex_none().child(self.node_context(
+            self.tree_branch(folder, target, key, cx),
+            Node::Database(target.clone()),
+            cx,
+        ));
+        let Some((reference, session)) = loaded.filter(|_| opened) else {
+            return branch;
+        };
+        if !pg {
+            return branch.child(self.tree_objects(target.clone(), depth + 1, filter, cx));
+        }
+
+        // Keep the configured schema first, then use the server's alphabetical order.
+        let names = if session.schemas.is_empty() {
+            std::slice::from_ref(&reference.schema)
+        } else {
+            session.schemas.as_slice()
+        };
+        let first = names.iter().find(|name| **name == default.schema);
+        for name in first
+            .into_iter()
+            .chain(names.iter().filter(|name| **name != default.schema))
+        {
+            let t = Target {
+                schema: name.clone(),
+                ..default.clone()
+            };
+            let key = t.key();
+            let expanded = self.sessions.contains_key(&t) && (search || self.opened.contains(&key));
+            let pending = connecting == Some(&t) || reconnecting.contains_key(&t);
+            let schema = self
+                .tree_node(
+                    key.clone(),
+                    depth + 1,
+                    name,
+                    if pending {
+                        spinner(p).debug_selector(|| format!("schema-loading-{idx}-{db}-{name}"))
+                    } else {
+                        icon("layers", 15., p.blue)
+                            .debug_selector(|| format!("schema-icon-{idx}-{db}-{name}"))
+                    },
+                    Some(expanded),
+                    false,
+                )
+                .debug_selector(|| format!("schema-{idx}-{db}-{name}"));
+            branch = branch.child(self.node_context(
+                self.tree_branch(schema, &t, key, cx),
+                Node::Schema(t.clone()),
+                cx,
+            ));
+            if expanded {
+                branch = branch.child(self.tree_objects(t, depth + 2, filter, cx));
+            }
+        }
+        branch
+    }
+
     fn sidebar(&self, width: f32, cx: &Cx) -> Div {
         use explorer::Node;
         let p = self.theme;
@@ -989,37 +1338,39 @@ impl Workspace {
         let filter = self.search.read(cx).value.to_lowercase();
         let search = !filter.is_empty();
         let mut list = col().flex_1().px(px(10.)).id("tree").overflow_y_scroll();
-        for group in std::iter::once("").chain(self.settings.groups.iter().map(String::as_str)) {
+        let order = self.sidebar_profiles();
+        let mut profile_row = 0;
+        for (index, group) in std::iter::once("")
+            .chain(self.settings.groups.iter().map(String::as_str))
+            .enumerate()
+        {
             if !group.is_empty() {
-                let key = format!("group:{group}");
+                let key = explorer::group_key(None, group);
                 let open = self.opened.contains(&key) || search;
-                list = list.child(self.node_context(
-                    hit(
-                        self.tree_node(
-                            key.clone(),
-                            0,
-                            group,
-                            icon("folder", 18., p.blue),
-                            Some(open),
-                            false,
-                        ),
-                        Toggle(key),
-                        cx,
-                    ),
-                    Node::Group(None, group.into()),
-                    cx,
-                ));
+                let d = self
+                    .tree_node(
+                        key.clone(),
+                        0,
+                        group,
+                        icon(if open { "folder-open" } else { "folder" }, 18., p.blue)
+                            .debug_selector(|| format!("group-icon-{group}")),
+                        Some(open),
+                        false,
+                    )
+                    .debug_selector(|| format!("group-{group}"))
+                    .on_click(cx.listener(move |s, _, w, cx| s.action(Toggle(key.clone()), w, cx)));
+                let d = connection_drag(d, ConnectionItem::Group(index - 1), group, p, cx);
+                list = list.child(self.node_context(d, Node::Group(None, group.into()), cx));
                 if !open {
                     continue;
                 }
             }
-            for (idx, profile) in self
-                .settings
-                .profiles
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.group == group)
-            {
+            for &idx in &order {
+                let profile = &self.settings.profiles[idx];
+                if profile.group != group {
+                    continue;
+                }
+                let depth = usize::from(!group.is_empty());
                 let pk = format!("p{idx}");
                 let open = profile.online && (self.opened.contains(&pk) || search);
                 if search && !profile.online && !profile.name.to_lowercase().contains(&filter) {
@@ -1028,13 +1379,26 @@ impl Workspace {
                 let d = self
                     .tree_node(
                         ("profile", idx),
-                        0,
+                        depth,
                         &profile.name,
-                        self.logo(&profile.kind, 17., profile.online),
+                        div()
+                            .size(px(17.))
+                            .flex_none()
+                            .debug_selector(|| format!("profile-icon-{idx}"))
+                            .child(self.logo(&profile.kind, 17., profile.online))
+                            .when(profile.online, |d| {
+                                d.child(
+                                    dot(rgb(0x21c488), 8.)
+                                        .absolute()
+                                        .right(px(-2.))
+                                        .bottom(px(-2.)),
+                                )
+                            }),
                         Some(open),
                         self.selected_node == pk && !self.selection.active()
                             || self.chosen(None, &profile.name) && self.selection.active(),
                     )
+                    .h(px(29.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(!profile.online, |d| d.text_color(p.dim))
                     .when(
@@ -1058,233 +1422,46 @@ impl Workspace {
                                 .child("SSH"),
                         )
                     })
-                    .when(profile.online, |d| {
-                        d.child(dot(rgb(0x21c488), 8.).absolute().left(px(33.)).top(px(17.)))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                            let name = s.settings.profiles[idx].name.clone();
-                            if s.pick_node(None, &name, e, cx) {
-                                return;
-                            }
-                            if s.tabs.is_empty() {
-                                let p = &s.settings.profiles[idx];
-                                s.idle.target = p.target(idx, &p.databases[0]);
-                            }
-                            if s.settings.profiles[idx].online {
-                                s.action(Toggle(format!("p{idx}")), w, cx)
-                            } else if e.click_count >= 2 {
-                                s.action(Connect(idx), w, cx)
-                            } else {
-                                s.selected_node = format!("p{idx}");
-                                cx.notify()
-                            }
-                        }),
-                    );
+                    .debug_selector(|| format!("profile-{idx}"))
+                    .on_click(cx.listener(move |s, click: &ClickEvent, w, cx| {
+                        let ClickEvent::Mouse(mouse) = click else {
+                            return;
+                        };
+                        let e = &mouse.down;
+                        let name = s.settings.profiles[idx].name.clone();
+                        if s.pick_node(None, &name, e, cx) {
+                            return;
+                        }
+                        if s.tabs.is_empty() {
+                            let p = &s.settings.profiles[idx];
+                            s.idle.target = p.target(idx, &p.databases[0]);
+                        }
+                        if s.settings.profiles[idx].online {
+                            s.action(Toggle(format!("p{idx}")), w, cx)
+                        } else if e.click_count >= 2 {
+                            s.action(Connect(idx), w, cx)
+                        } else {
+                            s.selected_node = format!("p{idx}");
+                            cx.notify()
+                        }
+                    }));
+                let item = ConnectionItem::Profile {
+                    index: idx,
+                    row: profile_row,
+                };
+                profile_row += 1;
+                let d = connection_drag(d, item, &profile.name, p, cx);
                 list = list.child(self.node_context(d, Node::Connection(idx), cx));
                 if !open {
                     continue;
                 }
                 for db in &profile.databases {
-                    let mut t = profile.target(idx, db);
-                    if self.tab().target.profile == idx && self.tab().target.db == *db {
-                        t.schema = self.tab().target.schema.clone()
-                    }
-                    let k = t.key();
-                    let opened = self.opened.contains(&k) || search;
-                    let target = t.clone();
-                    let folder = self
-                        .tree_node(
-                            k.clone(),
-                            1,
-                            db,
-                            if connecting == Some(&t) || reconnecting.contains_key(&t) {
-                                spinner(p)
-                            } else {
-                                icon("database", 15., rgb(0xf2aa21))
-                            },
-                            Some(opened),
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, _, w, cx| {
-                                if s.tabs.is_empty() {
-                                    s.idle.target = target.clone();
-                                }
-                                let action = Toggle(target.key());
-                                if s.sessions.contains_key(&target) {
-                                    s.action(action, w, cx)
-                                } else {
-                                    s.open_session(target.clone(), action, w, cx)
-                                }
-                            }),
-                        );
-                    list = list.child(self.node_context(folder, Node::Database(t.clone()), cx));
-                    if !opened {
-                        continue;
-                    }
-                    let Some(session) = self.sessions.get(&t) else {
-                        continue;
-                    };
-                    let saved: Vec<_> = self
-                        .settings
-                        .saved
-                        .get(&k)
-                        .map(|v| v.keys().cloned().collect())
-                        .unwrap_or_default();
-                    for (category, items, sym, color) in [
-                        ("Tables", &session.schema.tables, "table-2", p.blue),
-                        ("Views", &session.schema.views, "eye", rgb(0xca90ff)),
-                        (
-                            "Indexes",
-                            &session.schema.indexes,
-                            "key-round",
-                            rgb(0xf1ae28),
-                        ),
-                        ("Queries", &saved, "square-terminal", rgb(0x929ffc)),
-                    ] {
-                        let key = format!("{k}{category}");
-                        let show = self.opened.contains(&key) || search;
-                        let names: Vec<_> = items
-                            .iter()
-                            .filter(|n| n.to_lowercase().contains(&filter))
-                            .collect();
-                        if names.is_empty() && search {
-                            continue;
-                        }
-                        let d = self
-                            .tree_node(
-                                key.clone(),
-                                2,
-                                category,
-                                icon(if show { "folder-open" } else { "folder" }, 15., color),
-                                Some(show),
-                                false,
-                            )
-                            .debug_selector(|| format!("folder-{category}"))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(p.dim)
-                                    .child(names.len().to_string()),
-                            );
-                        list = list.child(self.node_context(
-                            hit(d, Toggle(key), cx),
-                            Node::Folder(t.clone(), category),
-                            cx,
-                        ));
-                        if !show {
-                            continue;
-                        }
-                        let groups = if category == "Tables" {
-                            self.group_tables(&t, &filter)
-                        } else {
-                            vec![("", names)]
-                        };
-                        for (group, names) in groups {
-                            if !group.is_empty() {
-                                if search && names.is_empty() {
-                                    continue;
-                                }
-                                let key = explorer::group_key(Some(&t), group);
-                                let expanded = search || self.opened.contains(&key);
-                                let d = self
-                                    .tree_node(
-                                        key.clone(),
-                                        3,
-                                        group,
-                                        icon(
-                                            if expanded { "folder-open" } else { "folder" },
-                                            15.,
-                                            p.blue,
-                                        ),
-                                        Some(expanded),
-                                        false,
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(p.dim)
-                                            .child(names.len().to_string()),
-                                    );
-                                list = list.child(self.node_context(
-                                    hit(d, Toggle(key), cx),
-                                    Node::Group(Some(t.clone()), group.into()),
-                                    cx,
-                                ));
-                                if !expanded {
-                                    continue;
-                                }
-                            }
-                            for name in names {
-                                let action = match category {
-                                    "Queries" => TargetQuery(
-                                        t.clone(),
-                                        name.clone(),
-                                        self.settings.saved[&k][name].clone(),
-                                    ),
-                                    "Indexes" => {
-                                        Explore(explorer::Cmd::Index(t.clone(), name.clone()))
-                                    }
-                                    _ => Table(t.clone(), name.clone(), false),
-                                };
-                                let selected = if self.selection.active() {
-                                    category == "Tables" && self.chosen(Some(&t), name)
-                                } else if category == "Queries" {
-                                    self.tab().target == t
-                                        && self.tab().saved_name.as_ref() == Some(name)
-                                } else {
-                                    self.selected_node == format!("{k}{name}")
-                                };
-                                let d = self
-                                    .tree_node(
-                                        format!("{k}{category}:{name}"),
-                                        if group.is_empty() { 3 } else { 4 },
-                                        name,
-                                        icon(sym, 15., color),
-                                        None,
-                                        selected,
-                                    )
-                                    .when(selected, |d| {
-                                        d.font_weight(FontWeight::MEDIUM).text_color(if p.dark {
-                                            rgb(0xd7eaff)
-                                        } else {
-                                            p.blue
-                                        })
-                                    });
-                                let target = t.clone();
-                                let n = name.clone();
-                                let d = d
-                                    .debug_selector(|| format!("node-{category}-{name}"))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |s, e, w, cx| {
-                                            cx.stop_propagation();
-                                            if category == "Tables" {
-                                                if s.pick_node(Some(target.clone()), &n, e, cx) {
-                                                    return;
-                                                }
-                                                if e.click_count != 2 {
-                                                    s.selected_node =
-                                                        format!("{}{n}", target.key());
-                                                    return;
-                                                }
-                                            } else {
-                                                s.selection = Default::default();
-                                            }
-                                            s.action(action.clone(), w, cx);
-                                        }),
-                                    );
-                                list = list.child(self.node_context(
-                                    d,
-                                    Node::Object(t.clone(), category, name.clone()),
-                                    cx,
-                                ));
-                            }
-                        }
-                    }
+                    list = list.child(self.tree_database(
+                        profile.target(idx, db),
+                        depth + 1,
+                        &filter,
+                        cx,
+                    ));
                 }
             }
         }
@@ -1350,36 +1527,58 @@ impl Workspace {
             )
             .child(
                 self.node_context(
-                    row()
-                        .h(px(28.))
-                        .flex_none()
-                        .pl(px(19.))
-                        .pr(px(12.))
-                        .text_size(px(12.))
-                        .text_color(p.dim)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Connections")
-                        .child(gap())
-                        .child(
-                            icon_btn(p, "folder-plus", "New connection group", Group, cx)
-                                .id("new-group")
-                                .debug_selector(|| "new-group".into()),
-                        )
-                        .child(
-                            icon_btn(p, "chevrons-down-up", "Collapse all", Collapse, cx)
-                                .id("collapse-tree")
-                                .debug_selector(|| "collapse-tree".into()),
-                        )
-                        .child(
-                            icon_btn(p, "plus", "New connection", NewConnection, cx)
-                                .id("add-connection")
-                                .debug_selector(|| "add-connection".into()),
-                        ),
+                    connection_drop(
+                        row().debug_selector(|| "connections-heading".into()),
+                        None,
+                        p,
+                        cx,
+                    )
+                    .h(px(28.))
+                    .flex_none()
+                    .pl(px(19.))
+                    .pr(px(12.))
+                    .text_size(px(12.))
+                    .text_color(p.dim)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Connections")
+                    .child(gap())
+                    .child(
+                        icon_btn(p, "folder-plus", "New connection group", Group, cx)
+                            .id("new-group")
+                            .debug_selector(|| "new-group".into()),
+                    )
+                    .child(
+                        icon_btn(p, "chevrons-down-up", "Collapse all", Collapse, cx)
+                            .id("collapse-tree")
+                            .debug_selector(|| "collapse-tree".into()),
+                    )
+                    .child(
+                        icon_btn(p, "plus", "New connection", NewConnection, cx)
+                            .id("add-connection")
+                            .debug_selector(|| "add-connection".into()),
+                    ),
                     Node::Root,
                     cx,
                 ),
             )
-            .child(self.node_context(list, Node::Root, cx))
+            .child(
+                self.node_context(
+                    list.child(connection_drop(
+                        div()
+                            .flex_grow(1.)
+                            .min_h(px(26.))
+                            .rounded(px(6.))
+                            .debug_selector(|| "connections-empty".into())
+                            .opacity(0.)
+                            .child(row().h(px(26.)).justify_center().child("Move to top level")),
+                        None,
+                        p,
+                        cx,
+                    )),
+                    Node::Root,
+                    cx,
+                ),
+            )
             .child(
                 row()
                     .flex_none()

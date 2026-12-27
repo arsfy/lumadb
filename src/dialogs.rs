@@ -1427,6 +1427,7 @@ impl Workspace {
             .pb(px(6.))
             .flex_none();
         let danger;
+        let creating_schema = matches!(d.kind, Form::Schema(_)) && self.creating_schema();
         let mut button = d.button.clone();
         let mut cancel = "Cancel";
         let preview = |sql: &str| {
@@ -1591,6 +1592,30 @@ impl Workspace {
                     .child("Delete this row from the table?")
                     .child(preview(sql));
             }
+            Form::Schema(t) => {
+                danger = false;
+                let name = d.val(0, cx).trim();
+                body = body
+                    .child(
+                        row().gap(px(6.)).child(icon("database", 14., p.dim)).child(
+                            muted(
+                                p,
+                                format!("{} / {}", self.settings.profiles[t.profile].name, t.db),
+                            )
+                            .truncate(),
+                        ),
+                    )
+                    .child(
+                        d.input(0, p, cx)
+                            .flex_none()
+                            .debug_selector(|| "schema-name".into()),
+                    )
+                    .child(if name.is_empty() {
+                        preview("CREATE SCHEMA …")
+                    } else {
+                        preview(&db::create_schema_sql(name))
+                    });
+            }
             Form::Rename(t, old) | Form::DuplicateTable(t, old, _) => {
                 danger = false;
                 let dup = matches!(d.kind, Form::DuplicateTable(..));
@@ -1659,17 +1684,33 @@ impl Workspace {
                     .pt(px(12.))
                     .pb(px(24.))
                     .justify_end()
-                    .child(
-                        secondary(p, cancel, Cancel, cx).debug_selector(|| "dialog-cancel".into()),
-                    )
-                    .child(
-                        ui::submit_button(&button, Submit, danger, cx)
-                            .debug_selector(|| "dialog-submit".into())
-                            .when(matches!(d.kind, Form::DuplicateTable(_, _, None)), |b| {
-                                b.opacity(0.45).cursor_default()
-                            })
-                            .min_w(px(66.))
-                            .h(px(28.)),
+                    .when_else(
+                        creating_schema,
+                        |row| {
+                            row.child(
+                                ui::row()
+                                    .h(px(28.))
+                                    .gap(px(8.))
+                                    .debug_selector(|| "creating-schema".into())
+                                    .child(ui::spinner(p))
+                                    .child(muted(p, "Creating schema…")),
+                            )
+                        },
+                        |row| {
+                            row.child(
+                                secondary(p, cancel, Cancel, cx)
+                                    .debug_selector(|| "dialog-cancel".into()),
+                            )
+                            .child(
+                                ui::submit_button(&button, Submit, danger, cx)
+                                    .debug_selector(|| "dialog-submit".into())
+                                    .when(matches!(d.kind, Form::DuplicateTable(_, _, None)), |b| {
+                                        b.opacity(0.45).cursor_default()
+                                    })
+                                    .min_w(px(66.))
+                                    .h(px(28.)),
+                            )
+                        },
                     ),
             )
     }
@@ -1742,7 +1783,7 @@ impl Workspace {
             .child(
                 frame
                     .debug_selector(|| "dialog-frame".into())
-                    .when(closing, |frame| {
+                    .when(closing || self.creating_schema(), |frame| {
                         frame.child(div().absolute().inset_0().occlude())
                     }),
             )

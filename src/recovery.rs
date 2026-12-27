@@ -280,11 +280,7 @@ impl Workspace {
             |_, _| Ok(()),
             move |s, result, cx| match result {
                 Ok(()) => {
-                    s.opened.extend([
-                        format!("p{}", target.profile),
-                        target.key(),
-                        format!("{}Tables", target.key()),
-                    ]);
+                    s.reveal_tables(&target);
                     if s.tab().target == target {
                         s.load_active(cx);
                     }

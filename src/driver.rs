@@ -482,8 +482,32 @@ impl Workspace {
             p.databases
                 .extend(session.databases.iter().filter(|d| **d != default).cloned());
         }
+        if !session.schemas.is_empty() {
+            self.share_schemas(&t, &session.schemas);
+        }
         self.sessions.insert(t, session);
     }
+
+    fn share_schemas(&mut self, target: &Target, names: &[String]) {
+        for (t, session) in &mut self.sessions {
+            if t.same_database(target) {
+                names.clone_into(&mut session.schemas);
+            }
+        }
+    }
+
+    pub(super) fn update_catalog(&mut self, target: &Target, catalog: Arc<Schema>) {
+        // The PostgreSQL catalog already includes all other visible namespaces.
+        // Reuse it after DDL and refresh, without a second round trip.
+        if !target.schema.is_empty() && !self.sessions[target].schemas.is_empty() {
+            let mut names: Vec<_> = catalog.namespaces.keys().cloned().collect();
+            names.push(target.schema.clone());
+            names.sort();
+            self.share_schemas(target, &names);
+        }
+        self.sessions.get_mut(target).unwrap().schema = catalog;
+    }
+
     pub fn can_disconnect(&self, i: usize, cx: &App) -> Result<()> {
         ensure!(
             self.busy.is_none()

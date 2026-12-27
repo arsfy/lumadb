@@ -151,7 +151,8 @@ impl Store {
             _ => bail!("Unsupported workspace version {schema}"),
         }
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS query_history(
+            "CREATE TABLE IF NOT EXISTS connection_order(profile INTEGER PRIMARY KEY, position INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS query_history(
             endpoint TEXT NOT NULL, db TEXT NOT NULL, namespace TEXT NOT NULL,
             revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(endpoint,db,namespace));
             CREATE TABLE IF NOT EXISTS ai_settings(
@@ -260,7 +261,7 @@ impl Store {
         );
         tx.execute_batch(
             "DELETE FROM sql_snippets; DELETE FROM profiles; DELETE FROM databases; DELETE FROM options;
-             DELETE FROM ssh; DELETE FROM groups; DELETE FROM saved_queries;
+             DELETE FROM ssh; DELETE FROM connection_order; DELETE FROM groups; DELETE FROM saved_queries;
              DELETE FROM table_groups; DELETE FROM group_members; DELETE FROM widths;",
         )?;
         tx.execute(
@@ -291,6 +292,12 @@ impl Store {
                     i, p.name, p.kind, p.host, p.port, p.user, p.password, p.group
                 ],
             )?;
+            if let Some(position) = p.sidebar_position {
+                tx.execute(
+                    "INSERT INTO connection_order VALUES(?,?)",
+                    params![i, position],
+                )?;
+            }
             for (j, n) in p.databases.iter().enumerate() {
                 tx.execute("INSERT INTO databases VALUES(?,?,?)", params![i, j, n])?;
             }
@@ -391,7 +398,8 @@ impl Store {
             .optional()?
             .unwrap_or_default();
         let mut profiles = db.prepare(
-            "SELECT id,name,engine,host,port,username,password,group_name FROM profiles ORDER BY id"
+            "SELECT id,name,engine,host,port,username,password,group_name,position
+             FROM profiles LEFT JOIN connection_order ON profile=id ORDER BY id",
         )?;
         let mut rows = profiles.query([])?;
         while let Some(r) = rows.next()? {
@@ -426,6 +434,7 @@ impl Store {
                 user: r.get(5)?,
                 password: r.get(6)?,
                 group: r.get(7)?,
+                sidebar_position: r.get(8)?,
                 databases,
                 options,
                 ssh,

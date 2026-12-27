@@ -527,7 +527,7 @@ impl Workspace {
         session.record_write(sql, start);
         self.sync_history(&target, cx);
         self.invalidate(&target, Some(self.tab().id), cx);
-        self.opened.insert(format!("{}Tables", target.key()));
+        self.reveal_tables(&target);
         self.rename_member(&target, &d.base.name, &m.name, cx);
         self.selected_node = format!("{}{}", target.key(), m.name);
         let tab = self.tab_mut();

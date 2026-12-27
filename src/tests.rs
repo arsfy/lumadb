@@ -5540,3 +5540,228 @@ fn picker_and_settings_icon_tips(cx: &mut TestAppContext) {
     click_control(cx, "toggle-secret-1");
     assert_button_tip(cx, "toggle-secret-1", "tooltip-Hide API key");
 }
+
+#[cfg(debug_assertions)]
+fn drag_sidebar(cx: &mut VisualTestContext, from: &'static str, to: &'static str) {
+    use gpui::MouseButton::Left;
+    let start = bounds(cx, from).center();
+    let dest = bounds(cx, to).center();
+    let mods = Modifiers::default();
+    cx.simulate_mouse_move(start, None, mods);
+    cx.simulate_mouse_down(start, Left, mods);
+    cx.run_until_parked();
+    cx.simulate_mouse_move(start + point(px(8.), px(0.)), Left, mods);
+    cx.run_until_parked();
+    cx.simulate_mouse_move(dest, Left, mods);
+    cx.run_until_parked();
+    cx.simulate_mouse_up(dest, Left, mods);
+    cx.run_until_parked();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_drag_groups_and_connections(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("workspace.sqlite3");
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.store = crate::storage::Store::isolated(&path).unwrap().0;
+            s.settings.groups = vec!["Dev".into(), "Staging".into()];
+            s.settings.profiles[0].group = "Dev".into();
+            s.opened.insert("group:Dev".into());
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let left = bounds(cx, "group-icon-Dev").left();
+    assert_eq!(bounds(cx, "profile-icon-0").left(), left + px(15.));
+    assert_eq!(bounds(cx, "db-icon-0-shop_db").left(), left + px(30.));
+    assert_eq!(bounds(cx, "profile-icon-1").left(), left);
+    assert_eq!(
+        bounds(cx, "profile-0").size.height,
+        bounds(cx, "profile-1").size.height
+    );
+    drag_sidebar(cx, "group-Dev", "group-Staging");
+    assert!(bounds(cx, "group-Dev").top() > bounds(cx, "group-Staging").top());
+    bounds(cx, "db-icon-0-shop_db");
+    drag_sidebar(cx, "profile-0", "group-Staging");
+    assert!(bounds(cx, "profile-0").top() < bounds(cx, "group-Dev").top());
+    bounds(cx, "db-icon-0-shop_db");
+    drag_sidebar(cx, "profile-0", "connections-heading");
+    assert_eq!(bounds(cx, "profile-icon-0").left(), left);
+    drag_sidebar(cx, "profile-2", "group-Dev");
+    assert_eq!(bounds(cx, "profile-icon-2").left(), left + px(15.));
+    drag_sidebar(cx, "profile-2", "connections-empty");
+    assert_eq!(bounds(cx, "profile-icon-2").left(), left);
+    drag_sidebar(cx, "profile-2", "profile-1");
+    assert!(bounds(cx, "profile-2").top() < bounds(cx, "profile-1").top());
+    drag_sidebar(cx, "profile-0", "group-Staging");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().target.profile, 0);
+        assert_eq!(s.settings.profiles[0].name, "Local MySQL");
+        assert!(s.sessions.contains_key(&s.tab().target));
+        assert!(s.opened.contains("p0"));
+        assert_eq!(s.settings.profiles[0].group, "Staging");
+    });
+    let (_, saved) = crate::storage::Store::isolated(&path).unwrap();
+    assert_eq!(saved.groups, ["Staging", "Dev"]);
+    assert_eq!(saved.profiles[0].group, "Staging");
+    assert!(saved.profiles[2].group.is_empty());
+    assert!(
+        saved.profiles[2].sidebar_position.unwrap() < saved.profiles[1].sidebar_position.unwrap()
+    );
+    for id in ["profile-1", "profile-2"] {
+        let pos = bounds(cx, id).center();
+        cx.simulate_click(
+            pos,
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+        );
+        cx.run_until_parked();
+    }
+    drag_sidebar(cx, "profile-1", "group-Dev");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.settings.profiles[1].group, "Dev");
+        assert_eq!(s.settings.profiles[2].group, "Dev");
+        assert!(s.opened.contains("group:Dev"));
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_postgres_schemas_load_and_expand_independently(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let public = Target {
+        profile: 1,
+        db: "commerce".into(),
+        schema: "public".into(),
+    };
+    let analytics = Target {
+        schema: "analytics".into(),
+        ..public.clone()
+    };
+    perform(&view, cx, Collapse);
+    perform(&view, cx, Use(public.clone()));
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.sessions.get_mut(&public).unwrap().schemas =
+                vec!["analytics".into(), "public".into()];
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let db = bounds(cx, "db-icon-1-commerce");
+    let schema = bounds(cx, "schema-icon-1-commerce-public");
+    assert_eq!(schema.left(), db.left() + px(15.));
+    assert!(db.bottom() < schema.top());
+    assert!(schema.bottom() < bounds(cx, "folder-Tables").top());
+    bounds(cx, "node-Tables-orders");
+    assert!(cx.debug_bounds("objects-1-commerce-analytics").is_none());
+    cx.update(|_, cx| assert!(!view.read(cx).sessions.contains_key(&analytics)));
+    click_control(cx, "schema-1-commerce-analytics");
+    bounds(cx, "objects-1-commerce-analytics");
+    bounds(cx, "objects-1-commerce-public");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().target, public);
+        assert_eq!(s.sessions[&analytics].schema.tables, ["events"]);
+    });
+    click_control(cx, "schema-1-commerce-public");
+    assert!(cx.debug_bounds("objects-1-commerce-public").is_none());
+    click_control(cx, "folder-Tables");
+    bounds(cx, "node-Tables-events");
+    click_control(cx, "database-1-commerce");
+    assert!(cx.debug_bounds("schema-1-commerce-analytics").is_none());
+    click_control(cx, "database-1-commerce");
+    bounds(cx, "node-Tables-events");
+    right_click(cx, "schema-1-commerce-analytics");
+    assert!(cx.debug_bounds("menu-Delete Database…").is_none());
+    click_control(cx, "menu-New Query");
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().target, analytics));
+    bounds(cx, "schema-1-commerce-public");
+    bounds(cx, "node-Tables-events");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_creation_follows_database_and_schema_scope(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    right_click(cx, "database-0-shop_db");
+    bounds(cx, "menu-New Table…");
+    assert!(cx.debug_bounds("menu-New Schema…").is_none());
+    cx.simulate_keystrokes("escape");
+    let public = Target {
+        profile: 1,
+        db: "commerce".into(),
+        schema: "public".into(),
+    };
+    perform(&view, cx, Collapse);
+    perform(&view, cx, Use(public.clone()));
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.sessions.get_mut(&public).unwrap().schemas =
+                vec!["analytics".into(), "public".into()];
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    right_click(cx, "database-1-commerce");
+    assert!(cx.debug_bounds("menu-New Table…").is_none());
+    assert!(cx.debug_bounds("menu-New Group…").is_none());
+    click_control(cx, "menu-New Schema…");
+    bounds(cx, "schema-name");
+    for invalid in ["", "public", "pg_test", &"数".repeat(22)] {
+        perform(
+            &view,
+            cx,
+            Panel(crate::dialogs::Cmd::Set(0, invalid.into())),
+        );
+        perform(&view, cx, Submit);
+        cx.update(|_, cx| {
+            let s = view.read(cx);
+            assert!(!s.dialog.as_ref().unwrap().error.is_empty());
+            assert!(!s.creating_schema());
+        });
+    }
+    perform(
+        &view,
+        cx,
+        Panel(crate::dialogs::Cmd::Set(0, "reports".into())),
+    );
+    draw_pending(&view, cx, Submit);
+    bounds(cx, "creating-schema");
+    cx.run_until_parked();
+    // The SQLite-backed fixture rejects PostgreSQL DDL. Keep the draft on failure.
+    cx.update(|w, cx| {
+        let d = view.read(cx).dialog.as_ref().unwrap();
+        assert_eq!(d.val(0, cx), "reports");
+        assert!(d.fields[0].1.read(cx).focus.is_focused(w));
+        assert!(!d.error.is_empty());
+    });
+    cx.simulate_keystrokes("s");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(view.read(cx).dialog.as_ref().unwrap().error.is_empty()));
+    perform(&view, cx, Cancel);
+    let analytics = Target {
+        schema: "analytics".into(),
+        ..public
+    };
+    cx.update(|_, cx| assert!(!view.read(cx).sessions.contains_key(&analytics)));
+    right_click(cx, "schema-1-commerce-analytics");
+    assert!(cx.debug_bounds("menu-New Schema…").is_none());
+    click_control(cx, "menu-New Table…");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.tab().target, analytics);
+        assert!(s.tab().designer.is_some());
+        assert!(s.opened.contains(&analytics.key()));
+    });
+}
