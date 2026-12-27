@@ -389,6 +389,7 @@ struct Workspace {
     notice_id: usize,
     theme: Theme,
     tab_scroll: ScrollHandle,
+    sidebar_scroll: ScrollHandle,
 }
 #[derive(Clone)]
 enum Drag {

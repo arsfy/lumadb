@@ -154,6 +154,7 @@ impl Workspace {
             notice_id: 0,
             theme: Theme::new(true),
             tab_scroll: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
         }
     }
     pub(super) fn tab(&self) -> &Tab {

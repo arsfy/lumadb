@@ -6048,3 +6048,97 @@ fn sidebar_table_drag_respects_schema_and_hidden_tables(cx: &mut TestAppContext)
         assert!(!s.settings.table_order.contains_key(&analytics.key()));
     });
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_drag_scrolls_under_a_stationary_pointer(root: &mut TestAppContext) {
+    use gpui::MouseButton::Left;
+    let clock = root.executor();
+    let (view, cx) = root.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(1080.), px(570.)));
+    cx.run_until_parked();
+    let t = Target::new(0, "shop_db");
+    let scroll = cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            let session = s.sessions.get_mut(&t).unwrap();
+            std::sync::Arc::make_mut(&mut session.schema)
+                .tables
+                .extend((0..18).map(|i| format!("extra_{i}")));
+            s.settings
+                .table_groups
+                .entry(t.key())
+                .or_default()
+                .insert("Reports".into(), vec![]);
+            cx.notify();
+            s.sidebar_scroll.clone()
+        })
+    });
+    cx.run_until_parked();
+    let area = scroll.bounds();
+    let bottom = point(area.center().x, area.bottom() - px(1.));
+    let top = point(area.center().x, area.top() + px(1.));
+    let mods = Modifiers::default();
+    let frames = |cx: &mut VisualTestContext, n| {
+        for _ in 0..n {
+            clock.advance_clock(std::time::Duration::from_millis(40));
+            cx.update(|w, cx| w.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+    };
+    let start = |cx: &mut VisualTestContext, id, edge| {
+        let from = bounds(cx, id).center();
+        assert!(area.contains(&from));
+        cx.simulate_mouse_move(from, None, mods);
+        cx.simulate_mouse_down(from, Left, mods);
+        cx.run_until_parked();
+        cx.simulate_mouse_move(from + point(px(8.), px(0.)), Left, mods);
+        cx.simulate_mouse_move(edge, Left, mods);
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(cx.has_active_drag()));
+    };
+    let group = "table-group-Reports";
+    let table = "node-Tables-customers";
+    assert!(bounds(cx, group).top() > area.bottom());
+    start(cx, table, bottom);
+    frames(cx, 2);
+    let first = scroll.offset().y;
+    assert!(first < px(0.));
+    frames(cx, 2);
+    let paused = scroll.offset().y;
+    assert!(paused < first);
+    cx.simulate_mouse_move(area.center(), Left, mods);
+    frames(cx, 2);
+    assert_eq!(scroll.offset().y, paused);
+    cx.simulate_mouse_move(bottom, Left, mods);
+    cx.run_until_parked();
+    frames(cx, 30);
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    let dest = bounds(cx, group).center();
+    assert!(area.contains(&dest));
+    cx.simulate_mouse_move(dest, Left, mods);
+    cx.simulate_mouse_up(dest, Left, mods);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).settings.table_groups[&t.key()]["Reports"],
+            ["customers"]
+        )
+    });
+    start(cx, table, top);
+    frames(cx, 3);
+    let up = scroll.offset().y;
+    assert!(up > -scroll.max_offset().y && up < px(0.));
+    let outside = point(area.right() + px(20.), top.y);
+    cx.simulate_mouse_move(outside, Left, mods);
+    frames(cx, 2);
+    assert_eq!(scroll.offset().y, up);
+    cx.simulate_mouse_move(top, Left, mods);
+    cx.run_until_parked();
+    frames(cx, 2);
+    let released = scroll.offset().y;
+    assert!(released > up);
+    cx.simulate_mouse_up(top, Left, mods);
+    cx.run_until_parked();
+    frames(cx, 2);
+    assert_eq!(scroll.offset().y, released);
+}

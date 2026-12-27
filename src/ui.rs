@@ -50,10 +50,73 @@ impl Theme {
     }
 }
 
-struct SidebarPreview(Theme, String);
+struct SidebarPreview {
+    theme: Theme,
+    label: String,
+    scroll: ScrollHandle,
+    frame_pending: bool,
+}
+
+impl SidebarPreview {
+    fn velocity(&self, w: &Window) -> f32 {
+        let bounds = self.scroll.bounds();
+        let mouse = w.mouse_position();
+        if !bounds.contains(&mouse) {
+            return 0.;
+        }
+        let edge = (f32::from(bounds.size.height) / 3.).min(48.);
+        let top = f32::from(mouse.y - bounds.top());
+        let bottom = f32::from(bounds.bottom() - mouse.y);
+        let distance = top.min(bottom);
+        if distance >= edge {
+            return 0.;
+        }
+        let speed = 80. + 720. * (1. - distance / edge).powi(2);
+        let y = self.scroll.offset().y;
+        if top < bottom && y < px(0.) {
+            speed
+        } else if bottom < top && y > -self.scroll.max_offset().y {
+            -speed
+        } else {
+            0.
+        }
+    }
+
+    // The preview lives for one drag. Keep scrolling under a stationary pointer,
+    // without queuing a new scroll step for every mouse move.
+    fn scroll_at_edge(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if self.frame_pending || self.velocity(w) == 0. {
+            return;
+        }
+        self.frame_pending = true;
+        let start = cx.background_executor().now();
+        let preview = cx.weak_entity();
+        w.on_next_frame(move |w, cx| {
+            if !cx.has_active_drag() {
+                return;
+            }
+            let _ = preview.update(cx, |s, cx| {
+                s.frame_pending = false;
+                let speed = s.velocity(w);
+                if speed == 0. {
+                    return;
+                }
+                let seconds = (cx.background_executor().now() - start)
+                    .as_secs_f32()
+                    .min(0.05);
+                let offset = s.scroll.offset();
+                let y = (offset.y + px(speed * seconds)).clamp(-s.scroll.max_offset().y, px(0.));
+                s.scroll.set_offset(point(offset.x, y));
+                w.refresh();
+            });
+        });
+    }
+}
+
 impl Render for SidebarPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let p = self.0;
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scroll_at_edge(w, cx);
+        let p = self.theme;
         row()
             .px(px(10.))
             .h(px(26.))
@@ -62,8 +125,29 @@ impl Render for SidebarPreview {
             .text_color(p.ink)
             .text_size(px(12.))
             .shadow_md()
-            .child(self.1.clone())
+            .child(self.label.clone())
     }
+}
+
+fn sidebar_drag<T: 'static>(
+    el: Stateful<Div>,
+    item: T,
+    label: String,
+    theme: Theme,
+    cx: &Cx,
+) -> Stateful<Div> {
+    let workspace = cx.weak_entity();
+    el.on_drag(item, move |_, _, _, cx| {
+        let scroll = workspace
+            .read_with(cx, |s, _| s.sidebar_scroll.clone())
+            .unwrap_or_default();
+        cx.new(|_| SidebarPreview {
+            theme,
+            label: label.clone(),
+            scroll,
+            frame_pending: false,
+        })
+    })
 }
 
 fn insertion_line(style: StyleRefinement, p: Theme, after: bool) -> StyleRefinement {
@@ -82,9 +166,7 @@ fn table_drag(el: Stateful<Div>, item: TableItem, p: Theme, cx: &Cx) -> Stateful
     let el = if item.kind == TableKind::Root {
         el
     } else {
-        el.on_drag(item.clone(), move |drag, _, _, cx| {
-            cx.new(|_| SidebarPreview(p, drag.name.clone()))
-        })
+        sidebar_drag(el, item.clone(), item.name.clone(), p, cx)
     };
     let dest = item.clone();
     el.drag_over::<Rc<TableItem>>(move |style, source, _, _| {
@@ -133,10 +215,7 @@ fn connection_drag(
     p: Theme,
     cx: &Cx,
 ) -> Stateful<Div> {
-    let label = name.to_owned();
-    let el = el.on_drag(item, move |_, _, _, cx| {
-        cx.new(|_| SidebarPreview(p, label.clone()))
-    });
+    let el = sidebar_drag(el, item, name.to_owned(), p, cx);
     connection_drop(el, Some(item), p, cx)
 }
 
@@ -1385,7 +1464,12 @@ impl Workspace {
         let reconnecting = &self.recovery.connecting;
         let filter = self.search.read(cx).value.to_lowercase();
         let search = !filter.is_empty();
-        let mut list = col().flex_1().px(px(10.)).id("tree").overflow_y_scroll();
+        let mut list = col()
+            .flex_1()
+            .px(px(10.))
+            .id("tree")
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll);
         let order = self.sidebar_profiles();
         let mut profile_row = 0;
         for (index, group) in std::iter::once("")
