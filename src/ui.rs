@@ -978,6 +978,7 @@ impl Workspace {
     }
     fn querybar(&self, width: f32, cx: &Cx) -> Div {
         let p = self.theme;
+        let assistant = self.tab().assistant.as_ref();
         let run_radius = px(5.);
         let mac = cfg!(target_os = "macos");
         let profile = self.profile();
@@ -1146,8 +1147,12 @@ impl Workspace {
                     p,
                     "zap",
                     "AI",
-                    AskAi(ai::query::Cmd::Toggle),
-                    self.tab().assistant.is_some(),
+                    AskAi(if assistant.is_some_and(|a| a.compact) {
+                        ai::query::Cmd::FollowUp
+                    } else {
+                        ai::query::Cmd::Toggle
+                    }),
+                    assistant.is_some_and(|a| !a.compact),
                     cx,
                 )
                 .debug_selector(|| "query-ai".into())
@@ -1916,13 +1921,20 @@ impl Render for Workspace {
                         cx.notify()
                     })
                 }
+                let summary = tab.assistant.as_ref().filter(|a| a.compact);
                 main = main
                     .child(self.querybar(avail, cx))
+                    .when_some(summary, |d, a| d.child(a.summary(p, cx)))
                     .when_some(tab.find.as_ref(), |d, b| d.child(self.find_view(b, cx)))
                     .child(context(
                         div()
                             .debug_selector(|| "sql-editor".into())
                             .h(px((editor_height
+                                - if summary.is_some() {
+                                    ai::query::SUMMARY_HEIGHT
+                                } else {
+                                    0.
+                                }
                                 - tab.find.as_ref().map_or(0., editor::FindBar::height))
                             .max(54.)))
                             .w_full()
@@ -2077,6 +2089,7 @@ impl Render for Workspace {
         if sql
             && !tab.expanded
             && let Some(panel) = &tab.assistant
+            && !panel.compact
         {
             view = view.child(self.assistant_panel(panel, side, editor_top, avail, height, cx));
         }

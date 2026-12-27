@@ -276,6 +276,13 @@ impl Tab {
         if table.is_none() {
             cx.subscribe(&editor, |s, editor, _: &input::ValueChanged, cx| {
                 if let Some(tab) = s.tabs.iter_mut().find(|t| t.editor == editor) {
+                    if tab
+                        .assistant
+                        .as_ref()
+                        .is_some_and(|a| a.stale_summary(editor.read(cx).revision))
+                    {
+                        tab.assistant = None;
+                    }
                     tab.rescan(false, cx)
                 }
             })

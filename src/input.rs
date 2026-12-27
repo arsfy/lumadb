@@ -191,9 +191,18 @@ impl Field {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.edit_sql(range, sql, w, cx);
+        self.focus.focus(w, cx);
+    }
+    pub(super) fn edit_sql(
+        &mut self,
+        range: Range<usize>,
+        sql: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edit(Some(self.utf16(range)), sql, w, cx);
         self.suggest = false;
-        self.focus.focus(w, cx);
     }
     pub fn replace_all(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
         if self.value != text {

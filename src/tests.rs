@@ -4436,7 +4436,7 @@ fn query_assistant_setup_and_focus(cx: &mut TestAppContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn query_assistant_uses_read_only_tools_and_previews_before_applying(cx: &mut TestAppContext) {
+fn query_assistant_edits_the_scoped_sql_without_executing(cx: &mut TestAppContext) {
     // The real HTTP transport wakes the test dispatcher from a Tokio worker.
     cx.executor().allow_parking();
     use serde_json::{Value, json};
@@ -4452,8 +4452,12 @@ fn query_assistant_uses_read_only_tools_and_previews_before_applying(cx: &mut Te
         for message in [
             json!({"role":"assistant","content":null,"tool_calls":[call("a","get_query",json!({})),call("b","list_tables",json!({"search":"orders"}))]}),
             json!({"role":"assistant","content":null,"tool_calls":[call("c","describe_table",json!({"name":"orders"})),call("d","execute_sql",json!({"sql":"DELETE FROM orders"}))]}),
-            json!({"role":"assistant","content":"Corrected column.\n```sql\nSELECT total_amount FROM orders\n```"}),
-            json!({"role":"assistant","content":"只返回前五笔订单的金额。\n```sql\nSELECT total_amount FROM orders LIMIT 5;\n```"}),
+            json!({"role":"assistant","content":null,"tool_calls":[call("edit","edit_query",json!({"summary":"Corrected column.", "sql":"SELECT total_amount FROM orders"}))]}),
+            json!({"role":"assistant","content":null,"tool_calls":[call("limit","edit_query",json!({"summary":"只返回前五笔订单的金额。","sql":"SELECT total_amount FROM orders LIMIT 5;"}))]}),
+            json!({"role":"assistant","content":"Which column?"}),
+            json!({"role":"assistant","content":null,"tool_calls":[call("fragment","edit_query",json!({"summary":"改用订单编号。","sql":"order_id"}))]}),
+            json!({"role":"assistant","content":null,"tool_calls":[call("conflict","edit_query",json!({"summary":"Changed.","sql":"SELECT 0;"}))]}),
+            json!({"role":"assistant","content":null,"tool_calls":[call("new","edit_query",json!({"summary":"List orders.","sql":"SELECT * FROM orders;"}))]}),
         ] {
             let (mut socket, _) = listener.accept().unwrap();
             socket
@@ -4515,21 +4519,98 @@ fn query_assistant_uses_read_only_tools_and_previews_before_applying(cx: &mut Te
             std::thread::sleep(Duration::from_millis(5));
             cx.run_until_parked();
         }
-        bounds(cx, "assistant-preview");
     };
     click_control(cx, "query-ai");
     cx.simulate_input("Fix the error");
     cx.simulate_keystrokes("enter");
     wait_for_reply(cx);
-    assert!(bounds(cx, "assistant-panel").bottom() <= px(510.));
-    check_assistant_input(cx, "assistant-send");
-    cx.update(|_, cx| {
-        assert_eq!(editor.read(cx).value, original);
+    bounds(cx, "assistant-summary");
+    assert!(cx.debug_bounds("assistant-panel").is_none());
+    let corrected = "SELECT total_amount FROM orders;\nSELECT 'other-private-statement';";
+    cx.update(|w, cx| {
+        assert_eq!(editor.read(cx).value, corrected);
+        assert!(editor.read(cx).focus.is_focused(w));
         assert_eq!(view.read(cx).session().unwrap().history.len(), count);
     });
+    click_control(cx, "assistant-follow-up");
+    check_assistant_input(cx, "assistant-send");
     cx.simulate_input("只取五条");
     click_control(cx, "assistant-send");
     wait_for_reply(cx);
+    let limited = "SELECT total_amount FROM orders LIMIT 5;\nSELECT 'other-private-statement';";
+    cx.update(|_, cx| assert_eq!(editor.read(cx).value, limited));
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| assert_eq!(editor.read(cx).value, corrected));
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| assert_eq!(editor.read(cx).value, original));
+    assert!(cx.debug_bounds("assistant-summary").is_none());
+
+    let fragment = "SELECT '价格', oops FROM orders;";
+    cx.update(|_, cx| {
+        editor.update(cx, |f, cx| {
+            f.set(fragment.into(), cx);
+            let start = fragment.find("oops").unwrap();
+            f.select_sql(start..start + 5, cx);
+        })
+    });
+    cx.run_until_parked();
+    click_control(cx, "query-ai");
+    cx.simulate_input("Replace this");
+    cx.simulate_keystrokes("enter");
+    wait_for_reply(cx);
+    bounds(cx, "assistant-message");
+    cx.update(|_, cx| assert_eq!(editor.read(cx).value, fragment));
+    cx.simulate_input("订单编号");
+    cx.simulate_keystrokes("enter");
+    wait_for_reply(cx);
+    cx.update(|_, cx| {
+        assert_eq!(
+            editor.read(cx).value,
+            "SELECT '价格', order_id FROM orders;"
+        )
+    });
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| assert_eq!(editor.read(cx).selection(), "oops "));
+
+    click_control(cx, "query-ai");
+    cx.simulate_input("Change it");
+    // Change the buffer in the same event turn, before the worker can deliver a reply.
+    cx.update(|w, cx| {
+        view.update(cx, |s, cx| {
+            s.action(AskAi(crate::ai::query::Cmd::Send), w, cx);
+            editor.update(cx, |f, cx| f.set("SELECT 42".into(), cx));
+        })
+    });
+    cx.run_until_parked();
+    wait_for_reply(cx);
+    bounds(cx, "assistant-error");
+    cx.update(|_, cx| assert_eq!(editor.read(cx).value, "SELECT 42"));
+    click_control(cx, "assistant-close");
+
+    perform(&view, cx, NewQuery);
+    click_control(cx, "query-ai");
+    cx.simulate_input("List orders");
+    let background = cx.update(|w, cx| {
+        view.update(cx, |s, cx| {
+            let origin = s.tab().editor.clone();
+            s.action(AskAi(crate::ai::query::Cmd::Send), w, cx);
+            s.action(NewQuery, w, cx);
+            origin
+        })
+    });
+    let start = Instant::now();
+    while cx.update(|_, cx| background.read(cx).value.is_empty()) {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    cx.update(|w, cx| {
+        let s = view.read(cx);
+        assert_eq!(background.read(cx).value, "SELECT * FROM orders;");
+        assert!(s.tab().editor.read(cx).value.is_empty());
+        assert!(s.tab().editor.read(cx).focus.is_focused(w));
+        assert_eq!(s.session().unwrap().history.len(), count);
+    });
     let history = server.join().unwrap();
     for request in &history {
         let system = &request["messages"][0];
@@ -4541,7 +4622,10 @@ fn query_assistant_uses_read_only_tools_and_previews_before_applying(cx: &mut Te
     }
     assert_eq!(history[3]["messages"][3]["content"], "只取五条");
     assert_eq!(history[0]["model"], "demo");
-    assert_eq!(history[0]["tools"].as_array().unwrap().len(), 3);
+    let tools = history[0]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    assert!(tools.iter().any(|t| t["function"]["name"] == "edit_query"));
+    assert!(!history[5]["messages"].to_string().contains("价格"));
     let transcript = history[2]["messages"].to_string();
     for wanted in [
         "SELECT oops FROM orders",
@@ -4566,25 +4650,6 @@ fn query_assistant_uses_read_only_tools_and_previews_before_applying(cx: &mut Te
             .to_string()
             .contains("Corrected column")
     );
-    cx.update(|_, cx| editor.update(cx, |f, cx| f.set("SELECT 42".into(), cx)));
-    cx.run_until_parked();
-    click_control(cx, "assistant-apply");
-    bounds(cx, "assistant-error");
-    cx.update(|_, cx| {
-        assert_eq!(editor.read(cx).value, "SELECT 42");
-        editor.update(cx, |f, cx| f.set(original.into(), cx));
-    });
-    cx.run_until_parked();
-    click_control(cx, "assistant-apply");
-    cx.update(|_, cx| {
-        assert_eq!(
-            editor.read(cx).value,
-            "SELECT total_amount FROM orders LIMIT 5;\nSELECT 'other-private-statement';"
-        );
-        assert_eq!(view.read(cx).session().unwrap().history.len(), count);
-    });
-    cx.simulate_keystrokes("cmd-z");
-    cx.update(|_, cx| assert_eq!(editor.read(cx).value, original));
 }
 
 #[cfg(debug_assertions)]
@@ -4618,7 +4683,7 @@ fn query_assistant_stop_is_local_to_the_request(cx: &mut TestAppContext) {
     drop(listener);
     cx.run_until_parked();
     assert!(cx.debug_bounds("assistant-error").is_none());
-    assert!(cx.debug_bounds("assistant-preview").is_none());
+    assert!(cx.debug_bounds("assistant-summary").is_none());
     cx.update(|_, cx| {
         let s = view.read(cx);
         assert!(s.busy.is_none());
