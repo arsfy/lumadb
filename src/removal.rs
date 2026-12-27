@@ -87,6 +87,9 @@ impl Workspace {
                 if let Some(groups) = self.settings.table_groups.get_mut(&t.key()) {
                     groups.remove(g);
                 }
+                if let Some(order) = self.settings.table_order.get_mut(&t.key()) {
+                    order.groups.retain(|name| name != g);
+                }
                 self.settings
                     .collapsed_groups
                     .remove(&explorer::group_key(Some(t), g));
@@ -146,10 +149,17 @@ impl Workspace {
                     sql
                 };
                 self.apply_write_at(target.clone(), &sql, cx)?;
-                if let Some(groups) = self.settings.table_groups.get_mut(&target.key()) {
-                    let tables = &self.sessions[target].schema.tables;
-                    for members in groups.values_mut() {
-                        members.retain(|n| tables.contains(n));
+                let key = target.key();
+                let tables = &self.sessions[target].schema.tables;
+                let groups = self.settings.table_groups.get_mut(&key);
+                let order = self.settings.table_order.get_mut(&key);
+                if groups.is_some() || order.is_some() {
+                    let live: HashSet<_> = tables.iter().collect();
+                    for members in groups.into_iter().flat_map(|g| g.values_mut()) {
+                        members.retain(|n| live.contains(n));
+                    }
+                    if let Some(order) = order {
+                        order.ungrouped.retain(|n| live.contains(n));
                     }
                     self.persist(cx);
                 }
@@ -246,6 +256,10 @@ impl Workspace {
                 &k[stream.byte_offset()..]
             ))
         };
+        self.settings.table_order = std::mem::take(&mut self.settings.table_order)
+            .into_iter()
+            .filter_map(|(k, v)| Some((key(k)?, v)))
+            .collect();
         self.settings.table_groups = std::mem::take(&mut self.settings.table_groups)
             .into_iter()
             .filter_map(|(k, v)| Some((key(k)?, v)))

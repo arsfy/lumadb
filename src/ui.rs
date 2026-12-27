@@ -1,5 +1,5 @@
 use super::*;
-use explorer::ConnectionItem;
+use explorer::{ConnectionItem, TableItem, TableKind};
 use std::sync::LazyLock;
 
 pub(super) const FONT_SIZE: f32 = 12.;
@@ -50,8 +50,8 @@ impl Theme {
     }
 }
 
-struct ConnectionPreview(Theme, String);
-impl Render for ConnectionPreview {
+struct SidebarPreview(Theme, String);
+impl Render for SidebarPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let p = self.0;
         row()
@@ -64,6 +64,41 @@ impl Render for ConnectionPreview {
             .shadow_md()
             .child(self.1.clone())
     }
+}
+
+fn insertion_line(style: StyleRefinement, p: Theme, after: bool) -> StyleRefinement {
+    style.bg(p.hover).shadow(vec![BoxShadow {
+        inset: true,
+        color: p.blue.into(),
+        offset: point(px(0.), px(if after { -2. } else { 2. })),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+    }])
+}
+
+fn table_drag(el: Stateful<Div>, item: TableItem, p: Theme, cx: &Cx) -> Stateful<Div> {
+    use std::rc::Rc;
+    let item = Rc::new(item);
+    let el = if item.kind == TableKind::Root {
+        el
+    } else {
+        el.on_drag(item.clone(), move |drag, _, _, cx| {
+            cx.new(|_| SidebarPreview(p, drag.name.clone()))
+        })
+    };
+    let dest = item.clone();
+    el.drag_over::<Rc<TableItem>>(move |style, source, _, _| {
+        if !source.can_drop_on(&dest) {
+            style
+        } else if source.kind == dest.kind {
+            insertion_line(style, p, source.row < dest.row)
+        } else {
+            style.bg(p.selected).opacity(1.)
+        }
+    })
+    .on_drop(
+        cx.listener(move |s, source: &Rc<TableItem>, _, cx| s.drop_table_item(source, &item, cx)),
+    )
 }
 
 fn connection_drop<E: InteractiveElement>(
@@ -81,13 +116,7 @@ fn connection_drop<E: InteractiveElement>(
             | (
                 ConnectionItem::Profile { row: a, .. },
                 Some(ConnectionItem::Profile { row: b, .. }),
-            ) => style.bg(p.hover).shadow(vec![BoxShadow {
-                inset: true,
-                color: p.blue.into(),
-                offset: point(px(0.), px(if a < b { -2. } else { 2. })),
-                blur_radius: px(0.),
-                spread_radius: px(0.),
-            }]),
+            ) => insertion_line(style, p, a < b),
             (ConnectionItem::Group(_), _) => style,
             (ConnectionItem::Profile { .. }, _) => style.bg(p.selected).opacity(1.),
         }
@@ -106,7 +135,7 @@ fn connection_drag(
 ) -> Stateful<Div> {
     let label = name.to_owned();
     let el = el.on_drag(item, move |_, _, _, cx| {
-        cx.new(|_| ConnectionPreview(p, label.clone()))
+        cx.new(|_| SidebarPreview(p, label.clone()))
     });
     connection_drop(el, Some(item), p, cx)
 }
@@ -1101,11 +1130,16 @@ impl Workspace {
                         .text_color(p.dim)
                         .child(names.len().to_string()),
                 );
-            list = list.child(self.node_context(
-                hit(d, Toggle(key), cx),
-                Node::Folder(t.clone(), category),
-                cx,
-            ));
+            let table_item = |kind, name: &str, row| TableItem {
+                target: t.clone(),
+                kind,
+                name: name.to_owned(),
+                row,
+            };
+            let d = hit(d, Toggle(key), cx).when(category == "Tables", |d| {
+                table_drag(d, table_item(TableKind::Root, category, 0), p, cx)
+            });
+            list = list.child(self.node_context(d, Node::Folder(t.clone(), category), cx));
             if !show {
                 continue;
             }
@@ -1114,7 +1148,8 @@ impl Workspace {
             } else {
                 vec![("", names)]
             };
-            for (group, names) in groups {
+            let mut table_row = 0;
+            for (group_row, (group, names)) in groups.into_iter().enumerate() {
                 if !group.is_empty() {
                     if search && names.is_empty() {
                         continue;
@@ -1137,8 +1172,12 @@ impl Workspace {
                                 .text_color(p.dim)
                                 .child(names.len().to_string()),
                         );
+                    let d =
+                        d.on_click(cx.listener(move |s, _, w, cx| {
+                            s.action(ToggleGroup(key.clone()), w, cx)
+                        }));
                     list = list.child(self.node_context(
-                        hit(d, ToggleGroup(key), cx),
+                        table_drag(d, table_item(TableKind::Group, group, group_row), p, cx),
                         Node::Group(Some(t.clone()), group.into()),
                         cx,
                     ));
@@ -1179,28 +1218,36 @@ impl Workspace {
                                 p.blue
                             })
                         });
-                    let target = t.clone();
-                    let n = name.clone();
-                    let d = d
-                        .debug_selector(|| format!("node-{category}-{name}"))
-                        .on_mouse_down(
+                    let d = d.debug_selector(|| format!("node-{category}-{name}"));
+                    let d = if category == "Tables" {
+                        // Commit selection on click so starting a drag preserves a multi-selection.
+                        let target = t.clone();
+                        let n = name.clone();
+                        let d = d.on_click(cx.listener(move |s, click: &ClickEvent, w, cx| {
+                            let ClickEvent::Mouse(mouse) = click else {
+                                return;
+                            };
+                            if s.pick_node(Some(target.clone()), &n, &mouse.down, cx) {
+                                return;
+                            }
+                            if mouse.down.click_count == 2 {
+                                s.action(action.clone(), w, cx);
+                            } else {
+                                s.selected_node = format!("{}{n}", target.key());
+                            }
+                        }));
+                        table_row += 1;
+                        table_drag(d, table_item(TableKind::Table, name, table_row), p, cx)
+                    } else {
+                        d.on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |s, e, w, cx| {
+                            cx.listener(move |s, _, w, cx| {
                                 cx.stop_propagation();
-                                if category == "Tables" {
-                                    if s.pick_node(Some(target.clone()), &n, e, cx) {
-                                        return;
-                                    }
-                                    if e.click_count != 2 {
-                                        s.selected_node = format!("{}{n}", target.key());
-                                        return;
-                                    }
-                                } else {
-                                    s.selection = Default::default();
-                                }
+                                s.selection = Default::default();
                                 s.action(action.clone(), w, cx);
                             }),
-                        );
+                        )
+                    };
                     list = list.child(self.node_context(
                         d,
                         Node::Object(t.clone(), category, name.clone()),

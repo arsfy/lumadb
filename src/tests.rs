@@ -5890,3 +5890,161 @@ fn sidebar_renaming_preserves_collapse_but_recreated_groups_open(cx: &mut TestAp
         assert!(s.group_expanded("group:Local"));
     });
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_table_drag_and_order_survive_restart(root: &mut TestAppContext) {
+    use crate::{explorer::Cmd, storage::Store};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tables.sqlite");
+    let mut store = Store::isolated(&path).unwrap().0;
+    let settings = crate::fixtures::settings();
+    store.save(&settings).unwrap();
+    let (view, cx) =
+        root.add_window_view(move |w, cx| Workspace::from_store((store, settings), w, cx));
+    let t = Target::new(0, "shop_db");
+    perform(&view, cx, Use(t.clone()));
+    for (name, members) in [
+        ("Archive", vec!["customers".into()]),
+        ("Sales", vec!["orders".into()]),
+    ] {
+        perform(
+            &view,
+            cx,
+            Explore(Cmd::Move(Some(t.clone()), members, name.into())),
+        );
+    }
+    let sales = "table-group-Sales";
+    let archive = "table-group-Archive";
+    let orders = "node-Tables-orders";
+    let customers = "node-Tables-customers";
+    let payments = "node-Tables-payments";
+    let products = "node-Tables-products";
+    let users = "node-Tables-users";
+    let categories = "node-Tables-categories";
+    click_control(cx, sales);
+    assert!(cx.debug_bounds(orders).is_none());
+    drag_sidebar(cx, sales, archive);
+    assert!(bounds(cx, sales).top() < bounds(cx, archive).top());
+    assert!(cx.debug_bounds(orders).is_none());
+    drag_sidebar(cx, payments, sales);
+    assert!(bounds(cx, orders).top() < bounds(cx, payments).top());
+    drag_sidebar(cx, payments, orders);
+    assert!(bounds(cx, payments).top() < bounds(cx, orders).top());
+    drag_sidebar(cx, customers, "folder-Tables");
+    assert!(bounds(cx, customers).top() < bounds(cx, sales).top());
+    drag_sidebar(cx, users, categories);
+    assert!(bounds(cx, users).top() < bounds(cx, categories).top());
+    for id in [orders, products] {
+        let pos = bounds(cx, id).center();
+        cx.simulate_click(
+            pos,
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+        );
+        cx.run_until_parked();
+    }
+    drag_sidebar(cx, products, archive);
+    assert!(bounds(cx, archive).top() < bounds(cx, products).top());
+    assert!(bounds(cx, products).top() < bounds(cx, orders).top());
+    drag_sidebar(cx, orders, products);
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.tabs.is_empty());
+        assert!(s.sessions[&t].history.is_empty());
+        assert_eq!(s.settings.table_groups[&t.key()]["Sales"], ["payments"]);
+        assert_eq!(
+            s.settings.table_groups[&t.key()]["Archive"],
+            ["orders", "products"]
+        );
+    });
+    cx.update(|w, _| w.remove_window());
+    drop(view);
+    cx.run_until_parked();
+    let (store, mut settings) = Store::isolated(&path).unwrap();
+    settings.profiles[0].fixture = true;
+    let (view, cx) =
+        root.add_window_view(move |w, cx| Workspace::from_store((store, settings), w, cx));
+    perform(&view, cx, Use(t.clone()));
+    for pair in [
+        users, categories, customers, sales, payments, archive, orders, products,
+    ]
+    .windows(2)
+    {
+        assert!(
+            bounds(cx, pair[0]).top() < bounds(cx, pair[1]).top(),
+            "{pair:?}"
+        );
+    }
+    // A drop on another table should also move it into that table's group.
+    drag_sidebar(cx, customers, orders);
+    assert!(bounds(cx, orders).top() < bounds(cx, customers).top());
+    drag_sidebar(cx, orders, categories);
+    assert!(bounds(cx, orders).top() < bounds(cx, categories).top());
+    let saved = Store::isolated(&path).unwrap().1;
+    assert_eq!(
+        saved.table_groups[&t.key()]["Archive"],
+        ["customers", "products"]
+    );
+    assert_eq!(saved.table_order[&t.key()].ungrouped[1], "orders");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_table_drag_respects_schema_and_hidden_tables(cx: &mut TestAppContext) {
+    use crate::explorer::Cmd;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(1200.), px(1050.)));
+    cx.run_until_parked();
+    let public = Target {
+        profile: 1,
+        db: "commerce".into(),
+        schema: "public".into(),
+    };
+    let analytics = Target {
+        schema: "analytics".into(),
+        ..public.clone()
+    };
+    perform(&view, cx, Collapse);
+    perform(&view, cx, Use(public.clone()));
+    perform(
+        &view,
+        cx,
+        Explore(Cmd::Move(
+            Some(public.clone()),
+            vec!["orders".into(), "users".into(), "order_items".into()],
+            "Reports".into(),
+        )),
+    );
+    cx.update(|_, cx| {
+        view.read(cx)
+            .search
+            .clone()
+            .update(cx, |f, cx| f.set("order".into(), cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("node-Tables-users").is_none());
+    drag_sidebar(cx, "node-Tables-order_items", "node-Tables-orders");
+    perform(&view, cx, ClearSearch);
+    bounds(cx, "node-Tables-users");
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.sessions.get_mut(&public).unwrap().schemas =
+                vec!["public".into(), "analytics".into()];
+            cx.notify();
+        })
+    });
+    perform(&view, cx, Use(analytics.clone()));
+    drag_sidebar(cx, "node-Tables-events", "table-group-Reports");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(
+            s.settings.table_groups[&public.key()]["Reports"],
+            ["order_items", "orders", "users"]
+        );
+        assert!(!s.settings.table_groups.contains_key(&analytics.key()));
+        assert!(!s.settings.table_order.contains_key(&analytics.key()));
+    });
+}

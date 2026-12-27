@@ -152,6 +152,7 @@ impl Store {
         }
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS connection_order(profile INTEGER PRIMARY KEY, position INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS table_order(target TEXT PRIMARY KEY, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sidebar_state(
             id INTEGER PRIMARY KEY CHECK(id=1), collapsed_groups TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS query_history(
@@ -293,7 +294,7 @@ impl Store {
         tx.execute_batch(
             "DELETE FROM sql_snippets; DELETE FROM profiles; DELETE FROM databases; DELETE FROM options;
              DELETE FROM ssh; DELETE FROM connection_order; DELETE FROM groups; DELETE FROM saved_queries;
-             DELETE FROM table_groups; DELETE FROM group_members; DELETE FROM widths;",
+             DELETE FROM table_order; DELETE FROM table_groups; DELETE FROM group_members; DELETE FROM widths;",
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO preferences VALUES(1,?,?,?,?,?,?)",
@@ -361,6 +362,12 @@ impl Store {
                     params![target, name, sql],
                 )?;
             }
+        }
+        for (target, order) in &s.table_order {
+            tx.execute(
+                "INSERT INTO table_order(target,payload) VALUES(?,?)",
+                params![target, serde_json::to_string(order)?],
+            )?;
         }
         for (target, groups) in &s.table_groups {
             for (name, members) in groups {
@@ -500,6 +507,12 @@ impl Store {
                 .entry(r.get(0)?)
                 .or_default()
                 .insert(r.get(1)?, r.get(2)?);
+        }
+        let mut orders = db.prepare("SELECT target,payload FROM table_order")?;
+        let mut rows = orders.query([])?;
+        while let Some(r) = rows.next()? {
+            s.table_order
+                .insert(r.get(0)?, serde_json::from_str(&r.get::<_, String>(1)?)?);
         }
         let mut groups = db.prepare("SELECT target,name FROM table_groups")?;
         let mut rows = groups.query([])?;

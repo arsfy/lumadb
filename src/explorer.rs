@@ -57,6 +57,29 @@ pub(super) enum ConnectionItem {
     Profile { index: usize, row: usize },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TableKind {
+    Root,
+    Group,
+    Table,
+}
+
+pub(super) struct TableItem {
+    pub target: Target,
+    pub kind: TableKind,
+    pub name: String,
+    pub row: usize,
+}
+
+impl TableItem {
+    pub fn can_drop_on(&self, dest: &Self) -> bool {
+        self.target == dest.target
+            && (self.kind != dest.kind || self.name != dest.name)
+            && (self.kind == TableKind::Table
+                || self.kind == TableKind::Group && dest.kind == TableKind::Group)
+    }
+}
+
 impl Workspace {
     // Profile indices are part of Target and must stay stable across a move.
     pub(super) fn sidebar_profiles(&self) -> Vec<usize> {
@@ -143,6 +166,91 @@ impl Workspace {
 }
 
 impl Workspace {
+    pub(super) fn drop_table_item(&mut self, source: &TableItem, dest: &TableItem, cx: &mut Cx) {
+        use TableKind::*;
+        let t = &source.target;
+        if !source.can_drop_on(dest) || !self.sessions.contains_key(t) {
+            return;
+        }
+        let key = t.key();
+        if source.kind == Group {
+            let mut names: Vec<_> = self
+                .ordered_table_groups(&key)
+                .into_iter()
+                .map(|(n, _)| n.clone())
+                .collect();
+            let (Some(from), Some(to)) = (
+                names.iter().position(|n| n == &source.name),
+                names.iter().position(|n| n == &dest.name),
+            ) else {
+                return;
+            };
+            let name = names.remove(from);
+            names.insert(to, name);
+            self.settings.table_order.entry(key).or_default().groups = names;
+        } else {
+            // Resolve by name against the full tree, even when search hides siblings.
+            let rows = self.group_tables(t, "");
+            let multi = self.selection.active() && self.chosen(Some(t), &source.name);
+            let moving: Vec<String> = rows
+                .iter()
+                .flat_map(|(_, names)| names)
+                .copied()
+                .filter(|n| **n == source.name || multi && self.chosen(Some(t), n))
+                .cloned()
+                .collect();
+            if !moving.contains(&source.name) || dest.kind == Table && moving.contains(&dest.name) {
+                return;
+            }
+            let Some((group, siblings)) = rows.iter().find(|(g, names)| match dest.kind {
+                Root => g.is_empty(),
+                Group => *g == dest.name,
+                Table => names.contains(&&dest.name),
+            }) else {
+                return;
+            };
+            let group = group.to_string();
+            let ungrouped = group
+                .is_empty()
+                .then(|| siblings.iter().copied().cloned().collect());
+            let moving_set: HashSet<_> = moving.iter().collect();
+            let groups = self.settings.table_groups.entry(key.clone()).or_default();
+            let order = self.settings.table_order.entry(key.clone()).or_default();
+            if let Some(names) = ungrouped {
+                order.ungrouped = names;
+            }
+            for members in groups
+                .values_mut()
+                .chain(std::iter::once(&mut order.ungrouped))
+            {
+                members.retain(|n| !moving_set.contains(n));
+            }
+            let members = if group.is_empty() {
+                &mut order.ungrouped
+            } else {
+                self.settings
+                    .collapsed_groups
+                    .remove(&group_key(Some(t), &group));
+                groups.get_mut(&group).expect("validated table group")
+            };
+            let at = if dest.kind == Table {
+                members
+                    .iter()
+                    .position(|n| *n == dest.name)
+                    .expect("drop anchor is not in the moving selection")
+                    + usize::from(source.row < dest.row)
+            } else {
+                members.len()
+            };
+            members.splice(at..at, moving);
+            self.opened.insert(format!("{key}Tables"));
+            self.selected_node = format!("{key}{}", source.name);
+            self.selection = Default::default();
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
     pub(super) fn node_context<E: InteractiveElement + ParentElement>(
         &self,
         el: E,
@@ -380,35 +488,55 @@ impl Workspace {
         }
         list
     }
+    fn ordered_table_groups<'a>(&'a self, key: &str) -> Vec<(&'a String, &'a Vec<String>)> {
+        let Some(groups) = self.settings.table_groups.get(key) else {
+            return vec![];
+        };
+        let mut result: Vec<_> = groups.iter().collect();
+        if let Some(order) = self.settings.table_order.get(key) {
+            let positions: HashMap<_, _> = order.groups.iter().zip(0..).collect();
+            result.sort_by_key(|(name, _)| positions.get(*name).copied().unwrap_or(usize::MAX));
+        }
+        result
+    }
+
     pub(super) fn group_tables<'a>(
         &'a self,
         t: &Target,
         filter: &str,
     ) -> Vec<(&'a str, Vec<&'a String>)> {
-        let groups = self.settings.table_groups.get(&t.key());
+        let key = t.key();
+        let tables = &self.sessions[t].schema.tables;
+        let matches = |name: &&String| filter.is_empty() || name.to_lowercase().contains(filter);
+        let groups = self.ordered_table_groups(&key);
+        let order = self.settings.table_order.get(&key);
+        if groups.is_empty() && order.is_none() {
+            return vec![("", tables.iter().filter(matches).collect())];
+        }
+        // Never show stale names or lose new tables when the catalog changes.
+        let mut remaining: HashSet<_> = tables.iter().filter(matches).collect();
         let mut out = vec![("", vec![])];
-        let mut assigned = HashMap::new();
-        for (name, members) in groups.into_iter().flatten() {
-            for n in members {
-                assigned.insert(n, out.len());
-            }
-            out.push((name.as_str(), vec![]));
+        for (group, members) in groups {
+            let names = members.iter().filter_map(|n| remaining.take(n)).collect();
+            out.push((group.as_str(), names));
         }
-        for n in &self.sessions[t].schema.tables {
-            if n.to_lowercase().contains(filter) {
-                out[assigned.get(n).copied().unwrap_or(0)].1.push(n);
-            }
+        if let Some(order) = order {
+            out[0]
+                .1
+                .extend(order.ungrouped.iter().filter_map(|n| remaining.take(n)));
         }
+        out[0]
+            .1
+            .extend(tables.iter().filter(|n| remaining.contains(*n)));
         out
     }
     fn move_menu(&self, scope: Option<Target>, names: Vec<String>) -> (String, Action) {
         let groups = match &scope {
             Some(t) => self
-                .settings
-                .table_groups
-                .get(&t.key())
-                .map(|g| g.keys().cloned().collect())
-                .unwrap_or_default(),
+                .ordered_table_groups(&t.key())
+                .into_iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
             None => self.settings.groups.clone(),
         };
         let mut items = vec![entry(
@@ -1191,7 +1319,18 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
         if let Some(t) = scope {
             self.expand_connection_group(t.profile);
             self.expand_table_path(t);
-            let groups = self.settings.table_groups.entry(t.key()).or_default();
+            let key = t.key();
+            if let Some(order) = self.settings.table_order.get_mut(&key) {
+                if let Some(old) = original
+                    && let Some(slot) = order.groups.iter_mut().find(|g| *g == old)
+                {
+                    *slot = name.into();
+                }
+                if !name.is_empty() {
+                    order.ungrouped.retain(|n| !names.contains(n));
+                }
+            }
+            let groups = self.settings.table_groups.entry(key).or_default();
             if let Some(old) = original {
                 groups.remove(old);
             }
@@ -1273,12 +1412,21 @@ WHERE table_schema={} AND table_name={} AND index_name={} ORDER BY seq_in_index;
         if self.selection.scope.as_ref() == Some(t) {
             self.selection = Selection::default();
         }
-        if let Some(groups) = self.settings.table_groups.get_mut(&t.key()) {
-            for n in groups.values_mut().flatten() {
-                if n == old {
-                    *n = name.into();
-                }
-            }
+        let key = t.key();
+        let grouped = self
+            .settings
+            .table_groups
+            .get_mut(&key)
+            .into_iter()
+            .flat_map(|groups| groups.values_mut().flatten());
+        let ungrouped = self
+            .settings
+            .table_order
+            .get_mut(&key)
+            .into_iter()
+            .flat_map(|order| &mut order.ungrouped);
+        if let Some(n) = grouped.chain(ungrouped).find(|n| *n == old) {
+            *n = name.into();
             self.persist(cx);
         }
     }

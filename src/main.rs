@@ -150,6 +150,12 @@ impl Profile {
         }
     }
 }
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct TableOrder {
+    groups: Vec<String>,
+    ungrouped: Vec<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -160,6 +166,7 @@ struct Settings {
     profiles: Vec<Profile>,
     groups: Vec<String>,
     collapsed_groups: std::collections::BTreeSet<String>,
+    table_order: HashMap<String, TableOrder>,
     table_groups: HashMap<String, std::collections::BTreeMap<String, Vec<String>>>,
     saved: HashMap<String, std::collections::BTreeMap<String, String>>,
     dark: Option<bool>,
@@ -191,6 +198,7 @@ impl Default for Settings {
             profiles: vec![],
             groups: vec![],
             collapsed_groups: Default::default(),
+            table_order: Default::default(),
             table_groups: Default::default(),
             saved: HashMap::new(),
             dark: None,
