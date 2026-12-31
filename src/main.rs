@@ -370,6 +370,8 @@ struct Workspace {
     store: storage::Store,
     idle: Tab,
     focus: FocusHandle,
+    tree_focus: FocusHandle,
+    focused_node: explorer::Node,
     search: Input,
     sessions: HashMap<Target, Session>,
     tabs: Vec<Tab>,

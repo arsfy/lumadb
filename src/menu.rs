@@ -30,6 +30,15 @@ fn enabled(condition: bool, action: Action) -> Action {
     if condition { action } else { Noop }
 }
 
+impl Action {
+    pub(super) fn is_refresh(&self) -> bool {
+        matches!(
+            self,
+            Refresh | RefreshTab(_) | Explore(explorer::Cmd::Refresh(..))
+        )
+    }
+}
+
 impl Menu {
     pub fn index_keys(&self) -> bool {
         self.entries.iter().any(|(_, a)| {

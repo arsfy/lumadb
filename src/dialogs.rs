@@ -714,6 +714,7 @@ impl Workspace {
                 let mut list = box_view(p).bg(p.bg);
                 for (label, key) in [
                     ("Run query", "⌘ Enter"),
+                    ("Refresh", ui::REFRESH_KEY),
                     ("New query", "⌘ J"),
                     ("Find / Replace in SQL", "⌘ F / ⌥ ⌘ F"),
                     ("Next / Previous match", "Enter / ⇧ Enter"),

@@ -121,6 +121,8 @@ impl Workspace {
             logos: ui::ProviderLogos::new(cx),
             settings,
             focus,
+            tree_focus: cx.focus_handle(),
+            focused_node: explorer::Node::Root,
             search,
             sessions: HashMap::new(),
             serial: 0,
@@ -756,7 +758,7 @@ impl Workspace {
         }
         if matches!(
             action,
-            Table(..) | Switch(_) | Close(_) | Open(..) | History | TargetQuery(..)
+            Table(..) | Switch(_) | RefreshTab(_) | Close(_) | Open(..) | History | TargetQuery(..)
         ) {
             self.focus.focus(w, cx)
         }
@@ -1475,9 +1477,61 @@ impl Workspace {
         self.restore_row_draft(w, cx);
         cx.notify();
     }
+    fn refresh_focused(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.edit.is_some() || self.limit_input.is_some() {
+            return;
+        }
+        if self.dialog.is_some() {
+            if self
+                .menu
+                .as_ref()
+                .is_none_or(|m| m.kind == MenuKind::Models)
+            {
+                self.refresh_models(w, cx);
+            }
+            return;
+        }
+        let tab = self.tab();
+        let action = if let Some(menu) = &self.menu {
+            // A context menu may refer to a different tab or object than the active one.
+            menu.entries
+                .iter()
+                .find_map(|(_, a)| a.is_refresh().then(|| a.clone()))
+                .unwrap_or(Noop)
+        } else if self.sidebar && self.tree_focus.is_focused(w) {
+            self.node_refresh(&self.focused_node)
+        } else if self.sidebar && self.search.read(cx).focus.is_focused(w) {
+            if self.session().is_none() {
+                return;
+            }
+            self.node_refresh(&explorer::Node::Database(tab.target.clone()))
+        } else if self.active_busy().is_some()
+            || tab.history
+            || (!tab.structure && !self.focus.is_focused(w))
+            || !tab.can_refresh()
+            || tab.structure && tab.designer.as_ref().is_some_and(|d| d.dirty(cx))
+        {
+            return;
+        } else if tab.structure && tab.designer.is_some() {
+            SchemaEdit(design::Cmd::Reload)
+        } else {
+            Refresh
+        };
+        if !matches!(action, Noop) {
+            self.action(action, w, cx);
+        }
+    }
+
     pub(super) fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx) {
         let k = &e.keystroke;
         let cmd = k.modifiers.platform || k.modifiers.control;
+        if cmd && k.key == "r" && !k.modifiers.shift && !k.modifiers.alt {
+            cx.stop_propagation();
+            if !e.is_held {
+                self.refresh_focused(w, cx);
+            }
+            return;
+        }
         if !cmd
             && self.menu.is_none()
             && self.dialog.is_none()

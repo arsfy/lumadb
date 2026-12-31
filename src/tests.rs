@@ -98,6 +98,135 @@ fn sidebar_refresh_marks_the_clicked_row_and_keeps_stop_aligned(cx: &mut TestApp
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn refresh_shortcut_follows_focus_and_context_menus(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    let catalog = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.read(cx).session().unwrap().schema.clone())
+    };
+    let results = cx.update(|_, cx| view.read(cx).tab().data.clone());
+    for node in [
+        "node-Tables-orders",
+        "folder-Tables",
+        "database-0-shop_db",
+        "profile-0",
+    ] {
+        click_control(cx, node);
+        let before = catalog(cx);
+        cx.simulate_keystrokes("cmd-r");
+        cx.run_until_parked();
+        assert!(!std::sync::Arc::ptr_eq(&before, &catalog(cx)), "{node}");
+        cx.update(|_, cx| {
+            let tab = view.read(cx).tab();
+            assert!(std::sync::Arc::ptr_eq(&results, &tab.data), "{node}");
+            assert!(!tab.stale);
+        });
+    }
+    right_click(cx, "tab-1");
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.menu.is_none());
+        assert_eq!(s.active, 1);
+    });
+    click_control(cx, "cell-0-0");
+    perform(&view, cx, SortBy(Some((0, true))));
+    let before = catalog(cx);
+    let data = cx.update(|_, cx| view.read(cx).tab().data.clone());
+    cx.simulate_keystrokes("ctrl-r");
+    cx.run_until_parked();
+    assert!(std::sync::Arc::ptr_eq(&before, &catalog(cx)));
+    cx.update(|_, cx| {
+        let tab = view.read(cx).tab();
+        assert!(!std::sync::Arc::ptr_eq(&data, &tab.data));
+        assert_eq!(tab.data.page.sort, data.page.sort);
+    });
+    click_control(cx, "view-Structure");
+    click_control(cx, "schema-tab-1");
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert!(t.structure && t.designer.is_some() && t.stale);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_refresh_preserves_open_tables_and_resumes_pending_navigation(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Switch(1));
+    click_control(cx, "cell-0-0");
+    let (catalog, data) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        (s.session().unwrap().schema.clone(), s.tab().data.clone())
+    });
+    right_click(cx, "folder-Tables");
+    click_control(cx, "menu-Refresh");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(!Arc::ptr_eq(&catalog, &s.session().unwrap().schema));
+        assert!(Arc::ptr_eq(&data, &s.tab().data));
+        assert_eq!(s.tab().selected, Some((0, 0)));
+        assert!(!s.tabs[0].stale && !s.tab().stale);
+    });
+
+    // A new tab opened while the catalog worker owns the connection still needs its first page.
+    cx.update(|w, cx| {
+        view.update(cx, |s, cx| {
+            let node = crate::explorer::Node::Folder(s.tab().target.clone(), "Tables");
+            s.action(s.node_refresh(&node), w, cx);
+            s.action(Switch(2), w, cx);
+            assert!(s.tab().data.rows.is_empty());
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(!view.read(cx).tab().data.rows.is_empty()));
+    perform(&view, cx, Switch(1));
+    cx.update(|_, cx| assert!(Arc::ptr_eq(&data, &view.read(cx).tab().data)));
+    click_control(cx, "cell-0-0");
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(!Arc::ptr_eq(&data, &view.read(cx).tab().data)));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn refresh_shortcut_only_replays_the_result_source(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.run_until_parked();
+    perform(&view, cx, Open("Test".into(), "SELECT 123".into()));
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(view.read(cx).tab().data.cols.is_empty()));
+    perform(&view, cx, Run);
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("SELECT 456");
+    let before = cx.update(|_, cx| view.read(cx).tab().data.clone());
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(std::sync::Arc::ptr_eq(&before, &view.read(cx).tab().data)));
+    click_control(cx, "cell-0-0");
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let t = view.read(cx).tab();
+        assert!(!std::sync::Arc::ptr_eq(&before, &t.data));
+        assert_eq!(t.data.visible(0, 0), "123");
+        assert_eq!(t.editor.read(cx).value, "SELECT 456");
+    });
+    perform(&view, cx, Preferences);
+    let before = cx.update(|_, cx| view.read(cx).tab().data.clone());
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(std::sync::Arc::ptr_eq(&before, &view.read(cx).tab().data)));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn loading_table_is_scoped_to_the_active_view(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
     cx.run_until_parked();
@@ -959,7 +1088,8 @@ fn ai_model_dropdown_fetches_and_invalidates(cx: &mut TestAppContext) {
     click_control(cx, "ai-enabled");
     perform(&view, cx, Panel(Set(ENDPOINT, endpoint)));
     perform(&view, cx, Panel(Set(KEY, "test-token".into())));
-    click_control(cx, "ai-models");
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
     let menu = bounds(cx, "menu-panel");
     let trigger = bounds(cx, "ai-models");
     assert!(menu.top() >= trigger.bottom() || menu.bottom() <= trigger.top());
@@ -1545,7 +1675,8 @@ fn structure_switch_draft_and_shortcuts(cx: &mut TestAppContext) {
     click_control(cx, "view-Structure");
     cx.update(|_, cx| assert!(view.read(cx).tab().structure));
     perform(&view, cx, SchemaEdit(Cmd::Add));
-    cx.simulate_keystrokes("m e m o");
+    cx.simulate_keystrokes("m e m o cmd-r");
+    cx.run_until_parked();
     click_control(cx, "view-Data");
     cx.update(|_, cx| {
         let tab = view.read(cx).tab();
@@ -3160,7 +3291,7 @@ fn opening_structure_defers_rows_and_preserves_drafts(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         let s = view.read(cx);
         assert!(s.tab().designer.as_ref().unwrap().dirty(cx));
-        assert!(s.tab().stale);
+        assert!(!s.tab().stale);
     });
 }
 
@@ -5575,7 +5706,14 @@ fn workspace_and_table_icon_tips(cx: &mut TestAppContext) {
     for (id, tip) in [
         ("row-action-0", "tooltip-Add row"),
         ("row-action-1", "tooltip-Save row changes"),
-        ("grid-refresh-cw", "tooltip-Refresh data"),
+        (
+            "grid-refresh-cw",
+            if cfg!(target_os = "macos") {
+                "tooltip-Refresh data  ⌘ R"
+            } else {
+                "tooltip-Refresh data  Ctrl+R"
+            },
+        ),
         ("grid-chevrons-left", "tooltip-First page"),
         ("grid-chevron-right", "tooltip-Next page"),
     ] {

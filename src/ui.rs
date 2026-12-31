@@ -530,6 +530,12 @@ pub(super) fn hit<E: InteractiveElement + Styled + ParentElement>(d: E, a: Actio
     )
 }
 use menu::{TargetMenu, context};
+pub(super) const REFRESH_KEY: &str = if cfg!(target_os = "macos") {
+    "⌘ R"
+} else {
+    "Ctrl+R"
+};
+
 // GPUI only subscribes identified elements to hover transitions. A call site
 // identifies a single button. Repeated buttons supply their item ID via .id().
 #[track_caller]
@@ -540,6 +546,11 @@ pub(super) fn icon_btn(
     action: Action,
     cx: &Cx,
 ) -> Stateful<Div> {
+    let hint = if name == "refresh-cw" {
+        SharedString::from(format!("{hint}  {REFRESH_KEY}"))
+    } else {
+        hint.into()
+    };
     btn(p, name, "", action, cx).tooltip(tip(p, hint))
 }
 
@@ -1581,6 +1592,7 @@ impl Workspace {
             .flex_1()
             .px(px(10.))
             .id("tree")
+            .track_focus(&self.tree_focus)
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll);
         let order = self.sidebar_profiles();
@@ -1888,6 +1900,11 @@ impl Render for Workspace {
             .unwrap_or((height - editor_top) * 0.43)
             .clamp(70., (height - editor_top - 160.).max(70.));
         let mut main = col()
+            .capture_any_mouse_down(cx.listener(|s, _, w, cx| {
+                if s.tree_focus.is_focused(w) {
+                    s.focus.focus(w, cx);
+                }
+            }))
             .flex_1()
             .h_full()
             .overflow_hidden()

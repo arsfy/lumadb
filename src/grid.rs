@@ -1785,6 +1785,11 @@ impl Workspace {
         let mut root = col()
             .flex_1()
             .bg(p.bg)
+            .capture_any_mouse_down(cx.listener(|s, _, w, cx| {
+                if s.edit.is_none() && s.limit_input.is_none() {
+                    s.focus.focus(w, cx);
+                }
+            }))
             .child(self.result_bar(width, activity, cx));
         if !tab.results.is_empty() {
             root = root.child(self.result_tabs(cx));

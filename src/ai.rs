@@ -22,6 +22,7 @@ pub(super) struct Config {
 #[derive(Clone, Default)]
 pub(super) struct Models {
     pending: Option<Arc<()>>,
+    anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub names: Vec<String>,
 }
 
@@ -174,6 +175,19 @@ impl Workspace {
         }
     }
 
+    pub(super) fn refresh_models(&mut self, w: &mut Window, cx: &mut Cx) {
+        let Some(d) = &self.dialog else { return };
+        let Form::Prefs(models) = &d.kind else { return };
+        if d.page == PAGE && d.option && !models.loading() {
+            self.open_dropdown(
+                Panel(dialogs::Cmd::AiModels(true)),
+                models.anchor.get(),
+                w,
+                cx,
+            );
+        }
+    }
+
     pub(super) fn ai_models(&mut self, reload: bool, cx: &mut Cx) {
         let Some(d) = &mut self.dialog else { return };
         let Form::Prefs(models) = &mut d.kind else {
@@ -282,6 +296,7 @@ impl Workspace {
         if d.option {
             let loading = models.loading();
             let cached = !models.names.is_empty();
+            let anchor = models.anchor.clone();
             let button = btn(
                 p,
                 "",
@@ -300,6 +315,11 @@ impl Workspace {
                 cx,
             )
             .debug_selector(|| "ai-models".into())
+            .child(
+                canvas(move |b, _, _| anchor.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
             .w(px(126.))
             .justify_center()
             .px(px(10.))

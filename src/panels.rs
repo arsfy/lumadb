@@ -873,6 +873,9 @@ impl Workspace {
                             },
                         ),
                 );
+            if a.is_refresh() {
+                item = item.child(div().text_color(p.dim).child(ui::REFRESH_KEY));
+            }
             if menu.kind == MenuKind::Models
                 && self.dialog.as_ref().is_some_and(|d| {
                     matches!(d.kind, Form::Prefs(_)) && d.val(ai::MODEL, cx).trim() == label
