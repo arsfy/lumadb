@@ -381,7 +381,7 @@ struct Workspace {
     sidebar: bool,
     opened: HashSet<String>,
     selection: explorer::Selection,
-    selected_node: String,
+    selected_node: explorer::Node,
     editor_height: Option<f32>,
     limit_input: Option<(Input, grid::NumberKind)>,
     drag: Option<Drag>,

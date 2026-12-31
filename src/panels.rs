@@ -533,6 +533,7 @@ impl Workspace {
                     }
                 }
                 self.tab_mut().saved_name = Some(name.into());
+                self.selected_node = explorer::Node::Object(target.clone(), "Queries", name.into());
                 let sql = self.tab().editor.read(cx).value.clone();
                 self.settings
                     .saved
@@ -589,7 +590,7 @@ impl Workspace {
             }
         }
         self.rename_member(t, old, name, cx);
-        self.selected_node = format!("{}{name}", t.key());
+        self.selected_node = explorer::Node::Object(t.clone(), "Tables", name.into());
         self.toast("Table renamed", cx);
         Ok(())
     }

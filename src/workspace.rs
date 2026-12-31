@@ -136,7 +136,7 @@ impl Workspace {
                 target.key(),
                 format!("{}Tables", target.key()),
             ]),
-            selected_node: String::new(),
+            selected_node: explorer::Node::Root,
             editor_height: None,
             limit_input: None,
             drag: None,
@@ -566,7 +566,7 @@ impl Workspace {
         self.dismiss_completion();
         if self.tabs.is_empty() {
             self.active = 0;
-            self.selected_node.clear();
+            self.selected_node = explorer::Node::Root;
             self.limit_input = None;
             self.editor_height = None;
             cx.notify();
@@ -574,8 +574,20 @@ impl Workspace {
         }
         self.active = i;
         self.tab_scroll.scroll_to_item(i);
-        if let Some(name) = self.tab().table.clone().filter(|n| !n.is_empty()) {
-            self.selected_node = format!("{}{name}", self.tab().target.key());
+        let tab = self.tab();
+        if let Some(name) = tab.table.as_ref().filter(|n| !n.is_empty()) {
+            let kind = if self
+                .session()
+                .is_some_and(|s| s.schema.views.contains(name))
+            {
+                "Views"
+            } else {
+                "Tables"
+            };
+            self.selected_node = explorer::Node::Object(tab.target.clone(), kind, name.clone());
+        } else if let Some(name) = &tab.saved_name {
+            self.selected_node =
+                explorer::Node::Object(tab.target.clone(), "Queries", name.clone());
         }
         self.load_active(cx);
     }
@@ -804,7 +816,14 @@ impl Workspace {
                 } else {
                     let saved = (!name.is_empty()).then(|| name.clone());
                     self.query(t, name, sql, cx);
-                    self.tab_mut().saved_name = saved;
+                    if let Some(name) = saved {
+                        self.selected_node = explorer::Node::Object(
+                            self.tab().target.clone(),
+                            "Queries",
+                            name.clone(),
+                        );
+                        self.tab_mut().saved_name = Some(name);
+                    }
                 }
                 self.tab().editor.read(cx).focus.clone().focus(w, cx);
             }
@@ -1740,12 +1759,10 @@ impl Workspace {
                     Noop
                 }
                 "enter"
-                    if self.selected_node.starts_with('p')
-                        && self.selected_node[1..].parse::<usize>().is_ok_and(|i| {
-                            self.settings.profiles.get(i).is_some_and(|p| !p.online)
-                        }) =>
+                    if let explorer::Node::Connection(i) = self.selected_node
+                        && self.settings.profiles.get(i).is_some_and(|p| !p.online) =>
                 {
-                    Connect(self.selected_node[1..].parse().unwrap())
+                    Connect(i)
                 }
                 "up" | "down" | "left" | "right" if selected.is_some() => {
                     let tab = self.tab();

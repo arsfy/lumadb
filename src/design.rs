@@ -529,7 +529,7 @@ impl Workspace {
         self.invalidate(&target, Some(self.tab().id), cx);
         self.reveal_tables(&target, cx);
         self.rename_member(&target, &d.base.name, &m.name, cx);
-        self.selected_node = format!("{}{}", target.key(), m.name);
+        self.selected_node = explorer::Node::Object(target.clone(), "Tables", m.name.clone());
         let tab = self.tab_mut();
         if let Some(model) = saved {
             let mut loaded = Designer::new(model, cx);

@@ -300,7 +300,8 @@ impl Workspace {
             .collect();
         self.opened.clear();
         self.expand_table_path(&fallback);
-        self.selected_node.clear();
+        self.selected_node = explorer::Node::Root;
+        self.focused_node = explorer::Node::Root;
 
         self.idle.target = remap(self.idle.target.clone()).unwrap_or(fallback);
         Ok(())

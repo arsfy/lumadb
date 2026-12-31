@@ -169,7 +169,7 @@ impl Workspace {
                     self.settings.profiles[i].group = group.clone();
                 }
                 self.expand_connection_group(from);
-                self.selected_node = format!("p{from}");
+                self.selected_node = Node::Connection(from);
                 self.selection = Default::default();
             }
         }
@@ -263,7 +263,7 @@ impl Workspace {
             };
             members.splice(at..at, moving);
             self.opened.insert(format!("{key}Tables"));
-            self.selected_node = format!("{key}{}", source.name);
+            self.selected_node = Node::Object(t.clone(), "Tables", source.name.clone());
             self.selection = Default::default();
         }
         self.persist(cx);
@@ -443,7 +443,97 @@ impl Workspace {
                 .collect(),
         }
     }
-    pub(super) fn pick_node(
+    pub(super) fn node_selected(&self, node: &Node) -> bool {
+        if self.selection.active() {
+            return match node {
+                Node::Connection(i) => self.chosen(None, &self.settings.profiles[*i].name),
+                Node::Object(t, "Tables", name) => self.chosen(Some(t), name),
+                _ => false,
+            };
+        }
+        match (&self.selected_node, node) {
+            (Node::Database(a), Node::Database(b)) => a.same_database(b),
+            _ => self.selected_node == *node,
+        }
+    }
+
+    pub(super) fn click_node(
+        &mut self,
+        node: &Node,
+        branch_key: Option<&str>,
+        event: &MouseDownEvent,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        match node {
+            Node::Connection(i) => {
+                let name = self.settings.profiles[*i].name.clone();
+                if self.pick_node(None, &name, event, cx) {
+                    return;
+                }
+                if self.tabs.is_empty() {
+                    let p = &self.settings.profiles[*i];
+                    self.idle.target = p.target(*i, &p.databases[0]);
+                }
+            }
+            Node::Object(t, "Tables", name) => {
+                if self.pick_node(Some(t.clone()), name, event, cx) {
+                    return;
+                }
+            }
+            _ => {
+                self.selection = Selection::default();
+                if let Node::Database(t) | Node::Schema(t) = node
+                    && self.tabs.is_empty()
+                    && self.sessions.contains_key(t)
+                {
+                    self.idle.target = t.clone();
+                }
+            }
+        }
+        self.selected_node = node.clone();
+        cx.notify();
+        if event.click_count != 2 {
+            return;
+        }
+        if let Some(key) = branch_key {
+            self.toggle_node(node, key.to_owned(), w, cx);
+            return;
+        }
+        let action = match node {
+            Node::Connection(i) if !self.settings.profiles[*i].online => Connect(*i),
+            Node::Object(t, "Queries", name) => TargetQuery(
+                t.clone(),
+                name.clone(),
+                self.settings.saved[&t.key()][name].clone(),
+            ),
+            Node::Object(t, "Indexes", name) => Explore(Cmd::Index(t.clone(), name.clone())),
+            Node::Object(t, _, name) => Table(t.clone(), name.clone(), false),
+            _ => return,
+        };
+        self.action(action, w, cx);
+    }
+
+    pub(super) fn toggle_node(&mut self, node: &Node, key: String, w: &mut Window, cx: &mut Cx) {
+        let action = match node {
+            Node::Group(..) => ToggleGroup(key),
+            Node::Database(t) | Node::Schema(t) => {
+                if !self.sessions.contains_key(t) {
+                    self.load_branch(t.clone(), cx);
+                    return;
+                }
+                if self.tabs.is_empty() {
+                    self.idle.target = t.clone();
+                }
+                Toggle(key)
+            }
+            Node::Connection(_) | Node::Folder(..) => Toggle(key),
+            _ => return,
+        };
+        self.action(action, w, cx);
+    }
+
+    fn pick_node(
         &mut self,
         scope: Option<Target>,
         name: &str,
@@ -1121,7 +1211,7 @@ impl Workspace {
         match cmd {
             Cmd::Clear => {
                 self.selection = Selection::default();
-                self.selected_node.clear();
+                self.selected_node = Node::Root;
             }
             Cmd::Design(t) => {
                 self.reveal_tables(&t, cx);

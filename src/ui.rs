@@ -1227,43 +1227,87 @@ impl Workspace {
     }
     fn tree_node(
         &self,
-        id: impl Into<ElementId>,
+        key: String,
         depth: usize,
-        name: &str,
+        node: explorer::Node,
         glyph: impl IntoElement,
         expand: Option<bool>,
-        selected: bool,
+        cx: &Cx,
     ) -> Stateful<Div> {
+        use explorer::Node;
         let p = self.theme;
-        // GPUI tracks hover transitions on identified elements, even inside a scroll view.
-        row()
-            .id(id)
+        let name = match &node {
+            Node::Connection(i) => self.settings.profiles[*i].name.as_str(),
+            Node::Group(_, name) | Node::Object(_, _, name) => name,
+            Node::Database(t) => &t.db,
+            Node::Schema(t) => &t.schema,
+            Node::Folder(_, name) => *name,
+            Node::Root => unreachable!(),
+        };
+        let selected = self.node_selected(&node);
+        let disclosure = row().flex_none().w(px(18.)).h_full().justify_center();
+        let disclosure = if let Some(open) = expand {
+            let branch = node.clone();
+            let id = key.clone();
+            disclosure
+                .id("disclosure")
+                .debug_selector(|| match &node {
+                    Node::Group(None, _) => format!("toggle-group-{name}"),
+                    Node::Group(Some(_), _) => format!("toggle-table-group-{name}"),
+                    _ => format!("toggle-{name}"),
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        // A double-click on the arrow already toggled on the first press.
+                        if e.click_count == 1 {
+                            s.toggle_node(&branch, id.clone(), w, cx);
+                        }
+                    }),
+                )
+                .child(icon(
+                    if open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    13.,
+                    p.dim,
+                ))
+                .into_any_element()
+        } else {
+            disclosure.into_any_element()
+        };
+        // Select on click, so a drag can start without clearing a multi-selection.
+        let item = node.clone();
+        let branch_key = expand.map(|_| key.clone());
+        let row = row()
+            .id(key)
             .h(px(if depth == 0 { 29. } else { 26. }))
             .flex_none()
-            .px(px(10.))
+            .pr(px(10.))
             .pl(px(4. + depth as f32 * 15.))
-            .gap(px(5.))
             .rounded(px(6.))
             .when(selected, |d| d.bg(p.selected))
+            .when(selected && matches!(node, Node::Object(..)), |d| {
+                d.font_weight(FontWeight::MEDIUM).text_color(if p.dark {
+                    rgb(0xd7eaff)
+                } else {
+                    p.blue
+                })
+            })
             .hover(|s| if selected { s } else { s.bg(p.hover) })
             .cursor_pointer()
-            .when_else(
-                expand.is_some(),
-                |d| {
-                    d.child(icon(
-                        if expand == Some(true) {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        13.,
-                        p.dim,
-                    ))
-                },
-                |d| d.child(div().w(px(13.))),
-            )
+            .child(disclosure)
             .child(glyph)
-            .child(div().flex_1().truncate().child(name.to_owned()))
+            .child(div().mx(px(5.)).flex_1().truncate().child(name.to_owned()))
+            .on_click(cx.listener(move |s, click: &ClickEvent, w, cx| {
+                if let ClickEvent::Mouse(mouse) = click {
+                    s.click_node(&item, branch_key.as_deref(), &mouse.down, w, cx);
+                }
+            }));
+        self.node_context(row, node, cx)
     }
     fn tree_objects(&self, t: Target, depth: usize, filter: &str, cx: &Cx) -> Div {
         use explorer::Node;
@@ -1306,10 +1350,10 @@ impl Workspace {
                 .tree_node(
                     key.clone(),
                     depth,
-                    category,
+                    Node::Folder(t.clone(), category),
                     icon(if show { "folder-open" } else { "folder" }, 15., color),
                     Some(show),
-                    false,
+                    cx,
                 )
                 .debug_selector(|| format!("folder-{category}"))
                 .child(
@@ -1324,10 +1368,10 @@ impl Workspace {
                 name: name.to_owned(),
                 row,
             };
-            let d = hit(d, Toggle(key), cx).when(category == "Tables", |d| {
+            let d = d.when(category == "Tables", |d| {
                 table_drag(d, table_item(TableKind::Root, category, 0), None, p, cx)
             });
-            list = list.child(self.node_context(d, Node::Folder(t.clone(), category), cx));
+            list = list.child(d);
             if !show {
                 continue;
             }
@@ -1348,10 +1392,10 @@ impl Workspace {
                         .tree_node(
                             key.clone(),
                             depth + 1,
-                            group,
+                            Node::Group(Some(t.clone()), group.into()),
                             icon(if expanded { "folder-open" } else { "folder" }, 15., p.blue),
                             Some(expanded),
-                            false,
+                            cx,
                         )
                         .debug_selector(|| format!("table-group-{group}"))
                         .child(
@@ -1360,20 +1404,11 @@ impl Workspace {
                                 .text_color(p.dim)
                                 .child(names.len().to_string()),
                         );
-                    let collapsed = (!expanded).then(|| key.clone());
-                    let d =
-                        d.on_click(cx.listener(move |s, _, w, cx| {
-                            s.action(ToggleGroup(key.clone()), w, cx)
-                        }));
-                    list = list.child(self.node_context(
-                        table_drag(
-                            d,
-                            table_item(TableKind::Group, group, group_row),
-                            collapsed,
-                            p,
-                            cx,
-                        ),
-                        Node::Group(Some(t.clone()), group.into()),
+                    list = list.child(table_drag(
+                        d,
+                        table_item(TableKind::Group, group, group_row),
+                        (!expanded).then_some(key),
+                        p,
                         cx,
                     ));
                     if !expanded {
@@ -1383,56 +1418,17 @@ impl Workspace {
                     }
                 }
                 for name in names {
-                    let action = match category {
-                        "Queries" => TargetQuery(
-                            t.clone(),
-                            name.clone(),
-                            self.settings.saved[&k][name].clone(),
-                        ),
-                        "Indexes" => Explore(explorer::Cmd::Index(t.clone(), name.clone())),
-                        _ => Table(t.clone(), name.clone(), false),
-                    };
-                    let selected = if self.selection.active() {
-                        category == "Tables" && self.chosen(Some(&t), name)
-                    } else if category == "Queries" {
-                        self.tab().target == t && self.tab().saved_name.as_ref() == Some(name)
-                    } else {
-                        self.selected_node == format!("{k}{name}")
-                    };
                     let d = self
                         .tree_node(
                             format!("{k}{category}:{name}"),
                             depth + 1 + usize::from(!group.is_empty()),
-                            name,
+                            Node::Object(t.clone(), category, name.clone()),
                             icon(sym, 15., color),
                             None,
-                            selected,
+                            cx,
                         )
-                        .when(selected, |d| {
-                            d.font_weight(FontWeight::MEDIUM).text_color(if p.dark {
-                                rgb(0xd7eaff)
-                            } else {
-                                p.blue
-                            })
-                        });
-                    let d = d.debug_selector(|| format!("node-{category}-{name}"));
+                        .debug_selector(|| format!("node-{category}-{name}"));
                     let d = if category == "Tables" {
-                        // Commit selection on click so starting a drag preserves a multi-selection.
-                        let target = t.clone();
-                        let n = name.clone();
-                        let d = d.on_click(cx.listener(move |s, click: &ClickEvent, w, cx| {
-                            let ClickEvent::Mouse(mouse) = click else {
-                                return;
-                            };
-                            if s.pick_node(Some(target.clone()), &n, &mouse.down, cx) {
-                                return;
-                            }
-                            if mouse.down.click_count == 2 {
-                                s.action(action.clone(), w, cx);
-                            } else {
-                                s.selected_node = format!("{}{n}", target.key());
-                            }
-                        }));
                         table_row += 1;
                         table_drag(
                             d,
@@ -1442,42 +1438,13 @@ impl Workspace {
                             cx,
                         )
                     } else {
-                        d.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, _, w, cx| {
-                                cx.stop_propagation();
-                                s.selection = Default::default();
-                                s.action(action.clone(), w, cx);
-                            }),
-                        )
+                        d
                     };
-                    list = list.child(self.node_context(
-                        d,
-                        Node::Object(t.clone(), category, name.clone()),
-                        cx,
-                    ));
+                    list = list.child(d);
                 }
             }
         }
         list
-    }
-
-    fn tree_branch(&self, row: Stateful<Div>, t: &Target, key: String, cx: &Cx) -> Stateful<Div> {
-        let target = t.clone();
-        row.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |s, _, w, cx| {
-                cx.stop_propagation();
-                if s.sessions.contains_key(&target) {
-                    if s.tabs.is_empty() {
-                        s.idle.target = target.clone();
-                    }
-                    s.action(Toggle(key.clone()), w, cx);
-                } else {
-                    s.load_branch(target.clone(), cx);
-                }
-            }),
-        )
     }
 
     fn tree_database(&self, default: Target, depth: usize, filter: &str, cx: &Cx) -> Div {
@@ -1511,9 +1478,9 @@ impl Workspace {
             || reconnecting.keys().any(|v| v.same_database(&default));
         let folder = self
             .tree_node(
-                key.clone(),
+                key,
                 depth,
-                db,
+                Node::Database(target.clone()),
                 if pending && !opened {
                     spinner(p)
                 } else {
@@ -1521,14 +1488,10 @@ impl Workspace {
                         .debug_selector(|| format!("db-icon-{idx}-{db}"))
                 },
                 Some(opened),
-                false,
+                cx,
             )
             .debug_selector(|| format!("database-{idx}-{db}"));
-        let mut branch = col().flex_none().child(self.node_context(
-            self.tree_branch(folder, target, key, cx),
-            Node::Database(target.clone()),
-            cx,
-        ));
+        let mut branch = col().flex_none().child(folder);
         let Some((reference, session)) = loaded.filter(|_| opened) else {
             return branch;
         };
@@ -1556,9 +1519,9 @@ impl Workspace {
             let pending = connecting == Some(&t) || reconnecting.contains_key(&t);
             let schema = self
                 .tree_node(
-                    key.clone(),
+                    key,
                     depth + 1,
-                    name,
+                    Node::Schema(t.clone()),
                     if pending {
                         spinner(p).debug_selector(|| format!("schema-loading-{idx}-{db}-{name}"))
                     } else {
@@ -1566,14 +1529,10 @@ impl Workspace {
                             .debug_selector(|| format!("schema-icon-{idx}-{db}-{name}"))
                     },
                     Some(expanded),
-                    false,
+                    cx,
                 )
                 .debug_selector(|| format!("schema-{idx}-{db}-{name}"));
-            branch = branch.child(self.node_context(
-                self.tree_branch(schema, &t, key, cx),
-                Node::Schema(t.clone()),
-                cx,
-            ));
+            branch = branch.child(schema);
             if expanded {
                 branch = branch.child(self.tree_objects(t, depth + 2, filter, cx));
             }
@@ -1606,21 +1565,18 @@ impl Workspace {
                 let collapsed = (!open).then(|| key.clone());
                 let d = self
                     .tree_node(
-                        key.clone(),
+                        key,
                         0,
-                        group,
+                        Node::Group(None, group.into()),
                         icon(if open { "folder-open" } else { "folder" }, 18., p.blue)
                             .debug_selector(|| format!("group-icon-{group}")),
                         Some(open),
-                        false,
+                        cx,
                     )
-                    .debug_selector(|| format!("group-{group}"))
-                    .on_click(
-                        cx.listener(move |s, _, w, cx| s.action(ToggleGroup(key.clone()), w, cx)),
-                    );
+                    .debug_selector(|| format!("group-{group}"));
                 let d =
                     connection_drag(d, ConnectionItem::Group(index - 1), group, collapsed, p, cx);
-                list = list.child(self.node_context(d, Node::Group(None, group.into()), cx));
+                list = list.child(d);
                 if !open {
                     continue;
                 }
@@ -1638,9 +1594,9 @@ impl Workspace {
                 }
                 let d = self
                     .tree_node(
-                        ("profile", idx),
+                        pk,
                         depth,
-                        &profile.name,
+                        Node::Connection(idx),
                         div()
                             .size(px(17.))
                             .flex_none()
@@ -1654,9 +1610,8 @@ impl Workspace {
                                         .bottom(px(-2.)),
                                 )
                             }),
-                        Some(open),
-                        self.selected_node == pk && !self.selection.active()
-                            || self.chosen(None, &profile.name) && self.selection.active(),
+                        profile.online.then_some(open),
+                        cx,
                     )
                     .h(px(29.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1682,35 +1637,13 @@ impl Workspace {
                                 .child("SSH"),
                         )
                     })
-                    .debug_selector(|| format!("profile-{idx}"))
-                    .on_click(cx.listener(move |s, click: &ClickEvent, w, cx| {
-                        let ClickEvent::Mouse(mouse) = click else {
-                            return;
-                        };
-                        let e = &mouse.down;
-                        let name = s.settings.profiles[idx].name.clone();
-                        if s.pick_node(None, &name, e, cx) {
-                            return;
-                        }
-                        if s.tabs.is_empty() {
-                            let p = &s.settings.profiles[idx];
-                            s.idle.target = p.target(idx, &p.databases[0]);
-                        }
-                        if s.settings.profiles[idx].online {
-                            s.action(Toggle(format!("p{idx}")), w, cx)
-                        } else if e.click_count >= 2 {
-                            s.action(Connect(idx), w, cx)
-                        } else {
-                            s.selected_node = format!("p{idx}");
-                            cx.notify()
-                        }
-                    }));
+                    .debug_selector(|| format!("profile-{idx}"));
                 let item = ConnectionItem::Profile {
                     index: idx,
                     row: profile_row,
                 };
                 let d = connection_drag(d, item, &profile.name, None, p, cx);
-                list = list.child(self.node_context(d, Node::Connection(idx), cx));
+                list = list.child(d);
                 if !open {
                     continue;
                 }

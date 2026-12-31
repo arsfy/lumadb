@@ -1258,6 +1258,104 @@ fn sidebar_hover_without_scrolling(cx: &mut TestAppContext) {
 }
 
 #[cfg(debug_assertions)]
+fn double_click(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+    cx.simulate_event(gpui::MouseDownEvent {
+        position,
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        modifiers: Modifiers::default(),
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(position, gpui::MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_click_selects_branches_and_double_click_or_arrow_toggles_them(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    cx.run_until_parked();
+    let theme = cx.update(|_, cx| view.read(cx).theme);
+    let mut previous = "node-Tables-orders";
+    for (id, arrow, child) in [
+        ("profile-0", "toggle-Local MySQL", "database-0-shop_db"),
+        ("database-0-shop_db", "toggle-shop_db", "folder-Tables"),
+        ("folder-Tables", "toggle-Tables", "node-Tables-orders"),
+    ] {
+        click_control(cx, id);
+        let pos = bounds(cx, id).center();
+        assert!(painted_at(cx, pos, theme.selected), "{id}");
+        let old = bounds(cx, previous).center();
+        assert!(!painted_at(cx, old, theme.selected));
+        bounds(cx, child);
+        double_click(cx, pos);
+        assert!(cx.debug_bounds(child).is_none(), "{id}");
+        double_click(cx, pos);
+        bounds(cx, child);
+        click_control(cx, arrow);
+        assert!(cx.debug_bounds(child).is_none());
+        let arrow_pos = bounds(cx, arrow).center();
+        double_click(cx, arrow_pos);
+        assert!(cx.debug_bounds(child).is_none());
+        click_control(cx, arrow);
+        bounds(cx, child);
+        previous = id;
+    }
+    click_control(cx, "database-0-analytics");
+    cx.update(|_, cx| {
+        assert!(
+            !view
+                .read(cx)
+                .sessions
+                .contains_key(&Target::new(0, "analytics"))
+        )
+    });
+    click_control(cx, "profile-2");
+    cx.update(|_, cx| assert!(!view.read(cx).settings.profiles[2].online));
+    let pos = bounds(cx, "profile-2").center();
+    double_click(cx, pos);
+    bounds(cx, "database-2-demo");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_objects_double_click_to_open(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
+    cx.simulate_resize(gpui::size(px(1200.), px(1000.)));
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.settings
+                .saved
+                .entry(s.tab().target.key())
+                .or_default()
+                .insert("orders".into(), "SELECT 123".into());
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let theme = cx.update(|_, cx| view.read(cx).theme);
+    for (toggle, object) in [
+        ("toggle-Views", "node-Views-paid_orders"),
+        ("toggle-Indexes", "node-Indexes-idx_customer"),
+        ("toggle-Queries", "node-Queries-orders"),
+    ] {
+        click_control(cx, toggle);
+        let before = cx.update(|_, cx| view.read(cx).tabs.len());
+        click_control(cx, object);
+        cx.update(|_, cx| assert_eq!(view.read(cx).tabs.len(), before));
+        let pos = bounds(cx, object).center();
+        assert!(painted_at(cx, pos, theme.selected), "{object}");
+        let table = bounds(cx, "node-Tables-orders").center();
+        assert!(!painted_at(cx, table, theme.selected));
+        double_click(cx, pos);
+        cx.update(|_, cx| assert_eq!(view.read(cx).tabs.len(), before + 1));
+        assert!(painted_at(cx, pos, theme.selected), "{object}");
+    }
+    cx.update(|_, cx| assert_eq!(view.read(cx).tab().editor.read(cx).value, "SELECT 123"));
+}
+
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn sidebar_table_click_selects_and_double_click_opens(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(Workspace::with_fixtures);
@@ -1268,17 +1366,6 @@ fn sidebar_table_click_selects_and_double_click_opens(cx: &mut TestAppContext) {
             let s = view.read(cx);
             (s.active, s.tabs.len(), s.session().unwrap().history.len())
         })
-    };
-    let double_click = |cx: &mut VisualTestContext, position| {
-        cx.simulate_event(gpui::MouseDownEvent {
-            position,
-            button: gpui::MouseButton::Left,
-            click_count: 2,
-            modifiers: Modifiers::default(),
-            first_mouse: false,
-        });
-        cx.simulate_mouse_up(position, gpui::MouseButton::Left, Modifiers::default());
-        cx.run_until_parked();
     };
     let initial = state(cx);
     let customers = bounds(cx, "node-Tables-customers").center();
@@ -1291,7 +1378,7 @@ fn sidebar_table_click_selects_and_double_click_opens(cx: &mut TestAppContext) {
     cx.update(|_, cx| assert_eq!(view.read(cx).tab().title, "customers"));
     assert_eq!(state(cx).1, initial.1);
     assert!(painted_at(cx, customers, theme.selected));
-    let tables = bounds(cx, "folder-Tables").center();
+    let tables = bounds(cx, "toggle-Tables").center();
     cx.simulate_click(tables, Modifiers::default());
     cx.run_until_parked();
     assert!(!painted_at(cx, customers, theme.selected));
@@ -5880,6 +5967,13 @@ fn sidebar_postgres_schemas_load_and_expand_independently(cx: &mut TestAppContex
     assert!(cx.debug_bounds("objects-1-commerce-analytics").is_none());
     cx.update(|_, cx| assert!(!view.read(cx).sessions.contains_key(&analytics)));
     click_control(cx, "schema-1-commerce-analytics");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(!s.sessions.contains_key(&analytics));
+        assert!(s.node_selected(&crate::explorer::Node::Schema(analytics.clone())));
+    });
+    let pos = bounds(cx, "schema-1-commerce-analytics").center();
+    double_click(cx, pos);
     bounds(cx, "objects-1-commerce-analytics");
     bounds(cx, "objects-1-commerce-public");
     cx.update(|_, cx| {
@@ -5887,13 +5981,13 @@ fn sidebar_postgres_schemas_load_and_expand_independently(cx: &mut TestAppContex
         assert_eq!(s.tab().target, public);
         assert_eq!(s.sessions[&analytics].schema.tables, ["events"]);
     });
-    click_control(cx, "schema-1-commerce-public");
+    click_control(cx, "toggle-public");
     assert!(cx.debug_bounds("objects-1-commerce-public").is_none());
-    click_control(cx, "folder-Tables");
+    click_control(cx, "toggle-Tables");
     bounds(cx, "node-Tables-events");
-    click_control(cx, "database-1-commerce");
+    click_control(cx, "toggle-commerce");
     assert!(cx.debug_bounds("schema-1-commerce-analytics").is_none());
-    click_control(cx, "database-1-commerce");
+    click_control(cx, "toggle-commerce");
     bounds(cx, "node-Tables-events");
     right_click(cx, "schema-1-commerce-analytics");
     assert!(cx.debug_bounds("menu-Delete Database…").is_none());
@@ -6007,17 +6101,21 @@ fn sidebar_group_visibility_and_order_survive_restart(root: &mut TestAppContext)
         perform(&view, cx, Panel(Set(0, name.into())));
         perform(&view, cx, Submit);
     }
-    bounds(cx, "node-Tables-orders");
     click_control(cx, "table-group-Dev");
+    bounds(cx, "node-Tables-orders");
+    let pos = bounds(cx, "table-group-Dev").center();
+    double_click(cx, pos);
     assert!(cx.debug_bounds("node-Tables-orders").is_none());
-    bounds(cx, "profile-0");
     click_control(cx, "group-Dev");
+    bounds(cx, "profile-0");
+    let pos = bounds(cx, "group-Dev").center();
+    double_click(cx, pos);
     assert!(cx.debug_bounds("profile-0").is_none());
     drag_sidebar(cx, "group-QA", "group-Dev");
     drag_sidebar(cx, "profile-2", "profile-1");
-    click_control(cx, "group-Archive");
+    click_control(cx, "toggle-group-Archive");
     assert!(cx.debug_bounds("profile-3").is_none());
-    click_control(cx, "group-QA");
+    click_control(cx, "toggle-group-QA");
     assert!(cx.debug_bounds("profile-1").is_none());
     right_click(cx, "group-QA");
     click_control(cx, "menu-Expand Group");
@@ -6044,9 +6142,9 @@ fn sidebar_group_visibility_and_order_survive_restart(root: &mut TestAppContext)
     assert!(cx.debug_bounds("profile-3").is_none());
     bounds(cx, "table-group-Dev");
     assert!(cx.debug_bounds("node-Tables-orders").is_none());
-    click_control(cx, "table-group-Dev");
+    click_control(cx, "toggle-table-group-Dev");
     bounds(cx, "node-Tables-orders");
-    click_control(cx, "group-Archive");
+    click_control(cx, "toggle-group-Archive");
     bounds(cx, "profile-3");
     assert!(
         Store::isolated(&path)
@@ -6137,7 +6235,7 @@ fn sidebar_table_drag_and_order_survive_restart(root: &mut TestAppContext) {
     let products = "node-Tables-products";
     let users = "node-Tables-users";
     let categories = "node-Tables-categories";
-    click_control(cx, sales);
+    click_control(cx, "toggle-table-group-Sales");
     assert!(cx.debug_bounds(orders).is_none());
     drag_sidebar(cx, sales, archive);
     assert!(bounds(cx, sales).top() < bounds(cx, archive).top());
@@ -6386,8 +6484,8 @@ fn sidebar_table_drag_opens_only_the_group_hovered_continuously(root: &mut TestA
     }
     let archive = "table-group-Archive";
     let reports = "table-group-Reports";
-    click_control(cx, archive);
-    click_control(cx, reports);
+    click_control(cx, "toggle-table-group-Archive");
+    click_control(cx, "toggle-table-group-Reports");
     let mods = Modifiers::default();
     let hover = |cx: &mut VisualTestContext, group, dx, ms| {
         let pos = bounds(cx, group).center() + point(px(dx), px(0.));
@@ -6427,7 +6525,7 @@ fn sidebar_table_drag_opens_only_the_group_hovered_continuously(root: &mut TestA
             ["categories", "reviews", "users"]
         );
     });
-    click_control(cx, reports);
+    click_control(cx, "toggle-table-group-Reports");
 
     // Aborting a hover must not expand the group during the next drag.
     begin_sidebar_drag(cx, "node-Tables-customers");
