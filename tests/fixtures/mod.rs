@@ -67,7 +67,7 @@ pub fn settings() -> crate::Settings {
         ..Default::default()
     }
 }
-pub fn tabs(t: &crate::Target, cx: &mut crate::Cx) -> (Vec<crate::Tab>, String) {
+pub fn tabs(t: &crate::Target, cx: &mut crate::Cx) -> (Vec<crate::Tab>, crate::explorer::Node) {
     let mut tabs = vec![crate::Tab::new(
         1,
         t.clone(),
@@ -86,5 +86,8 @@ pub fn tabs(t: &crate::Target, cx: &mut crate::Cx) -> (Vec<crate::Tab>, String) 
             cx,
         ));
     }
-    (tabs, format!("{}{}", t.key(), TABLES[0]))
+    (
+        tabs,
+        crate::explorer::Node::Object(t.clone(), "Tables", TABLES[0].into()),
+    )
 }
